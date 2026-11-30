@@ -236,6 +236,78 @@ class CheckedRasterContractTests(unittest.TestCase):
         Path(str(renamed) + ".aux.xml").write_text("metadata", encoding="utf-8")
         self.assertNotEqual(checked._file_version(renamed)[0], before)
 
+    def test_vat_companions_are_fingerprinted_snapshotted_and_reverified(self) -> None:
+        for ext in (".tif", ".tiff"):
+            with self.subTest(ext=ext):
+                raster = self.root / f"classified{ext}"
+                raster.write_bytes(b"synthetic raster payload")
+                base_fp, base_files = checked._file_version(raster)
+                self.assertEqual([item["component"] for item in base_files], ["main"])
+
+                vat_dbf = Path(str(raster) + ".vat.dbf")
+                vat_cpg = Path(str(raster) + ".vat.cpg")
+                vat_dbf.write_bytes(b"dbf-table-v1")
+                vat_cpg.write_bytes(b"UTF-8")
+                with_vat_fp, with_vat_files = checked._file_version(raster)
+                self.assertNotEqual(with_vat_fp, base_fp)
+                self.assertEqual(
+                    sorted(item["component"] for item in with_vat_files),
+                    [".vat.cpg", ".vat.dbf", "main"],
+                )
+
+                # Primary rename with matching companions keeps the same version identity.
+                renamed = self.root / f"renamed_classified{ext}"
+                renamed.write_bytes(raster.read_bytes())
+                Path(str(renamed) + ".vat.dbf").write_bytes(vat_dbf.read_bytes())
+                Path(str(renamed) + ".vat.cpg").write_bytes(vat_cpg.read_bytes())
+                self.assertEqual(checked._file_version(renamed)[0], with_vat_fp)
+
+                # Non-matching companion name is ignored by _file_version.
+                (self.root / f"unrelated{ext}.vat.dbf").write_bytes(b"other")
+                (self.root / "classified.vat.dbf").write_bytes(b"missing-ext")
+                self.assertEqual(checked._file_version(raster)[0], with_vat_fp)
+
+                # Modifying .vat.dbf changes the version fingerprint.
+                vat_dbf.write_bytes(b"dbf-table-v2")
+                updated_fp, updated_files = checked._file_version(raster)
+                self.assertNotEqual(updated_fp, with_vat_fp)
+
+                # Snapshot copies .vat.dbf and .vat.cpg and verifies exact bundle.
+                snap_dir = self.root / f"snap_{ext.lstrip('.')}"
+                asset = {
+                    "path": str(raster),
+                    "fingerprint": updated_fp,
+                    "files": updated_files,
+                }
+                snapped = Path(checked._snapshot(asset, snap_dir))
+                self.assertTrue(Path(str(snapped) + ".vat.dbf").is_file())
+                self.assertTrue(Path(str(snapped) + ".vat.cpg").is_file())
+                self.assertEqual(checked._file_version(snapped)[0], updated_fp)
+
+                # Reparse point / symlinked .vat.dbf is rejected fail-closed.
+                with patch.object(
+                    checked,
+                    "_is_reparse_point",
+                    side_effect=lambda p: p.name.endswith(".vat.dbf"),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "UNSAFE_ASSET_SIDECAR"):
+                        checked._file_version(raster)
+
+    def test_snapshot_detects_sidecar_appearance_during_copy(self) -> None:
+        raster = self.root / "race.tif"
+        raster.write_bytes(b"race raster")
+        fp, files = checked._file_version(raster)
+        asset = {"path": str(raster), "fingerprint": fp, "files": files}
+        real_copy2 = checked.shutil.copy2
+
+        def inject_sidecar(src: Path, dst: Path) -> None:
+            real_copy2(src, dst)
+            Path(str(raster) + ".vat.dbf").write_bytes(b"appeared-mid-snapshot")
+
+        with patch.object(checked.shutil, "copy2", side_effect=inject_sidecar):
+            with self.assertRaisesRegex(RuntimeError, "INPUT_CHANGED_BEFORE_EXECUTION"):
+                checked._snapshot(asset, self.root / "snap_race")
+
 
 class CheckedRasterBackendTests(unittest.TestCase):
     def test_backend_explicitly_sets_gdal_exception_mode_when_available(self) -> None:

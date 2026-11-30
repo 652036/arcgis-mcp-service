@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,16 +30,73 @@ from arcgis_pro_mcp.private_state import (
     private_file_is_trusted,
     read_private_json,
 )
+from arcgis_pro_mcp.redaction import safe_error
 
 _DISCOVERY_NAME = re.compile(r"^bridge-(\d+)\.json$")
 _SESSION_PREFIX = "arcgis-sdk-session:"
 _MAX_DISCOVERY_BYTES = 16_384
+_MAX_SCAN_DISCOVERY_FILES = 256
 _MAX_RESPONSE_BYTES = 2_097_152
 _MAX_LOCAL_SESSIONS = 128
 _DEFAULT_LEASE_TTL_SECONDS = 45.0
 _LEASE_MONOTONIC_GRACE_SECONDS = 5.0
 _DEFAULT_TIMEOUT_SECONDS = 10.0
+_STATUS_PROBE_TIMEOUT_SECONDS = 0.4
+_STATUS_OVERALL_TIMEOUT_SECONDS = 2.0
+_PROBE_MAX_WORKERS = 8
+_WINDOWS_EPOCH_OFFSET_SECONDS = 11_644_473_600.0
+_PID_REUSE_CLOCK_SKEW_SECONDS = 60.0
 _SESSIONS_LOCK = threading.RLock()
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP 3xx redirects on loopback SDK bridge requests."""
+
+    def _reject_redirect(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"redirect rejected ({msg})",
+            headers,
+            fp,
+        )
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Any:
+        del newurl
+        return self._reject_redirect(req, fp, code, msg, headers)
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        return self._reject_redirect(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_DIRECT_HTTP_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 
 
 @dataclass
@@ -155,30 +213,327 @@ def _load_discovery(path: Path) -> _Discovery:
     )
 
 
-def _discoveries() -> list[_Discovery]:
+def _pid_is_alive(pid: int) -> bool:
+    """Fast OS-level PID liveness check without opening any discovery file."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            process_query_limited_information = 0x1000
+            still_active = 259
+            error_access_denied = 5
+            error_invalid_parameter = 87
+
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetExitCodeProcess.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            kernel32.GetExitCodeProcess.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            handle = kernel32.OpenProcess(process_query_limited_information, 0, pid)
+            if not handle:
+                err = ctypes.get_last_error()
+                if err == error_invalid_parameter:
+                    return False
+                if err == error_access_denied:
+                    return True
+                return True
+            try:
+                exit_code = ctypes.c_uint32(0)
+                if (
+                    kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                    and exit_code.value != still_active
+                ):
+                    return False
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
+def _process_matches_discovery(discovery: _Discovery) -> bool:
+    """Return False only when the OS proves the discovery's PID is dead or reused.
+
+    Fail-safe: AccessDenied or unexpected OS errors are treated as alive so
+    legitimate bridges running at higher privilege are still probed.
+    """
+    pid = discovery.process_id
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    file_created = _parse_expiry_wall(discovery.created_at_utc)
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _FileTime(ctypes.Structure):
+                _fields_ = [
+                    ("dwLowDateTime", ctypes.c_uint32),
+                    ("dwHighDateTime", ctypes.c_uint32),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            process_query_limited_information = 0x1000
+            still_active = 259
+            error_access_denied = 5
+            error_invalid_parameter = 87
+
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetExitCodeProcess.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            kernel32.GetExitCodeProcess.restype = ctypes.c_int
+            kernel32.GetProcessTimes.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_FileTime),
+                ctypes.POINTER(_FileTime),
+                ctypes.POINTER(_FileTime),
+                ctypes.POINTER(_FileTime),
+            ]
+            kernel32.GetProcessTimes.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            handle = kernel32.OpenProcess(process_query_limited_information, 0, pid)
+            if not handle:
+                err = ctypes.get_last_error()
+                if err == error_invalid_parameter:
+                    return False
+                if err == error_access_denied:
+                    return True
+                return True
+            try:
+                exit_code = ctypes.c_uint32(0)
+                if (
+                    kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                    and exit_code.value != still_active
+                ):
+                    return False
+                if file_created is not None:
+                    creation = _FileTime()
+                    exit_t = _FileTime()
+                    kernel_t = _FileTime()
+                    user_t = _FileTime()
+                    if kernel32.GetProcessTimes(
+                        handle,
+                        ctypes.byref(creation),
+                        ctypes.byref(exit_t),
+                        ctypes.byref(kernel_t),
+                        ctypes.byref(user_t),
+                    ):
+                        ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+                        if ticks > 0:
+                            proc_created = (
+                                ticks / 10_000_000.0 - _WINDOWS_EPOCH_OFFSET_SECONDS
+                            )
+                            if proc_created > file_created + _PID_REUSE_CLOCK_SKEW_SECONDS:
+                                return False
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
+def _discoveries(
+    process_id: int = 0,
+    *,
+    skip_dead_pids: bool = False,
+    skipped_out: list[int] | None = None,
+) -> list[_Discovery]:
     directory = _discovery_directory()
     if not directory.is_dir() or is_reparse_or_link(directory):
         return []
-    values: list[_Discovery] = []
-    for path in sorted(directory.glob("bridge-*.json")):
+    if process_id:
+        if isinstance(process_id, bool) or int(process_id) <= 0:
+            return []
+        pid = int(process_id)
+        target_path = directory / f"bridge-{pid}.json"
+        if not target_path.exists():
+            return []
+        if skip_dead_pids and not _pid_is_alive(pid):
+            if skipped_out is not None:
+                skipped_out.append(pid)
+            return []
         try:
-            values.append(_load_discovery(path))
+            return [_load_discovery(target_path)]
+        except RuntimeError:
+            return []
+    matched: list[tuple[str, int]] = []
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                match = _DISCOVERY_NAME.fullmatch(entry.name)
+                if match is None:
+                    continue
+                matched.append((entry.name, int(match.group(1))))
+                if len(matched) >= _MAX_SCAN_DISCOVERY_FILES:
+                    break
+    except OSError:
+        return []
+    values: list[_Discovery] = []
+    for name, file_pid in sorted(matched, key=lambda item: item[0]):
+        if skip_dead_pids and not _pid_is_alive(file_pid):
+            if skipped_out is not None:
+                skipped_out.append(file_pid)
+            continue
+        try:
+            values.append(_load_discovery(directory / name))
         except RuntimeError:
             continue
     return values
 
 
+def _verify_status_identity(discovery: _Discovery, payload: dict[str, Any]) -> None:
+    """Confirm /v1/status response identity matches the discovery record."""
+    protocol_version = payload.get("protocolVersion")
+    process_id = payload.get("processId")
+    server_session_id = payload.get("serverSessionId")
+    port = payload.get("port")
+    if (
+        str(protocol_version or "").strip() != discovery.protocol_version
+        or isinstance(process_id, bool)
+        or not isinstance(process_id, int)
+        or process_id != discovery.process_id
+        or not isinstance(server_session_id, str)
+        or server_session_id != discovery.server_session_id
+        or (
+            port is not None
+            and (isinstance(port, bool) or not isinstance(port, int) or port != discovery.port)
+        )
+    ):
+        raise RuntimeError("SDK bridge 响应身份与 discovery 记录不一致")
+
+
+def _probe_discoveries(
+    discoveries: list[_Discovery],
+    *,
+    per_probe_timeout: float = _STATUS_PROBE_TIMEOUT_SECONDS,
+    overall_timeout: float = _STATUS_OVERALL_TIMEOUT_SECONDS,
+) -> tuple[list[tuple[_Discovery, dict[str, Any] | None, str | None]], int]:
+    """Skip provably dead/reused PIDs (read-only) and probe remaining bridges concurrently."""
+    alive: list[_Discovery] = []
+    skipped_stale = 0
+    for item in discoveries:
+        if _process_matches_discovery(item):
+            alive.append(item)
+        else:
+            skipped_stale += 1
+    if not alive:
+        return [], skipped_stale
+
+    deadline = time.monotonic() + max(0.2, float(overall_timeout))
+
+    def probe_one(item: _Discovery) -> tuple[dict[str, Any] | None, str | None]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, "SDK bridge 探测超时"
+        try:
+            timeout = min(max(0.2, float(per_probe_timeout)), max(0.2, remaining))
+            return _public_status(item, timeout_seconds=timeout), None
+        except RuntimeError as exc:
+            return None, safe_error(exc, 500)
+
+    if len(alive) == 1:
+        status_item, error = probe_one(alive[0])
+        return [(alive[0], status_item, error)], skipped_stale
+
+    max_workers = min(_PROBE_MAX_WORKERS, len(alive))
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    futures: dict[Future[tuple[dict[str, Any] | None, str | None]], int] = {}
+    outcomes: list[tuple[_Discovery, dict[str, Any] | None, str | None] | None] = [
+        None
+    ] * len(alive)
+    timed_out = False
+    try:
+        for idx, item in enumerate(alive):
+            futures[pool.submit(probe_one, item)] = idx
+        pending = set(futures)
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            done, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+            if not done:
+                timed_out = True
+                break
+            for fut in done:
+                idx = futures[fut]
+                try:
+                    status_item, error = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    status_item, error = None, safe_error(exc, 500)
+                outcomes[idx] = (alive[idx], status_item, error)
+        for fut in pending:
+            fut.cancel()
+            idx = futures[fut]
+            outcomes[idx] = (alive[idx], None, "SDK bridge 探测超时")
+    finally:
+        pool.shutdown(wait=not timed_out, cancel_futures=True)
+
+    final_outcomes: list[tuple[_Discovery, dict[str, Any] | None, str | None]] = [
+        entry if entry is not None else (alive[i], None, "SDK bridge 探测超时")
+        for i, entry in enumerate(outcomes)
+    ]
+    return final_outcomes, skipped_stale
+
+
 def _choose_discovery(process_id: int = 0) -> _Discovery:
-    candidates = _discoveries()
+    candidates = (
+        _discoveries(process_id, skip_dead_pids=True)
+        if process_id
+        else _discoveries(skip_dead_pids=True)
+    )
     if process_id:
         candidates = [item for item in candidates if item.process_id == int(process_id)]
     if not candidates:
         suffix = f" process_id={process_id}" if process_id else ""
         raise RuntimeError(f"未发现可用的 ArcGIS Pro SDK bridge{suffix}")
-    if len(candidates) != 1:
-        ids = [item.process_id for item in candidates]
+    alive = [item for item in candidates if _process_matches_discovery(item)]
+    if not alive:
+        suffix = f" process_id={process_id}" if process_id else ""
+        raise RuntimeError(f"未发现可用的 ArcGIS Pro SDK bridge{suffix}")
+    if len(alive) == 1:
+        return alive[0]
+    probed, _ = _probe_discoveries(alive)
+    live = [item for item, status_item, _ in probed if status_item is not None]
+    if not live:
+        suffix = f" process_id={process_id}" if process_id else ""
+        raise RuntimeError(f"未发现可用的 ArcGIS Pro SDK bridge{suffix}")
+    if len(live) != 1:
+        ids = [item.process_id for item in live]
         raise RuntimeError(f"发现多个 SDK bridge，请显式指定 process_id：{ids}")
-    return candidates[0]
+    return live[0]
 
 
 def _decode_response(response: Any) -> dict[str, Any]:
@@ -227,20 +582,27 @@ def _request(
         headers=headers,
         method=method,
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(request, timeout=max(0.2, min(float(timeout_seconds), 35.0))) as response:
+        with _DIRECT_HTTP_OPENER.open(
+            request,
+            timeout=max(0.2, min(float(timeout_seconds), 35.0)),
+        ) as response:
             payload = _decode_response(response)
     except urllib.error.HTTPError as exc:
+        if 300 <= int(exc.code) < 400:
+            raise RuntimeError(f"SDK bridge 拒绝 HTTP 重定向（HTTP {exc.code}）") from exc
+        formatted_error: str | None = None
         try:
             payload = _decode_response(exc)
             error = payload.get("error") if isinstance(payload, dict) else None
             if isinstance(error, dict):
-                code = str(error.get("code") or "http_error")[:80]
-                message = str(error.get("message") or "SDK bridge request failed")[:500]
-                raise RuntimeError(f"SDK bridge {code}: {message}") from exc
-        except RuntimeError:
-            raise
+                code = safe_error(error.get("code") or "http_error", 80)
+                message = safe_error(error.get("message") or "SDK bridge request failed", 500)
+                formatted_error = f"SDK bridge {code}: {message}"
+        except Exception:  # noqa: BLE001
+            formatted_error = None
+        if formatted_error is not None:
+            raise RuntimeError(formatted_error) from exc
         raise RuntimeError(f"SDK bridge HTTP {exc.code}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise RuntimeError(f"SDK bridge 不可达：{type(exc).__name__}") from exc
@@ -249,8 +611,13 @@ def _request(
     return payload
 
 
-def _public_status(discovery: _Discovery) -> dict[str, Any]:
-    payload = _request(discovery, "GET", "/v1/status")
+def _public_status(
+    discovery: _Discovery,
+    *,
+    timeout_seconds: float = _STATUS_PROBE_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    payload = _request(discovery, "GET", "/v1/status", timeout_seconds=timeout_seconds)
+    _verify_status_identity(discovery, payload)
     context = payload.get("context")
     typed_contracts = payload.get("typedGpContracts")
     if not isinstance(typed_contracts, list):
@@ -280,22 +647,29 @@ def _public_status(discovery: _Discovery) -> dict[str, Any]:
 
 
 def bridge_status(process_id: int = 0) -> dict[str, Any]:
-    """Return sanitized discovery/status records without bearer or lease tokens."""
-    discoveries = _discoveries()
+    """Return sanitized discovery/status records without bearer or lease tokens (read-only)."""
+    pre_skipped: list[int] = []
+    discoveries = (
+        _discoveries(process_id, skip_dead_pids=True, skipped_out=pre_skipped)
+        if process_id
+        else _discoveries(skip_dead_pids=True, skipped_out=pre_skipped)
+    )
     if process_id:
         discoveries = [item for item in discoveries if item.process_id == int(process_id)]
+    probed, probe_skipped = _probe_discoveries(discoveries)
+    skipped_stale_count = len(pre_skipped) + probe_skipped
     bridges: list[dict[str, Any]] = []
-    for discovery in discoveries:
-        try:
-            bridges.append(_public_status(discovery))
-        except RuntimeError as exc:
+    for discovery, status_item, error in probed:
+        if status_item is not None:
+            bridges.append(status_item)
+        else:
             bridges.append(
                 {
                     "process_id": discovery.process_id,
                     "protocol_version": discovery.protocol_version,
                     "created_at_utc": discovery.created_at_utc,
                     "reachable": False,
-                    "error": str(exc)[:500],
+                    "error": safe_error(error or "SDK bridge 不可达", 500),
                 }
             )
     with _SESSIONS_LOCK:
@@ -305,6 +679,7 @@ def bridge_status(process_id: int = 0) -> dict[str, Any]:
         "ok": True,
         "bridge_count": len(bridges),
         "bridges": bridges,
+        "skipped_stale_count": skipped_stale_count,
         "active_sdk_session_count": active_count,
     }
 
@@ -342,8 +717,8 @@ def acquire_lease(
     if server_session_id != discovery.server_session_id:
         raise RuntimeError("SDK bridge lease session 校验失败")
     returned_project = _text(lease.get("projectUri"), "projectUri", max_length=4096)
-    if os.path.normcase(os.path.normpath(returned_project)) != os.path.normcase(
-        os.path.normpath(project_uri)
+    if os.path.normcase(os.path.realpath(returned_project)) != os.path.normcase(
+        os.path.realpath(project_uri)
     ):
         raise RuntimeError("SDK bridge lease 绑定了不同工程")
     expires_at = _text(lease.get("expiresAtUtc"), "expiresAtUtc", max_length=80)

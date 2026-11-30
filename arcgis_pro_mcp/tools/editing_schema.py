@@ -31,7 +31,7 @@ def arcgis_pro_edit_preflight(
 
 @tool(
     name="arcgis_pro_edit_apply",
-    description="在单次 arcpy.da.Editor 会话中原子执行已预检的编辑；失败时回滚，不跨 MCP 请求保留游标。",
+    description="在单次 arcpy.da.Editor 会话中按锁定 OID 集合原子执行已预检的编辑；失败时回滚，不跨 MCP 请求保留游标。",
 )
 def arcgis_pro_edit_apply(
     dataset_path: str,
@@ -43,7 +43,7 @@ def arcgis_pro_edit_apply(
 
 @tool(
     name="arcgis_pro_edit_geometry_preflight",
-    description="按精确 OID 预检 SHAPE@WKT/SHAPE@JSON 几何更新，签发绑定几何内容和 OID digest 的令牌。",
+    description="按精确 OID 预检 SHAPE@WKT/SHAPE@JSON 几何更新，校验几何合法性并签发绑定几何内容和 OID digest 的令牌。",
 )
 def arcgis_pro_edit_geometry_preflight(
     dataset_path: str,

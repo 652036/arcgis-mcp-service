@@ -209,6 +209,146 @@ class ProHostTests(unittest.TestCase):
             self.assertFalse(dead_compat.exists())
             self.assertTrue(live_inst.exists())
 
+    def test_invoke_tool_enforces_project_roots_and_unrooted_opt_out(self) -> None:
+        calls: list[str] = []
+
+        def tool_fn(aprx_path: str) -> str:
+            calls.append(aprx_path)
+            return "ok"
+
+        manager = SimpleNamespace(get_tool=lambda name: SimpleNamespace(fn=tool_fn))
+        fake_mcp = SimpleNamespace(_tool_manager=manager)
+        with tempfile.TemporaryDirectory() as allowed_root, patch.object(server, "mcp", fake_mcp):
+            outside = r"C:\outside\project.aprx"
+            with self.assertRaisesRegex(RuntimeError, "ARCGIS_PRO_MCP_PROJECT_ROOTS"):
+                pro_host._invoke_tool(
+                    "demo",
+                    {"aprx_path": "CURRENT"},
+                    {"ARCGIS_PRO_MCP_PROJECT_ROOTS": allowed_root},
+                    current_project=object(),
+                    current_project_path=outside,
+                )
+            self.assertEqual(calls, [])
+
+            res = pro_host._invoke_tool(
+                "demo",
+                {"aprx_path": "CURRENT"},
+                {
+                    "ARCGIS_PRO_MCP_PROJECT_ROOTS": allowed_root,
+                    "ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT": "1",
+                },
+                current_project=object(),
+                current_project_path=outside,
+            )
+            self.assertEqual(res, "ok")
+            self.assertEqual(calls, ["CURRENT"])
+
+    def test_invoke_tool_enforces_forwarded_profile_and_pydantic_argument_validation(self) -> None:
+        from mcp.server.fastmcp import FastMCP
+
+        local_mcp = FastMCP("pro-host-validation-test")
+        received: list[tuple[str, int]] = []
+
+        @local_mcp.tool(name="arcgis_pro_list_maps")
+        def list_maps(aprx_path: str, limit: int = 10) -> str:
+            received.append((aprx_path, limit))
+            return f"{aprx_path}:{limit}"
+
+        @local_mcp.tool(name="arcgis_pro_create_version")
+        def create_version(aprx_path: str) -> str:
+            return aprx_path
+
+        with patch.object(server, "mcp", local_mcp):
+            # Non-core tool rejected when client forwards ARCGIS_PRO_MCP_TOOL_PROFILE=core
+            with self.assertRaisesRegex(RuntimeError, "不在当前工具配置"):
+                pro_host._invoke_tool(
+                    "arcgis_pro_create_version",
+                    {"aprx_path": "CURRENT"},
+                    {"ARCGIS_PRO_MCP_TOOL_PROFILE": "core"},
+                )
+            # Invalid argument type rejected by Pydantic arg_model
+            with self.assertRaisesRegex(RuntimeError, "参数校验失败"):
+                pro_host._invoke_tool(
+                    "arcgis_pro_list_maps",
+                    {"aprx_path": "CURRENT", "limit": "not_an_int"},
+                    {"ARCGIS_PRO_MCP_TOOL_PROFILE": "core"},
+                )
+            # Unknown argument rejected
+            with self.assertRaisesRegex(RuntimeError, "未知参数"):
+                pro_host._invoke_tool(
+                    "arcgis_pro_list_maps",
+                    {"aprx_path": "CURRENT", "unexpected_param": 1},
+                    {"ARCGIS_PRO_MCP_TOOL_PROFILE": "core"},
+                )
+            # Valid call succeeds with coerced/validated args
+            out = pro_host._invoke_tool(
+                "arcgis_pro_list_maps",
+                {"aprx_path": "CURRENT", "limit": 5},
+                {"ARCGIS_PRO_MCP_TOOL_PROFILE": "core"},
+            )
+            self.assertEqual(out, "CURRENT:5")
+            self.assertEqual(received, [("CURRENT", 5)])
+
+    def test_exclusive_http_server_enforces_max_concurrent_connections(self) -> None:
+        import json
+        import threading
+        import urllib.error
+        import urllib.request
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                entered.set()
+                release.wait(timeout=3.0)
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = pro_host._ExclusiveThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            SlowHandler,
+            max_connections=1,
+        )
+        httpd.daemon_threads = True
+        port = int(httpd.server_address[1])
+        thread = threading.Thread(
+            target=httpd.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            daemon=True,
+        )
+        thread.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        first_status: list[int] = []
+
+        def first_req() -> None:
+            with opener.open(f"http://127.0.0.1:{port}/slow", timeout=3.0) as resp:
+                first_status.append(int(resp.status))
+
+        t1 = threading.Thread(target=first_req, daemon=True)
+        try:
+            t1.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(f"http://127.0.0.1:{port}/second", timeout=2.0)
+            self.assertEqual(ctx.exception.code, 503)
+            err_body = json.loads(ctx.exception.read().decode("utf-8"))
+            self.assertIn("concurrent connections", err_body["error"])
+        finally:
+            release.set()
+            t1.join(timeout=2.0)
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=2.0)
+        self.assertEqual(first_status, [200])
+
 
 if __name__ == "__main__":
     unittest.main()

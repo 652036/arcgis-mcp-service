@@ -257,32 +257,34 @@ class DatasetManagementTests(unittest.TestCase):
 
     def test_domain_read_and_update_helpers_cover_coded_and_range_domains(self) -> None:
         arcpy = _Arcpy()
-        with tempfile.TemporaryDirectory() as root, patch.dict(
-            os.environ,
-            {
-                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
-                "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
-            },
-            clear=True,
-        ):
-            domains = dataset_management.list_domains(arcpy, root)
-            dataset_management.run_alter_domain(
-                arcpy,
-                root,
-                "StatusDomain",
-                new_domain_description="Updated status values",
-            )
-            dataset_management.run_set_range_domain(
-                arcpy,
-                root,
-                "HeightRange",
-                0,
-                250,
-            )
-            dataset_management.run_clear_subtype_field(
-                arcpy,
-                str(Path(root) / "data.gdb" / "Parcels"),
-            )
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = os.path.realpath(raw_root)
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                    "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                },
+                clear=True,
+            ):
+                domains = dataset_management.list_domains(arcpy, root)
+                dataset_management.run_alter_domain(
+                    arcpy,
+                    root,
+                    "StatusDomain",
+                    new_domain_description="Updated status values",
+                )
+                dataset_management.run_set_range_domain(
+                    arcpy,
+                    root,
+                    "HeightRange",
+                    0,
+                    250,
+                )
+                dataset_management.run_clear_subtype_field(
+                    arcpy,
+                    str(Path(root) / "data.gdb" / "Parcels"),
+                )
         self.assertEqual(domains["domains"][0]["coded_values"][0]["code"], "open")
         self.assertEqual(domains["domains"][1]["range"], [0.0, 100.0])
         self.assertEqual(
@@ -296,25 +298,27 @@ class DatasetManagementTests(unittest.TestCase):
 
     def test_attachment_helpers_validate_both_dataset_paths(self) -> None:
         arcpy = _Arcpy()
-        with tempfile.TemporaryDirectory() as root, patch.dict(
-            os.environ,
-            {
-                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
-                "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
-            },
-            clear=True,
-        ):
-            dataset = str(Path(root) / "data.gdb" / "Parcels")
-            matches = str(Path(root) / "attachment_matches.csv")
-            dataset_management.run_add_attachments(
-                arcpy,
-                dataset,
-                "GLOBALID",
-                matches,
-                "REL_GLOBALID",
-                "FILE_PATH",
-                root,
-            )
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = os.path.realpath(raw_root)
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                    "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                },
+                clear=True,
+            ):
+                dataset = str(Path(root) / "data.gdb" / "Parcels")
+                matches = str(Path(root) / "attachment_matches.csv")
+                dataset_management.run_add_attachments(
+                    arcpy,
+                    dataset,
+                    "GLOBALID",
+                    matches,
+                    "REL_GLOBALID",
+                    "FILE_PATH",
+                    root,
+                )
         name, args, _kwargs = arcpy.management.calls[-1]
         self.assertEqual(name, "AddAttachments")
         self.assertEqual(args[0], os.path.normpath(dataset))
@@ -382,20 +386,22 @@ class DatasetManagementTests(unittest.TestCase):
 
     def test_remove_topology_rule_uses_arcpy_two_argument_contract(self) -> None:
         arcpy = _Arcpy()
-        with tempfile.TemporaryDirectory() as output_root, patch.dict(
-            os.environ,
-            {
-                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
-                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": output_root,
-            },
-            clear=True,
-        ):
-            topology = str(Path(output_root) / "data.gdb" / "ParcelTopology")
-            dataset_management.run_remove_rule_from_topology(
-                arcpy,
-                topology,
-                "Must Not Have Gaps (Area)",
-            )
+        with tempfile.TemporaryDirectory() as raw_output_root:
+            output_root = os.path.realpath(raw_output_root)
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                    "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": output_root,
+                },
+                clear=True,
+            ):
+                topology = str(Path(output_root) / "data.gdb" / "ParcelTopology")
+                dataset_management.run_remove_rule_from_topology(
+                    arcpy,
+                    topology,
+                    "Must Not Have Gaps (Area)",
+                )
         name, args, kwargs = arcpy.management.calls[-1]
         self.assertEqual(name, "RemoveRuleFromTopology")
         self.assertEqual(
@@ -407,21 +413,23 @@ class DatasetManagementTests(unittest.TestCase):
     def test_remove_topology_rule_preserves_error_without_guessing_class_id(self) -> None:
         arcpy = _Arcpy()
         arcpy.management = _RejectFriendlyRuleManagement()
-        with tempfile.TemporaryDirectory() as output_root, patch.dict(
-            os.environ,
-            {
-                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
-                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": output_root,
-            },
-            clear=True,
-        ):
-            topology = str(Path(output_root) / "data.gdb" / "PointTopology")
-            with self.assertRaisesRegex(RuntimeError, "ERROR 000800"):
-                dataset_management.run_remove_rule_from_topology(
-                    arcpy,
-                    topology,
-                    "Must Be Disjoint (Point)",
-                )
+        with tempfile.TemporaryDirectory() as raw_output_root:
+            output_root = os.path.realpath(raw_output_root)
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                    "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": output_root,
+                },
+                clear=True,
+            ):
+                topology = str(Path(output_root) / "data.gdb" / "PointTopology")
+                with self.assertRaisesRegex(RuntimeError, "ERROR 000800"):
+                    dataset_management.run_remove_rule_from_topology(
+                        arcpy,
+                        topology,
+                        "Must Be Disjoint (Point)",
+                    )
         self.assertEqual(
             arcpy.management.calls,
             [
@@ -435,47 +443,52 @@ class DatasetManagementTests(unittest.TestCase):
 
     def test_remove_topology_feature_class_uses_participant_name(self) -> None:
         arcpy = _Arcpy()
-        with tempfile.TemporaryDirectory() as output_root, tempfile.TemporaryDirectory() as input_root, patch.dict(
-            os.environ,
-            {
-                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
-                "ARCGIS_PRO_MCP_INPUT_ROOTS": input_root,
-                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": output_root,
-            },
-            clear=True,
-        ):
-            topology = str(Path(output_root) / "data.gdb" / "PointTopology")
-            feature_class = str(Path(input_root) / "data.gdb" / "PointFeatures")
-            dataset_management.run_remove_feature_class_from_topology(
-                arcpy,
-                topology,
-                feature_class,
-            )
+        with tempfile.TemporaryDirectory() as raw_output_root, tempfile.TemporaryDirectory() as raw_input_root:
+            output_root = os.path.realpath(raw_output_root)
+            input_root = os.path.realpath(raw_input_root)
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                    "ARCGIS_PRO_MCP_INPUT_ROOTS": input_root,
+                    "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": output_root,
+                },
+                clear=True,
+            ):
+                topology = str(Path(output_root) / "data.gdb" / "PointTopology")
+                feature_class = str(Path(input_root) / "data.gdb" / "PointFeatures")
+                dataset_management.run_remove_feature_class_from_topology(
+                    arcpy,
+                    topology,
+                    feature_class,
+                )
         name, args, kwargs = arcpy.management.calls[-1]
         self.assertEqual(name, "RemoveFeatureClassFromTopology")
         self.assertEqual(args, (os.path.normpath(topology), "PointFeatures"))
         self.assertEqual(kwargs, {})
 
     def test_delete_relationship_class_requires_relationship_class_data_type(self) -> None:
-        with tempfile.TemporaryDirectory() as output_root, patch.dict(
-            os.environ,
-            {
-                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
-                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": output_root,
-            },
-            clear=True,
-        ):
-            for bad_type in ("FeatureClass", "Workspace", ""):
-                arcpy = _Arcpy(data_type=bad_type)
-                target = str(Path(output_root) / "data.gdb" / "Parcels")
-                with self.subTest(data_type=bad_type):
-                    with self.assertRaisesRegex(RuntimeError, "RelationshipClass"):
-                        dataset_management.run_delete_relationship_class(arcpy, target)
-                    self.assertEqual(arcpy.management.calls, [])
+        with tempfile.TemporaryDirectory() as raw_output_root:
+            output_root = os.path.realpath(raw_output_root)
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                    "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": output_root,
+                },
+                clear=True,
+            ):
+                for bad_type in ("FeatureClass", "Workspace", ""):
+                    arcpy = _Arcpy(data_type=bad_type)
+                    target = str(Path(output_root) / "data.gdb" / "Parcels")
+                    with self.subTest(data_type=bad_type):
+                        with self.assertRaisesRegex(RuntimeError, "RelationshipClass"):
+                            dataset_management.run_delete_relationship_class(arcpy, target)
+                        self.assertEqual(arcpy.management.calls, [])
 
-            rc_arcpy = _Arcpy(data_type="RelationshipClass")
-            rc_path = str(Path(output_root) / "data.gdb" / "OriginDestination")
-            messages = dataset_management.run_delete_relationship_class(rc_arcpy, rc_path)
+                rc_arcpy = _Arcpy(data_type="RelationshipClass")
+                rc_path = str(Path(output_root) / "data.gdb" / "OriginDestination")
+                messages = dataset_management.run_delete_relationship_class(rc_arcpy, rc_path)
         self.assertEqual(messages, ["message-0"])
         self.assertEqual(
             rc_arcpy.management.calls,

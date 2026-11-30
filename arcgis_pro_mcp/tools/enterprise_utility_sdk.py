@@ -371,10 +371,22 @@ def arcgis_pro_disable_editor_tracking(
 
 @tool(
     name="arcgis_pro_add_global_ids",
-    description="为最多 50 个受控 .sde 数据集补充 GlobalID 并逐一复核；已有 GlobalID 时跳过。",
+    description=(
+        "为最多 50 个受控 .sde 数据集或位于 ARCGIS_PRO_MCP_GP_OUTPUT_ROOT 内的本地 .gdb FileGDB "
+        "数据集补充 GlobalID 并逐一复核；本地 .gdb 须设置 confirm=true，已有 GlobalID 时幂等跳过。"
+    ),
 )
-def arcgis_pro_add_global_ids(dataset_paths: list[str]) -> str:
-    result = _srv.schema_maintenance.add_global_ids(_srv._arcpy(), dataset_paths)
+def arcgis_pro_add_global_ids(
+    dataset_paths: list[str],
+    confirm: bool = False,
+    confirm_dataset_paths: list[str] | None = None,
+) -> str:
+    result = _srv.schema_maintenance.add_global_ids(
+        _srv._arcpy(),
+        dataset_paths,
+        confirm=confirm,
+        confirm_dataset_paths=confirm_dataset_paths,
+    )
     result["ok"] = True
     return _srv._json_dumps(result)
 

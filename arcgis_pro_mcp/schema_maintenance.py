@@ -8,6 +8,7 @@ and an exact target confirmation.
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -30,8 +31,12 @@ from arcgis_pro_mcp._gp_common import (
     validated_enum as _enum,
 )
 from arcgis_pro_mcp.paths import (
+    path_under_root,
     require_allow_destructive,
     require_allow_enterprise_write,
+    require_allow_write,
+    require_gp_output_root_mandatory,
+    validate_gp_output_path,
     validate_input_path_optional,
 )
 
@@ -436,13 +441,303 @@ def disable_editor_tracking(
     }
 
 
+_EXTERNAL_CONN_RE = re.compile(r"\.(?:sde|ags)(?:[\\/]|$)", re.IGNORECASE)
+_SDE_PATH_RE = re.compile(r"\.sde(?:[\\/]|$)", re.IGNORECASE)
+
+
+def _is_sde_path(raw: str) -> bool:
+    return isinstance(raw, str) and bool(_SDE_PATH_RE.search(raw.strip().strip('"')))
+
+
+def _find_gdb_container(path: str) -> tuple[str, str] | None:
+    current = os.path.normpath(path)
+    rel_parts: list[str] = []
+    while current:
+        if os.path.splitext(current)[1].casefold() == ".gdb":
+            rel = os.path.join(*reversed(rel_parts)) if rel_parts else ""
+            return current, rel
+        parent, leaf = os.path.split(current)
+        if parent == current:
+            break
+        if leaf:
+            rel_parts.append(leaf)
+        current = parent
+    return None
+
+
+def _canonical_local_file_gdb_dataset(
+    dataset_path: str,
+    label: str,
+    gp_output_root: str,
+) -> tuple[str, str]:
+    validated = validate_gp_output_path(dataset_path, label, create_parent=False)
+    found = _find_gdb_container(validated)
+    if found is None:
+        raise RuntimeError(f"{label} 必须位于 .sde 企业地理数据库或受控 .gdb FileGDB 内")
+    gdb_container, rel_inside = found
+    if not rel_inside or rel_inside in {".", ".."}:
+        raise RuntimeError(f"{label} 必须指向 .gdb 内的具体数据集或要素数据集，而非 .gdb 根目录")
+    if _EXTERNAL_CONN_RE.search(rel_inside):
+        raise RuntimeError(f"{label} 不能包含 .sde/.ags 路径段")
+
+    gdb_real = os.path.normpath(os.path.realpath(gdb_container))
+    if os.path.splitext(gdb_real)[1].casefold() != ".gdb":
+        raise RuntimeError(f"{label} 规范化后的容器不是 .gdb FileGDB：{gdb_real}")
+    if _EXTERNAL_CONN_RE.search(gdb_real):
+        raise RuntimeError(f"{label} 规范化路径不能位于 .sde/.ags 外部连接内")
+    if not path_under_root(gdb_real, gp_output_root):
+        raise RuntimeError(
+            f"{label} 规范化后的 .gdb 必须位于 ARCGIS_PRO_MCP_GP_OUTPUT_ROOT 内：{gp_output_root}"
+        )
+
+    canonical_dataset = os.path.normpath(os.path.join(gdb_real, rel_inside))
+    if not path_under_root(canonical_dataset, gdb_real) or not path_under_root(
+        canonical_dataset, gp_output_root
+    ):
+        raise RuntimeError(
+            f"{label} 必须位于 ARCGIS_PRO_MCP_GP_OUTPUT_ROOT 内的同一 .gdb FileGDB 中"
+        )
+    return canonical_dataset, gdb_real
+
+
+def _verify_local_gdb_workspace(arcpy: Any, gdb_real: str, label: str) -> None:
+    describe = getattr(arcpy, "Describe", None)
+    if not callable(describe):
+        return
+    try:
+        ws_desc = describe(gdb_real)
+    except Exception:  # noqa: BLE001
+        return
+    ws_type = str(getattr(ws_desc, "workspaceType", "") or "").strip()
+    if ws_type and ws_type.casefold() != "localdatabase":
+        raise RuntimeError(
+            f"{label} 所属工作空间不是本地 FileGDB（workspaceType={ws_type!r}）"
+        )
+
+
+def _discover_feature_dataset_members(
+    arcpy: Any,
+    gdb_real: str,
+    fd_path: str,
+) -> list[str]:
+    members: list[str] = []
+    da = getattr(arcpy, "da", None)
+    walk = getattr(da, "Walk", None) if da is not None else None
+    if callable(walk):
+        for dirpath, _dirnames, filenames in walk(fd_path) or []:
+            for filename in filenames or []:
+                members.append(os.path.normpath(os.path.join(str(dirpath), str(filename))))
+        if members:
+            return members
+
+    list_fcs = getattr(arcpy, "ListFeatureClasses", None)
+    env_mgr = getattr(arcpy, "EnvManager", None)
+    if callable(list_fcs) and callable(env_mgr):
+        fd_name = os.path.basename(fd_path)
+        with env_mgr(workspace=gdb_real):
+            names = list_fcs(feature_dataset=fd_name) or []
+        for name in names:
+            text = str(name).strip()
+            if text:
+                members.append(os.path.normpath(os.path.join(fd_path, text)))
+        if members:
+            return members
+
+    describe = getattr(arcpy, "Describe", None)
+    if callable(describe):
+        try:
+            fd_desc = describe(fd_path)
+        except Exception:  # noqa: BLE001
+            fd_desc = None
+        children = getattr(fd_desc, "children", None) if fd_desc is not None else None
+        for child in children or []:
+            child_path = str(getattr(child, "catalogPath", "") or "").strip()
+            if not child_path:
+                child_name = str(getattr(child, "name", "") or "").strip()
+                if child_name:
+                    child_path = os.path.join(fd_path, child_name)
+            if child_path:
+                members.append(os.path.normpath(child_path))
+    return members
+
+
+def _expand_local_gdb_target(
+    arcpy: Any,
+    canonical_path: str,
+    gdb_real: str,
+    gp_output_root: str,
+    label: str,
+) -> tuple[list[str], str | None]:
+    desc = arcpy.Describe(canonical_path)
+    data_type = str(getattr(desc, "dataType", "") or "").strip().casefold()
+    parent = os.path.normpath(os.path.dirname(canonical_path))
+
+    fd_path: str | None = None
+    if data_type == "featuredataset":
+        fd_path = canonical_path
+    elif os.path.normcase(parent) != os.path.normcase(gdb_real):
+        fd_path = parent
+
+    if fd_path is None:
+        return [canonical_path], None
+
+    discovered = _discover_feature_dataset_members(arcpy, gdb_real, fd_path)
+    raw_members = list(discovered)
+    if data_type != "featuredataset":
+        if all(os.path.normcase(item) != os.path.normcase(canonical_path) for item in raw_members):
+            raw_members.append(canonical_path)
+    elif not raw_members:
+        raise RuntimeError(f"{label} 要素数据集内未发现可验证的成员数据集：{fd_path}")
+
+    validated_members: list[str] = []
+    seen: set[str] = set()
+    for member_index, member in enumerate(raw_members):
+        member_canonical, member_gdb_real = _canonical_local_file_gdb_dataset(
+            member,
+            f"{label}.feature_dataset_member[{member_index}]",
+            gp_output_root,
+        )
+        if os.path.normcase(member_gdb_real) != os.path.normcase(gdb_real):
+            raise RuntimeError(
+                f"{label} 要素数据集包含跨工作空间成员，已拒绝就地 AddGlobalIDs：{member_canonical}"
+            )
+        folded = os.path.normcase(member_canonical)
+        if folded not in seen:
+            seen.add(folded)
+            validated_members.append(member_canonical)
+    return validated_members, fd_path
+
+
+def _add_global_ids_local_file_gdb(
+    arcpy: Any,
+    dataset_paths: list[str],
+    *,
+    confirm: bool,
+    confirm_dataset_paths: list[str] | None,
+) -> dict[str, Any]:
+    require_allow_write()
+    gp_output_root = require_gp_output_root_mandatory()
+    if confirm is not True:
+        raise RuntimeError(
+            "本地 FileGDB 就地添加 GlobalID 必须显式设置 confirm=true"
+        )
+    if confirm_dataset_paths is not None:
+        if not isinstance(confirm_dataset_paths, list) or confirm_dataset_paths != dataset_paths:
+            raise RuntimeError("confirm_dataset_paths 必须精确回显 dataset_paths")
+
+    canonical_targets: list[str] = []
+    target_gdbs: list[str] = []
+    for index, value in enumerate(dataset_paths):
+        canonical, gdb_real = _canonical_local_file_gdb_dataset(
+            value,
+            f"dataset_paths[{index}]",
+            gp_output_root,
+        )
+        canonical_targets.append(canonical)
+        target_gdbs.append(gdb_real)
+
+    if len({os.path.normcase(value) for value in canonical_targets}) != len(canonical_targets):
+        raise RuntimeError("dataset_paths 不能包含重复路径")
+
+    verified_gdbs: set[str] = set()
+    expanded_paths: list[str] = []
+    expanded_seen: set[str] = set()
+    feature_datasets: list[str] = []
+    for index, (target_path, gdb_real) in enumerate(
+        zip(canonical_targets, target_gdbs, strict=True)
+    ):
+        gdb_key = os.path.normcase(gdb_real)
+        if gdb_key not in verified_gdbs:
+            _verify_local_gdb_workspace(arcpy, gdb_real, f"dataset_paths[{index}]")
+            verified_gdbs.add(gdb_key)
+        _require_exists(arcpy, target_path, f"dataset_paths[{index}]")
+        members, fd_path = _expand_local_gdb_target(
+            arcpy,
+            target_path,
+            gdb_real,
+            gp_output_root,
+            f"dataset_paths[{index}]",
+        )
+        if fd_path and all(
+            os.path.normcase(existing_fd) != os.path.normcase(fd_path)
+            for existing_fd in feature_datasets
+        ):
+            feature_datasets.append(fd_path)
+        for member in members:
+            member_key = os.path.normcase(member)
+            if member_key not in expanded_seen:
+                expanded_seen.add(member_key)
+                expanded_paths.append(member)
+
+    pending: list[str] = []
+    existing: dict[str, str] = {}
+    for path in expanded_paths:
+        _require_exists(arcpy, path, "dataset_path")
+        _require_schema_lock(arcpy, path)
+        field = _global_id_field(arcpy, path)
+        if field:
+            existing[path] = field
+        else:
+            pending.append(path)
+
+    result = None
+    if pending:
+        result = _management_tool(arcpy, "AddGlobalIDs")(
+            pending[0] if len(pending) == 1 else pending
+        )
+
+    fields: dict[str, str] = dict(existing)
+    for path in pending:
+        field = _global_id_field(arcpy, path)
+        if not field:
+            raise RuntimeError(
+                "AddGlobalIDs 已返回但无法验证 GlobalID 字段；不要自动重试"
+            )
+        fields[path] = field
+
+    response: dict[str, Any] = {
+        "storage_scope": "local_file_gdb",
+        "dataset_paths": canonical_targets,
+        "changed": bool(pending),
+        "updated_count": len(pending),
+        "already_present_count": len(existing),
+        "global_id_fields": [
+            {"dataset_path": path, "field_name": fields[path]} for path in expanded_paths
+        ],
+        "messages": _messages(result) if result is not None else [],
+    }
+    if feature_datasets:
+        response["feature_datasets"] = feature_datasets
+        response["expanded_dataset_paths"] = expanded_paths
+    return response
+
+
 def add_global_ids(
     arcpy: Any,
     dataset_paths: list[str],
+    *,
+    confirm: bool = False,
+    confirm_dataset_paths: list[str] | None = None,
 ) -> dict[str, Any]:
-    require_allow_enterprise_write()
     if not isinstance(dataset_paths, list) or not dataset_paths or len(dataset_paths) > 50:
         raise RuntimeError("dataset_paths 必须为包含 1 到 50 个路径的数组")
+    for index, value in enumerate(dataset_paths):
+        if not isinstance(value, str) or not value.strip():
+            raise RuntimeError(f"dataset_paths[{index}] 必须为非空路径字符串")
+
+    sde_flags = [_is_sde_path(value) for value in dataset_paths]
+    if any(sde_flags) and not all(sde_flags):
+        raise RuntimeError("dataset_paths 不能混用 .sde 企业地理数据库与本地 FileGDB 路径")
+
+    if not all(sde_flags):
+        return _add_global_ids_local_file_gdb(
+            arcpy,
+            dataset_paths,
+            confirm=confirm,
+            confirm_dataset_paths=confirm_dataset_paths,
+        )
+
+    require_allow_enterprise_write()
     paths = [_enterprise_dataset(value, f"dataset_paths[{index}]") for index, value in enumerate(dataset_paths)]
     if len({value.casefold() for value in paths}) != len(paths):
         raise RuntimeError("dataset_paths 不能包含重复路径")
@@ -470,6 +765,7 @@ def add_global_ids(
             )
         fields[path] = field
     return {
+        "storage_scope": "enterprise_sde",
         "dataset_paths": paths,
         "changed": bool(pending),
         "updated_count": len(pending),

@@ -532,6 +532,142 @@ class MultiWindowTests(unittest.TestCase):
         self.assertTrue(live.path.exists())
         self.assertTrue(all(not path.exists() for path in stale_paths))
 
+    def test_scoped_status_on_disconnected_default_never_redirects_bare_current_to_other_window(self):
+        a, b = self.two_hosts()
+        pro_attach.select_window(process_id=101)
+        pro_attach.host_status(process_id=202, confirm_target=True)
+
+        a.httpd.shutdown()
+        a.httpd.server_close()
+        a.thread.join(timeout=2)
+        a.stopped = True
+        a.path.unlink(missing_ok=True)
+
+        # Scoped status probe on disconnected default window A must NOT clear _SELECTED_WINDOW.
+        a_status = json.loads(server.arcgis_pro_window_status(process_id=101))
+        self.assertFalse(a_status["window_attached"])
+        with self.assertRaisesRegex(RuntimeError, "不会自动改连"):
+            self.proxy()(aprx_path="CURRENT")
+        self.assertEqual(b.calls, [])
+
+        # Non-confirming status probe (used by environment_info / capabilities) also keeps A pinned.
+        passive = pro_attach.host_status(confirm_target=False)
+        self.assertFalse(passive["window_attached"])
+        self.assertTrue(passive["selected_window_disconnected"])
+        with self.assertRaisesRegex(RuntimeError, "不会自动改连"):
+            self.proxy()(aprx_path="CURRENT")
+        self.assertEqual(b.calls, [])
+
+        # Explicit select_window intentionally switches bare CURRENT to window B.
+        pro_attach.select_window(process_id=202)
+        self.assertEqual(json.loads(self.proxy()(aprx_path="CURRENT"))["pid"], 202)
+        self.assertEqual(len(b.calls), 1)
+
+    def test_unconfirmed_explicit_pid_error_mentions_target_pid_not_other_window(self):
+        a, _ = self.two_hosts()
+        pro_attach.select_window(process_id=101)
+        with self.assertRaises(RuntimeError) as ctx:
+            self.proxy()(aprx_path="CURRENT:202")
+        message = str(ctx.exception)
+        self.assertIn("202", message)
+        self.assertIn("arcgis_pro_window_status(process_id=202)", message)
+        self.assertNotIn(a.state["project"], message)
+
+    def test_loopback_3xx_redirect_is_rejected_without_following_or_leaking_token(self):
+        trap_hits: list[tuple[str, dict[str, str]]] = []
+
+        class TrapHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                trap_hits.append((self.path, dict(self.headers)))
+                self.send_response(200)
+                self.end_headers()
+
+            def do_POST(self):
+                trap_hits.append((self.path, dict(self.headers)))
+                self.send_response(200)
+                self.end_headers()
+
+        trap = ThreadingHTTPServer(("127.0.0.1", 0), TrapHandler)
+        trap.daemon_threads = True
+        trap_port = trap.server_address[1]
+        trap_thread = threading.Thread(target=trap.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        trap_thread.start()
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _redirect(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{trap_port}/steal")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = _redirect
+            do_POST = _redirect
+
+        redirector = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redirector.daemon_threads = True
+        redir_port = redirector.server_address[1]
+        redir_thread = threading.Thread(
+            target=redirector.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        redir_thread.start()
+        try:
+            endpoint = pro_attach._HostEndpoint(
+                f"http://127.0.0.1:{redir_port}",
+                "super-secret-window-token",
+                {"pid": 555, "session_id": "sess555", "port": redir_port},
+            )
+            self.assertIsNone(pro_attach._probe_endpoint(endpoint))
+            snapshot = {
+                "ok": True,
+                "ready": True,
+                "pid": 555,
+                "session_id": "sess555",
+                "project": r"C:\GIS\redir.aprx",
+                "_endpoint_base": f"http://127.0.0.1:{redir_port}",
+                "_endpoint_token": "super-secret-window-token",
+            }
+            pro_attach.confirm_host_target(snapshot)
+            with self.assertRaisesRegex(RuntimeError, "HTTP 302|redirect"):
+                pro_attach.host_call("probe", {"aprx_path": "CURRENT"}, snapshot)
+            self.assertEqual(trap_hits, [])
+        finally:
+            redirector.shutdown()
+            redirector.server_close()
+            redir_thread.join(timeout=2)
+            trap.shutdown()
+            trap.server_close()
+            trap_thread.join(timeout=2)
+
+    def test_current_host_call_enforces_explicit_project_roots_and_opt_out(self):
+        a = self.host(101, r"C:\GIS\outside.aprx")
+        pro_attach.select_window(process_id=101)
+        with tempfile.TemporaryDirectory() as allowed_root:
+            with patch.dict(
+                os.environ,
+                {"ARCGIS_PRO_MCP_PROJECT_ROOTS": allowed_root},
+                clear=False,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "ARCGIS_PRO_MCP_PROJECT_ROOTS"):
+                    self.proxy()(aprx_path="CURRENT")
+                self.assertEqual(a.calls, [])
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_PROJECT_ROOTS": allowed_root,
+                    "ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT": "1",
+                },
+                clear=False,
+            ):
+                result = json.loads(self.proxy()(aprx_path="CURRENT"))
+                self.assertEqual(result["pid"], 101)
+                self.assertEqual(len(a.calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

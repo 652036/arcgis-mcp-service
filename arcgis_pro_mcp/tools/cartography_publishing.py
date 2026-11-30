@@ -3,13 +3,117 @@
 from __future__ import annotations
 
 import json
+import math
 import os
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from arcgis_pro_mcp.tools._registry import SERVER_PROXY as _srv
 from arcgis_pro_mcp.tools._registry import tool
 
 SERVER_EXPORTS: tuple[str, ...] = ("_clamp_dpi", "_find_layout_text_element", "_symbology_template_path", "_publishing_arcpy", "_chart_member",)
+
+_LAYOUT_PAGE_UNIT_LIMITS: dict[str, tuple[float, float]] = {
+    # Physical max = 200 in, default margin = 0.5 in, converted consistently per unit.
+    "INCH": (200.0, 0.5),
+    "CENTIMETER": (508.0, 1.27),
+    "MILLIMETER": (5080.0, 12.7),
+    "POINT": (14400.0, 36.0),
+}
+
+
+def _non_empty_error(exc: Exception, context: str, limit: int = 500) -> str:
+    raw = _srv._safe_error(exc, limit).strip()
+    exc_type = type(exc).__name__
+    if raw:
+        return f"{context}（{exc_type}: {raw}）"
+    return f"{context}（{exc_type}：ArcPy 未返回具体错误文本）"
+
+
+def _safe_bool_attr(obj: Any, attr: str) -> bool:
+    try:
+        return bool(getattr(obj, attr, False))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _layer_supports(layer: Any, capability: str) -> bool | None:
+    supports_fn = getattr(layer, "supports", None)
+    if not callable(supports_fn):
+        return None
+    try:
+        return bool(supports_fn(capability))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _layer_kind_label(layer: Any) -> str:
+    if _safe_bool_attr(layer, "isGroupLayer"):
+        return "组图层"
+    if _safe_bool_attr(layer, "isRasterLayer"):
+        return "栅格图层"
+    if _safe_bool_attr(layer, "isWebLayer"):
+        return "Web 图层"
+    if _safe_bool_attr(layer, "isBasemapLayer"):
+        return "底图图层"
+    if _safe_bool_attr(layer, "isNetworkAnalystLayer"):
+        return "网络分析图层"
+    if _safe_bool_attr(layer, "isFeatureLayer"):
+        return "要素图层"
+    return "图层"
+
+
+def _parse_layout_dimension(value: Any, label: str, max_value: float, units: str) -> float:
+    if isinstance(value, bool):
+        raise RuntimeError(f"{label} 必须为有限正数，不能为布尔值")
+    try:
+        dim = float(value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"{label} 必须为有限正数") from exc
+    if not math.isfinite(dim):
+        raise RuntimeError(f"{label} 必须为有限正数（不能为 NaN 或 Inf）")
+    if dim <= 0.0:
+        raise RuntimeError(f"{label} 必须大于 0（当前值：{dim}）")
+    if dim > max_value:
+        raise RuntimeError(f"{label}={dim} 超出单位 {units} 允许的最大值 {max_value:g}")
+    return dim
+
+
+def _validate_layout_page(
+    page_width: Any,
+    page_height: Any,
+    page_units: str,
+) -> tuple[float, float, str, float]:
+    units = str(page_units or "").strip().upper()
+    if units not in _LAYOUT_PAGE_UNIT_LIMITS:
+        allowed = ", ".join(_LAYOUT_PAGE_UNIT_LIMITS)
+        raise RuntimeError(f"page_units 不受支持：{page_units!r}；允许值：{allowed}")
+    max_dim, default_margin = _LAYOUT_PAGE_UNIT_LIMITS[units]
+    width = _parse_layout_dimension(page_width, "page_width", max_dim, units)
+    height = _parse_layout_dimension(page_height, "page_height", max_dim, units)
+    margin = min(default_margin, width / 10.0, height / 10.0)
+    if not math.isfinite(margin) or margin < 0.0:
+        margin = 0.0
+    usable_w = width - 2.0 * margin
+    usable_h = height - 2.0 * margin
+    if (
+        usable_w <= 0.0
+        or usable_h <= 0.0
+        or (width - margin) <= margin
+        or (height - margin) <= margin
+    ):
+        margin = 0.0
+        usable_w = width
+        usable_h = height
+    if not (
+        math.isfinite(usable_w)
+        and math.isfinite(usable_h)
+        and usable_w > 0.0
+        and usable_h > 0.0
+    ):
+        raise RuntimeError(f"页面尺寸 {width}×{height} {units} 扣除边距后可绘制宽高必须均大于 0")
+    return width, height, units, margin
 
 @tool(
     name="arcgis_pro_list_layouts",
@@ -700,28 +804,52 @@ def arcgis_pro_update_legend_items(
 
 @tool(
     name="arcgis_pro_create_layout",
-    description="",
+    description=(
+        "按指定尺寸与单位创建新布局并可选绑定默认地图框。"
+        "page_units 仅允许 INCH（≤200）、CENTIMETER（≤508）、MILLIMETER（≤5080）、POINT（≤14400），"
+        "大小写不敏感；非法或超限尺寸将显式报错而非静默截断。"
+    ),
 )
 def arcgis_pro_create_layout(
     aprx_path: str,
     layout_name: str,
-    page_width: float = 11.0,
-    page_height: float = 8.5,
-    page_units: str = "INCH",
+    page_width: Annotated[
+        float,
+        Field(description="页面宽度（有限正数，上限随 page_units 按物理等价 200 in 换算）。"),
+    ] = 11.0,
+    page_height: Annotated[
+        float,
+        Field(description="页面高度（有限正数，上限随 page_units 按物理等价 200 in 换算）。"),
+    ] = 8.5,
+    page_units: Annotated[
+        str,
+        Field(
+            description=(
+                "页面单位（大小写不敏感），可选：INCH（最大 200，默认边距 0.5）、"
+                "CENTIMETER（最大 508，默认边距 1.27）、"
+                "MILLIMETER（最大 5080，默认边距 12.7）、"
+                "POINT（最大 14400，默认边距 36）。"
+            )
+        ),
+    ] = "INCH",
     map_name: str = "",
     create_map_frame: bool = True,
     mapframe_name: str = "Map Frame",
 ) -> str:
+    """Create a layout with unit-consistent physical bounds and margins.
+
+    Allowed ``page_units`` (case-insensitive):
+    - ``INCH``: max 200.0, default margin 0.5
+    - ``CENTIMETER``: max 508.0, default margin 1.27
+    - ``MILLIMETER``: max 5080.0, default margin 12.7
+    - ``POINT``: max 14400.0, default margin 36.0
+    """
     _srv.require_allow_write()
-    arcpy, project, path = _srv._open_project(aprx_path)
     ln = layout_name.strip()
     if not ln:
         raise RuntimeError("layout_name 不能为空")
-    w = max(1.0, min(float(page_width), 200.0))
-    h = max(1.0, min(float(page_height), 200.0))
-    units = (page_units or "INCH").strip().upper()
-    if units not in {"INCH", "CENTIMETER", "MILLIMETER", "POINT"}:
-        raise RuntimeError("page_units 须为 INCH/CENTIMETER/MILLIMETER/POINT")
+    w, h, units, margin = _validate_layout_page(page_width, page_height, page_units)
+    arcpy, project, path = _srv._open_project(aprx_path)
     lyt = project.createLayout(w, h, units)
     lyt.name = ln
     map_frame = None
@@ -735,7 +863,6 @@ def arcgis_pro_create_layout(
             _srv._delete_project_item(project, lyt)
             raise RuntimeError("当前 ArcGIS Pro 不支持 Layout.createMapFrame")
         try:
-            margin = min(0.5, w / 10, h / 10)
             points = [
                 arcpy.Point(margin, margin),
                 arcpy.Point(w - margin, margin),
@@ -752,7 +879,7 @@ def arcgis_pro_create_layout(
                 _srv._delete_project_item(project, lyt)
             except Exception:  # noqa: BLE001
                 pass
-            raise RuntimeError(f"创建地图框失败，布局已回滚：{_srv._safe_error(ex, 500)}") from ex
+            raise RuntimeError(f"创建地图框失败，布局已回滚：{_non_empty_error(ex, 'createMapFrame')}") from ex
     return _srv._json_dumps(
         {
             "ok": True,
@@ -762,6 +889,7 @@ def arcgis_pro_create_layout(
             "page_width": w,
             "page_height": h,
             "page_units": units,
+            "mapframe_margin": margin if create_map_frame else None,
             "map_name": str(getattr(target_map, "name", "")) if target_map is not None else None,
             "mapframe_name": str(getattr(map_frame, "name", "")) if map_frame is not None else None,
             "verified": lyt in list(project.listLayouts()),
@@ -824,18 +952,117 @@ def arcgis_pro_export_map_to_image(
 
 @tool(
     name="arcgis_pro_list_layer_renderers",
-    description="",
+    description="读取图层的符号系统（要素渲染器 renderer 或栅格着色器 colorizer）；对组图层、不支持符号系统或损坏数据源返回结构化状态。",
 )
 def arcgis_pro_list_layer_renderers(
     aprx_path: str,
     map_name: str,
     layer_name: str,
 ) -> str:
-    _, project, path = _srv._open_project(aprx_path)
-    m = _srv._get_map(project, map_name)
-    lyr = _srv._find_layer(m, layer_name)
-    info = _srv.symbology.symbology_info(lyr)
-    info.update({"aprx_path": path, "map_name": map_name, "layer_name": layer_name})
+    try:
+        _, project, path = _srv._open_project(aprx_path)
+        m = _srv._get_map(project, map_name)
+        lyr = _srv._find_layer(m, layer_name)
+    except Exception as exc:  # noqa: BLE001
+        if str(exc).strip():
+            raise
+        raise RuntimeError(_non_empty_error(exc, f"定位图层 {layer_name!r} 失败")) from exc
+
+    resolved_name = str(getattr(lyr, "name", layer_name) or layer_name)
+    if _safe_bool_attr(lyr, "isGroupLayer"):
+        return _srv._json_dumps(
+            {
+                "ok": True,
+                "aprx_path": path,
+                "map_name": map_name,
+                "layer_name": resolved_name,
+                "supported": False,
+                "status": "unsupported",
+                "reason": f"组图层 {resolved_name!r} 不支持符号系统（SYMBOLOGY）；请针对组内子要素图层或栅格图层调用此工具。",
+            }
+        )
+
+    is_broken = _safe_bool_attr(lyr, "isBroken")
+    kind_label = _layer_kind_label(lyr)
+    supports_sym = _layer_supports(lyr, "SYMBOLOGY")
+    if supports_sym is False:
+        if is_broken and (
+            _safe_bool_attr(lyr, "isFeatureLayer") or _safe_bool_attr(lyr, "isRasterLayer")
+        ):
+            return _srv._json_dumps(
+                {
+                    "ok": False,
+                    "aprx_path": path,
+                    "map_name": map_name,
+                    "layer_name": resolved_name,
+                    "supported": True,
+                    "status": "broken_source",
+                    "reason": f"{kind_label} {resolved_name!r} 数据源已损坏（isBroken=True），无法读取符号系统。",
+                }
+            )
+        return _srv._json_dumps(
+            {
+                "ok": True,
+                "aprx_path": path,
+                "map_name": map_name,
+                "layer_name": resolved_name,
+                "supported": False,
+                "status": "unsupported",
+                "reason": f"{kind_label} {resolved_name!r} 不支持符号系统（SYMBOLOGY）。",
+            }
+        )
+
+    try:
+        info = _srv.symbology.symbology_info(lyr)
+    except Exception as exc:  # noqa: BLE001
+        if is_broken or _safe_bool_attr(lyr, "isBroken"):
+            return _srv._json_dumps(
+                {
+                    "ok": False,
+                    "aprx_path": path,
+                    "map_name": map_name,
+                    "layer_name": resolved_name,
+                    "supported": True,
+                    "status": "broken_source",
+                    "reason": _non_empty_error(
+                        exc, f"{kind_label} {resolved_name!r} 数据源已损坏，无法读取符号系统"
+                    ),
+                }
+            )
+        if isinstance(exc, AttributeError) or "不公开 renderer 或 colorizer" in str(exc):
+            return _srv._json_dumps(
+                {
+                    "ok": True,
+                    "aprx_path": path,
+                    "map_name": map_name,
+                    "layer_name": resolved_name,
+                    "supported": False,
+                    "status": "unsupported",
+                    "reason": f"{kind_label} {resolved_name!r} 未公开 renderer 或 colorizer 符号系统。",
+                }
+            )
+        return _srv._json_dumps(
+            {
+                "ok": False,
+                "aprx_path": path,
+                "map_name": map_name,
+                "layer_name": resolved_name,
+                "supported": True,
+                "status": "inspection_error",
+                "reason": _non_empty_error(exc, f"读取{kind_label} {resolved_name!r} 符号系统失败"),
+            }
+        )
+
+    info.update(
+        {
+            "ok": True,
+            "aprx_path": path,
+            "map_name": map_name,
+            "layer_name": resolved_name,
+            "supported": True,
+            "status": "ok",
+        }
+    )
     return _srv._json_dumps(info)
 
 
@@ -1005,12 +1232,26 @@ def arcgis_pro_bind_map_frame(
 
 @tool(
     name="arcgis_pro_layout_upsert_element",
-    description="语义化创建或更新文本、图片、地图框、图例、比例尺、指北针、网格或表框元素。",
+    description=(
+        "语义化创建或更新布局元素。element_type 可选值（大小写不敏感）："
+        "TEXT、PICTURE、MAP_FRAME、LEGEND、NORTH_ARROW、SCALE_BAR、DUAL_SCALE_BAR、GRID、TABLE_FRAME"
+        "（兼容 TEXT_ELEMENT、PICTURE_ELEMENT、MAPFRAME_ELEMENT、LEGEND_ELEMENT、"
+        "NORTH_ARROW_ELEMENT、SCALE_BAR_ELEMENT、GRID_ELEMENT、TABLEFRAME_ELEMENT 等别名）。"
+    ),
 )
 def arcgis_pro_layout_upsert_element(
     aprx_path: str,
     layout_name: str,
-    element_type: str,
+    element_type: Annotated[
+        str,
+        Field(
+            description=(
+                "元素类型（大小写不敏感），可选：TEXT、PICTURE、MAP_FRAME、LEGEND、"
+                "NORTH_ARROW、SCALE_BAR、DUAL_SCALE_BAR、GRID、TABLE_FRAME"
+                "（同时接受 *_ELEMENT 别名，如 TEXT_ELEMENT、MAPFRAME_ELEMENT）。"
+            )
+        ),
+    ],
     name: str,
     x: float | None = None,
     y: float | None = None,
@@ -1031,6 +1272,13 @@ def arcgis_pro_layout_upsert_element(
     style_category: str = "",
     style_name: str = "",
 ) -> str:
+    """Create or update a semantic layout element.
+
+    Allowed ``element_type`` values (case-insensitive):
+    ``TEXT``, ``PICTURE``, ``MAP_FRAME``, ``LEGEND``, ``NORTH_ARROW``,
+    ``SCALE_BAR``, ``DUAL_SCALE_BAR``, ``GRID``, ``TABLE_FRAME``
+    (plus ArcPy ``*_ELEMENT`` aliases such as ``TEXT_ELEMENT`` and ``MAPFRAME_ELEMENT``).
+    """
     arcpy, project, path = _srv._open_project(aprx_path)
     layout = _srv._get_layout(project, layout_name)
     map_obj = _srv._get_map(project, map_name) if map_name.strip() else None
@@ -1138,11 +1386,112 @@ def arcgis_pro_export_map_series_pdf(
     return _srv._json_dumps(result)
 
 
-@tool(name="arcgis_pro_list_label_classes", description="列出图层标注类的名称、表达式、SQL、语言和可见状态。")
+@tool(name="arcgis_pro_list_label_classes", description="列出图层标注类的名称、表达式、SQL、语言和可见状态；对组图层或不支持标注类的图层返回结构化状态。")
 def arcgis_pro_list_label_classes(aprx_path: str, map_name: str, layer_name: str) -> str:
-    _, project, path = _srv._open_project(aprx_path)
-    values = _srv.cartography.list_label_classes(_srv._find_layer(_srv._get_map(project, map_name), layer_name))
-    return _srv._json_dumps({"ok": True, "aprx_path": path, "label_classes": values, "count": len(values)})
+    try:
+        _, project, path = _srv._open_project(aprx_path)
+        layer = _srv._find_layer(_srv._get_map(project, map_name), layer_name)
+    except Exception as exc:  # noqa: BLE001
+        if str(exc).strip():
+            raise
+        raise RuntimeError(_non_empty_error(exc, f"定位图层 {layer_name!r} 失败")) from exc
+
+    resolved_name = str(getattr(layer, "name", layer_name) or layer_name)
+    if _safe_bool_attr(layer, "isGroupLayer"):
+        return _srv._json_dumps(
+            {
+                "ok": True,
+                "aprx_path": path,
+                "map_name": map_name,
+                "layer_name": resolved_name,
+                "supported": False,
+                "status": "unsupported",
+                "reason": f"组图层 {resolved_name!r} 不支持标注类（SHOWLABELS）；请针对组内子要素图层调用此工具。",
+                "label_classes": [],
+                "count": 0,
+            }
+        )
+
+    if _safe_bool_attr(layer, "isRasterLayer"):
+        return _srv._json_dumps(
+            {
+                "ok": True,
+                "aprx_path": path,
+                "map_name": map_name,
+                "layer_name": resolved_name,
+                "supported": False,
+                "status": "unsupported",
+                "reason": f"栅格图层 {resolved_name!r} 不支持标注类（SHOWLABELS）。",
+                "label_classes": [],
+                "count": 0,
+            }
+        )
+
+    supports_labels = _layer_supports(layer, "SHOWLABELS")
+    if supports_labels is None:
+        supports_labels = _layer_supports(layer, "LABELCLASSES")
+    if supports_labels is False or not callable(getattr(layer, "listLabelClasses", None)):
+        kind_label = _layer_kind_label(layer)
+        return _srv._json_dumps(
+            {
+                "ok": True,
+                "aprx_path": path,
+                "map_name": map_name,
+                "layer_name": resolved_name,
+                "supported": False,
+                "status": "unsupported",
+                "reason": f"{kind_label} {resolved_name!r} 不支持标注类（SHOWLABELS）。",
+                "label_classes": [],
+                "count": 0,
+            }
+        )
+
+    try:
+        values = _srv.cartography.list_label_classes(layer)
+    except Exception as exc:  # noqa: BLE001
+        kind_label = _layer_kind_label(layer)
+        if _safe_bool_attr(layer, "isBroken"):
+            return _srv._json_dumps(
+                {
+                    "ok": False,
+                    "aprx_path": path,
+                    "map_name": map_name,
+                    "layer_name": resolved_name,
+                    "supported": True,
+                    "status": "broken_source",
+                    "reason": _non_empty_error(
+                        exc, f"{kind_label} {resolved_name!r} 数据源已损坏，无法读取标注类"
+                    ),
+                    "label_classes": [],
+                    "count": 0,
+                }
+            )
+        return _srv._json_dumps(
+            {
+                "ok": False,
+                "aprx_path": path,
+                "map_name": map_name,
+                "layer_name": resolved_name,
+                "supported": True,
+                "status": "inspection_error",
+                "reason": _non_empty_error(exc, f"读取{kind_label} {resolved_name!r} 标注类失败"),
+                "label_classes": [],
+                "count": 0,
+            }
+        )
+
+    return _srv._json_dumps(
+        {
+            "ok": True,
+            "aprx_path": path,
+            "map_name": map_name,
+            "layer_name": resolved_name,
+            "supported": True,
+            "status": "ok" if values else "empty",
+            "label_classes": values,
+            "count": len(values),
+        }
+    )
 
 
 @tool(name="arcgis_pro_upsert_label_class", description="创建或更新标注类的表达式、过滤 SQL、语言和可见状态。")

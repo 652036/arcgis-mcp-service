@@ -60,7 +60,18 @@ def _network_identity(value: Any) -> str:
 
 def _confirm_network(value: Any, expected_network: str) -> str:
     identity = _network_identity(value)
-    if expected_network != identity:
+    if isinstance(value, str):
+        raw = str(expected_network or "").strip().strip('"')
+        if not raw:
+            raise RuntimeError("expected_network 必须精确回显 Utility Network 路径/URI/名称")
+        candidate = (
+            os.path.normpath(os.path.realpath(os.path.expanduser(raw)))
+            if (os.path.isabs(raw) or raw.startswith("\\\\"))
+            else raw
+        )
+        if candidate != identity:
+            raise RuntimeError("expected_network 必须精确回显 Utility Network 路径/URI/名称")
+    elif expected_network != identity:
         raise RuntimeError("expected_network 必须精确回显 Utility Network 路径/URI/名称")
     return identity
 

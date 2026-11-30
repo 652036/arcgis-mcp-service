@@ -287,3 +287,12 @@ class ProAttachTests(unittest.TestCase):
                 for handler in pro_attach._DIRECT_HTTP_OPENER.handlers
             )
         )
+
+    def test_direct_http_opener_disables_redirects(self) -> None:
+        redirect_handlers = [
+            handler
+            for handler in pro_attach._DIRECT_HTTP_OPENER.handlers
+            if isinstance(handler, pro_attach.urllib.request.HTTPRedirectHandler)
+        ]
+        self.assertEqual(len(redirect_handlers), 1)
+        self.assertIsInstance(redirect_handlers[0], pro_attach._NoRedirectHandler)

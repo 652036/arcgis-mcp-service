@@ -144,7 +144,13 @@ def _prepare_output(
         require_allow_destructive()
         if not overwrite:
             raise RuntimeError("输出已存在；overwrite=true 并精确回显 confirm_overwrite_path 才能覆盖")
-        if normalize_path(confirm_overwrite_path) != normalize_path(output):
+        confirm_raw = str(confirm_overwrite_path or "").strip().strip('"')
+        confirm_cmp = (
+            os.path.normpath(os.path.realpath(os.path.expanduser(confirm_raw)))
+            if confirm_raw and (os.path.isabs(confirm_raw) or confirm_raw.startswith("\\\\"))
+            else normalize_path(confirm_raw)
+        )
+        if not confirm_raw or confirm_cmp != normalize_path(output):
             raise RuntimeError("confirm_overwrite_path 必须精确回显 output_path")
     parent = os.path.dirname(output)
     if parent:

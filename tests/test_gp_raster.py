@@ -19,25 +19,27 @@ class RasterGeoprocessingTests(unittest.TestCase):
         arcpy = SimpleNamespace(
             sa=SimpleNamespace(Reclassify=reclassify, RemapRange=remap_range)
         )
-        with tempfile.TemporaryDirectory() as root, patch.dict(
-            os.environ,
-            {
-                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
-                "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
-                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
-            },
-            clear=True,
-        ):
-            source = Path(root, "input.tif")
-            source.touch()
-            output = Path(root, "output.tif")
-            gp_raster.run_reclassify(
-                arcpy,
-                str(source),
-                "Value",
-                "0 10 1;10.5 20 2",
-                str(output),
-            )
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = os.path.realpath(raw_root)
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                    "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                    "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+                },
+                clear=True,
+            ):
+                source = Path(root, "input.tif")
+                source.touch()
+                output = Path(root, "output.tif")
+                gp_raster.run_reclassify(
+                    arcpy,
+                    str(source),
+                    "Value",
+                    "0 10 1;10.5 20 2",
+                    str(output),
+                )
 
         remap_range.assert_called_once_with([[0, 10, 1], [10.5, 20, 2]])
         reclassify.assert_called_once_with(
@@ -55,25 +57,27 @@ class RasterGeoprocessingTests(unittest.TestCase):
                 TopoToRaster=topo_to_raster,
             ),
         )
-        with tempfile.TemporaryDirectory() as root, patch.dict(
-            os.environ,
-            {
-                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
-                "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
-                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
-            },
-            clear=True,
-        ):
-            source = Path(root, "points.shp")
-            source.touch()
-            output = Path(root, "surface.tif")
-            gp_raster.run_topo_to_raster(
-                arcpy,
-                str(source),
-                str(output),
-                25,
-                "HEIGHT",
-            )
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = os.path.realpath(raw_root)
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                    "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                    "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+                },
+                clear=True,
+            ):
+                source = Path(root, "points.shp")
+                source.touch()
+                output = Path(root, "surface.tif")
+                gp_raster.run_topo_to_raster(
+                    arcpy,
+                    str(source),
+                    str(output),
+                    25,
+                    "HEIGHT",
+                )
 
         topo_point_elevation.assert_called_once_with(
             [[os.path.normpath(str(source)), "HEIGHT"]]

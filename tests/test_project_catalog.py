@@ -53,7 +53,7 @@ class _Project:
 class ProjectCatalogTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
-        self.root = self.temp.name
+        self.root = os.path.realpath(self.temp.name)
         self.project = _Project(self.root)
         self.env = patch.dict(
             os.environ,
