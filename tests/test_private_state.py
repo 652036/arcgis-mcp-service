@@ -177,7 +177,7 @@ class PrivateStateTests(unittest.TestCase):
                         patch.object(private_state, "_windows_owner_and_dacl_are_private", return_value=True)
                     )
                     stack.enter_context(
-                        patch.object(private_state, "_windows_ancestor_dir_is_safe", return_value=True)
+                        patch.object(private_state, "_ancestors_are_trusted", return_value=True)
                     )
                 write_private_json(path, {"session_id": "ok"}, temp_tag="session-a")
 
