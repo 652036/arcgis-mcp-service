@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-11-30
+
 ### 多 ArcGIS Pro 窗口
 - Python宿主按进程和会话独立发布私有记录，默认端口冲突时自动分配空闲回环端口；显式固定端口仍严格执行。
 - 新增 `arcgis_pro_list_windows`、`arcgis_pro_select_window`。现有工程工具支持 `CURRENT:进程号`，逐次调用独立路由和确认，支持同一MCP连接并行请求不同窗口。
@@ -46,7 +48,7 @@
 - 深化窗口路由、路径边界、通用 GP/编辑与脱敏安全加固：已选默认窗口断开时保持失败关闭钉住而不静默回退；回环桥接客户端使用禁止 3xx 重定向的 HTTP opener；为 `publishing.py` `.sd` 归档增加私有暂存与严格 ZIP/清单防 TOCTOU 校验；在 `paths.py` 中强化 `realpath` 后的 `.sde`/`.ags` 校验、拦截 Win32 尾随点/空格并返回规范路径；收紧 `gp_generic.py` 的 Input/Output 方向与容器校验；在 `editing.py` 中加入 OID 集合锁与确认令牌自过期清理；在 `session_refs.py` 中补齐淘汰清理；在 `redaction.py` 与 `SecretRedactor.cs` 中扩展转义引号、URL 编码键名与 `cookie` 头脱敏。
 
 ### 修复
-- 真实工程端到端修复：在 `raster_checked.py` / `raster_runtime.py` 中兼容整型 GeoTIFF `.tif.vat.dbf` 属性表并修正 checked-clip 边界平局 QA；为 `create_layout` 增加页面单位范围校验并在图层变更前检查图层能力；为 `raster_info` 增加快速元数据路径并为 `sdk_bridge_status` 增加快速只读发现；在 `_open_project` 导入 `arcpy` 前预校验工程路径；将 Arcade 校验器升级为词法扫描器；并在 `da_read.py` / `live_analysis.py` 中补充几何预检与截断元数据。
+- 栅格、布局、编辑与发现链路可靠性修复：在 `raster_checked.py` / `raster_runtime.py` 中兼容整型 GeoTIFF `.tif.vat.dbf` 属性表并修正 checked-clip 边界平局 QA；为 `create_layout` 增加页面单位范围校验并在图层变更前检查图层能力；为 `raster_info` 增加快速元数据路径并为 `sdk_bridge_status` 增加快速只读发现；在 `_open_project` 导入 `arcpy` 前预校验工程路径；将 Arcade 校验器升级为词法扫描器；并在 `da_read.py` / `live_analysis.py` 中补充几何预检与截断元数据。
 - 多窗口可靠性与目录同步：宿主重启或断开时精准清理 `_SELECTED_WINDOW` 避免 `host_status` 死锁；全链路强制执行 `ARCGIS_PRO_MCP_HOST_PORT` 精确端口钉住；回环窗口请求绕过系统与环境变量 HTTP 代理；并发探测并安全清理已退出 PID 的残留状态文件；将 `pro_host.py` `/events` 100ms 轮询升级为 `threading.Condition`；对齐 `arcgis_pro_server_capabilities`（`tools_require_allow_write` / `tools_require_window`）与 `tool_protocol.py`；在 `gp_allowlist.list_registered_gp_tools()` 补齐遗漏的 16 个已注册 GP 工具。
 - 运行期正确性与热路径修复：`da_write.delete_selected` 前通过上下文管理器关闭 `SearchCursor`；为 `editing.py` 增加一次性 nonce 防重放及 `startOperation()` 异常安全清理；删除关系类前校验 `dataType == "RelationshipClass"`；修复 `live_analysis.py` 4 处错误 ArcPy 模块名并对超大单元格/几何做安全截断；消除 `da_read.py` 重复 `ListFields` 调用；在 `gp_raster.py` 像素扫描前快速校验栅格缩放/偏移；在 `raster_checked.py` 显式配置 GDAL/OSR 异常模式。
 - 独立 MCP 服务现在使用专用 UTF-8 协议管道，并将原生标准输出诊断转到标准错误流，避免 ArcPy 本地编码消息、Win32 输出或脚本关闭 Python 标准输入破坏 JSON-RPC 通信。
