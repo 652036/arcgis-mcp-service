@@ -90,12 +90,13 @@ class EnterpriseGdbTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
-        self.workspace = str(Path(self.temp_dir.name) / "owner.sde")
+        root = os.path.realpath(self.temp_dir.name)
+        self.workspace = str(Path(root) / "owner.sde")
         self.dataset = str(Path(self.workspace) / "OWNER.Roads")
         self.write_env = {
             "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
             "ARCGIS_PRO_MCP_ALLOW_ENTERPRISE_WRITE": "1",
-            "ARCGIS_PRO_MCP_INPUT_ROOTS": self.temp_dir.name,
+            "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
         }
         self.destructive_env = {
             **self.write_env,

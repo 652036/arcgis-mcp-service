@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -28,6 +29,23 @@ _ENV_KEYS = {
 _PATH_ENV_KEYS = frozenset({"snap_raster", "mask"})
 _FLOW_DIRECTION_TYPES = frozenset({"D8", "MFD", "DINF"})
 _FLOW_ACCUMULATION_TYPES = frozenset({"FLOAT", "INTEGER", "DOUBLE"})
+_PIXEL_TYPE_TO_VALUETYPE: dict[str, str] = {
+    "U1": "0",
+    "U2": "1",
+    "U4": "2",
+    "U8": "3",
+    "S8": "4",
+    "U16": "5",
+    "S16": "6",
+    "U32": "7",
+    "S32": "8",
+    "F32": "9",
+    "F64": "10",
+    "C8": "11",
+    "C16": "12",
+    "C64": "13",
+    "C128": "14",
+}
 
 
 def extension_status(
@@ -148,6 +166,30 @@ def _extent(extent: Any) -> dict[str, float] | None:
     return result or None
 
 
+def _format_property_number(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        if value.is_integer() and abs(value) < 1e15:
+            return str(int(value))
+        return str(value)
+    text = str(value).strip()
+    return text or None
+
+
+def _safe_attr(obj: Any, attr: str) -> Any:
+    if obj is None:
+        return None
+    try:
+        return getattr(obj, attr, None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _raster_property(arcpy: Any, path: str, property_name: str) -> str | None:
     getter = getattr(getattr(arcpy, "management", None), "GetRasterProperties", None)
     if not callable(getter):
@@ -160,7 +202,7 @@ def _raster_property(arcpy: Any, path: str, property_name: str) -> str | None:
 
 
 def raster_info(arcpy: Any, raster_path: str) -> dict[str, Any]:
-    """Return a consolidated raster metadata snapshot."""
+    """Return a consolidated raster metadata snapshot without triggering statistics."""
     path = validate_input_path_optional(raster_path, "raster_path")
     exists = getattr(arcpy, "Exists", None)
     if callable(exists) and not bool(exists(path)):
@@ -187,10 +229,74 @@ def raster_info(arcpy: Any, raster_path: str) -> dict[str, Any]:
             "wkt": spatial_reference.exportToString() if callable(getattr(spatial_reference, "exportToString", None)) else None,
         }
     properties: dict[str, str] = {}
-    for name in ("MINIMUM", "MAXIMUM", "MEAN", "STD", "VALUETYPE", "BANDCOUNT", "CELLSIZEX", "CELLSIZEY"):
+    raster_cls = getattr(arcpy, "Raster", None)
+    raster_obj: Any = None
+    raster_loaded = False
+    if callable(raster_cls):
+        try:
+            raster_obj = raster_cls(path)
+            raster_loaded = True
+            for prop_key, attr_name in (
+                ("minimum", "minimum"),
+                ("maximum", "maximum"),
+                ("mean", "mean"),
+                ("std", "standardDeviation"),
+            ):
+                formatted = _format_property_number(_safe_attr(raster_obj, attr_name))
+                if formatted is not None:
+                    properties[prop_key] = formatted
+            pixel_type = _safe_attr(raster_obj, "pixelType") or payload["pixel_type"]
+            band_count = _safe_attr(raster_obj, "bandCount")
+            if band_count is None:
+                band_count = payload["band_count"]
+            cell_x = _safe_attr(raster_obj, "meanCellWidth")
+            if cell_x is None:
+                cell_x = payload["mean_cell_width"]
+            cell_y = _safe_attr(raster_obj, "meanCellHeight")
+            if cell_y is None:
+                cell_y = payload["mean_cell_height"]
+        except Exception:  # noqa: BLE001
+            pixel_type = payload["pixel_type"]
+            band_count = payload["band_count"]
+            cell_x = payload["mean_cell_width"]
+            cell_y = payload["mean_cell_height"]
+        finally:
+            raster_obj = None
+    else:
+        pixel_type = payload["pixel_type"]
+        band_count = payload["band_count"]
+        cell_x = payload["mean_cell_width"]
+        cell_y = payload["mean_cell_height"]
+
+    if isinstance(pixel_type, str):
+        vt = _PIXEL_TYPE_TO_VALUETYPE.get(pixel_type.strip().upper())
+        if vt is not None:
+            properties["valuetype"] = vt
+    formatted_bands = _format_property_number(band_count)
+    if formatted_bands is not None:
+        properties["bandcount"] = formatted_bands
+    formatted_cx = _format_property_number(cell_x)
+    if formatted_cx is not None:
+        properties["cellsizex"] = formatted_cx
+    formatted_cy = _format_property_number(cell_y)
+    if formatted_cy is not None:
+        properties["cellsizey"] = formatted_cy
+
+    # Fall back to GetRasterProperties only for metadata keys not already resolved.
+    # When arcpy.Raster loaded successfully, missing stats mean statistics are not cached;
+    # avoid calling GetRasterProperties for stats so inspection never computes/persists them.
+    fallback_keys: tuple[str, ...] = (
+        ("VALUETYPE", "BANDCOUNT", "CELLSIZEX", "CELLSIZEY")
+        if raster_loaded
+        else ("MINIMUM", "MAXIMUM", "MEAN", "STD", "VALUETYPE", "BANDCOUNT", "CELLSIZEX", "CELLSIZEY")
+    )
+    for name in fallback_keys:
+        key = name.lower()
+        if key in properties:
+            continue
         value = _raster_property(arcpy, path, name)
         if value is not None:
-            properties[name.lower()] = value
+            properties[key] = value
     payload["properties"] = properties
     return payload
 

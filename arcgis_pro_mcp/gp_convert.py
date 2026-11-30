@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from typing import Any
 
 from arcgis_pro_mcp.paths import (
@@ -13,16 +14,92 @@ from arcgis_pro_mcp.paths import (
     validate_output_name,
 )
 
+_GDB_CONTAINER_EXTENSIONS = frozenset({".gdb", ".geodatabase", ".mdb", ".gpkg", ".sqlite"})
+
+
+@contextmanager
+def _overwrite_disabled(arcpy: Any):
+    manager = getattr(arcpy, "EnvManager", None)
+    if not callable(manager):
+        raise RuntimeError("当前 ArcPy 缺少 EnvManager，无法强制 overwriteOutput=False")
+    with manager(overwriteOutput=False):
+        yield
+
+
+def _is_geodatabase_workspace(workspace_path: str) -> bool:
+    return os.path.splitext(workspace_path)[1].lower() in _GDB_CONTAINER_EXTENSIONS
+
+
+def _target_exists(arcpy: Any, path: str) -> bool:
+    exists = getattr(arcpy, "Exists", None)
+    if callable(exists):
+        try:
+            if bool(exists(path)):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return os.path.lexists(path)
+
+
+def _prepare_table_target(arcpy: Any, out_path: str, out_name: str) -> tuple[str, str, str]:
+    op = validate_gp_output_path(out_path, "out_path")
+    on = validate_output_name(out_name, "out_name")
+    is_gdb = _is_geodatabase_workspace(op)
+    names_to_check: list[str] = [on]
+    effective_name = on
+    if not is_gdb and not os.path.splitext(on)[1]:
+        effective_name = f"{on}.dbf"
+        names_to_check.append(effective_name)
+    validator = getattr(arcpy, "ValidateTableName", None)
+    if callable(validator):
+        try:
+            native_name = validator(on, op)
+        except Exception:  # noqa: BLE001
+            native_name = None
+        if isinstance(native_name, str) and native_name.strip():
+            cleaned = validate_output_name(native_name, "out_name")
+            if cleaned not in names_to_check:
+                names_to_check.append(cleaned)
+            if not is_gdb and not os.path.splitext(cleaned)[1]:
+                dbf_name = f"{cleaned}.dbf"
+                if dbf_name not in names_to_check:
+                    names_to_check.append(dbf_name)
+    validated_candidates: list[str] = []
+    for candidate_name in names_to_check:
+        validated = validate_gp_output_path(
+            os.path.join(op, candidate_name), "output", create_parent=False
+        )
+        if validated not in validated_candidates:
+            validated_candidates.append(validated)
+    for candidate in validated_candidates:
+        if _target_exists(arcpy, candidate):
+            raise RuntimeError(f"输出表已存在，拒绝覆盖：{candidate}")
+    target = validate_gp_output_path(
+        os.path.join(op, effective_name), "output", create_parent=False
+    )
+    return op, on, target
+
+
+def _run_table_to_table_checked(arcpy: Any, inf: str, op: str, on: str, target: str) -> str:
+    with _overwrite_disabled(arcpy):
+        result = arcpy.conversion.TableToTable(inf, op, on)
+    get_output = getattr(result, "getOutput", None)
+    if callable(get_output):
+        try:
+            actual = get_output(0)
+        except Exception:  # noqa: BLE001
+            actual = None
+        if isinstance(actual, str) and actual.strip():
+            return validate_gp_output_path(actual, "output", create_parent=False)
+    return target
+
 
 def run_table_to_table(arcpy: Any, in_rows: str, out_path: str, out_name: str) -> str:
     require_allow_write()
     require_gp_output_root_mandatory()
     inf = validate_input_path_optional(in_rows, "in_rows")
-    op = validate_gp_output_path(out_path, "out_path")
-    on = validate_output_name(out_name, "out_name")
-    target = validate_gp_output_path(os.path.join(op, on), "output", create_parent=False)
-    arcpy.conversion.TableToTable(inf, op, on)
-    return target
+    op, on, target = _prepare_table_target(arcpy, out_path, out_name)
+    return _run_table_to_table_checked(arcpy, inf, op, on, target)
 
 
 def run_import_csv_to_table(arcpy: Any, in_csv: str, out_path: str, out_name: str) -> str:
@@ -32,11 +109,8 @@ def run_import_csv_to_table(arcpy: Any, in_csv: str, out_path: str, out_name: st
     inf = validate_input_path_optional(in_csv, "in_csv")
     if not inf.lower().endswith((".csv", ".txt", ".tab")):
         raise RuntimeError("in_csv 应为分隔文本文件（.csv/.txt/.tab）")
-    op = validate_gp_output_path(out_path, "out_path")
-    on = validate_output_name(out_name, "out_name")
-    target = validate_gp_output_path(os.path.join(op, on), "output", create_parent=False)
-    arcpy.conversion.TableToTable(inf, op, on)
-    return target
+    op, on, target = _prepare_table_target(arcpy, out_path, out_name)
+    return _run_table_to_table_checked(arcpy, inf, op, on, target)
 
 
 def run_excel_to_table(arcpy: Any, input_excel: str, out_table: str, sheet: str = "") -> None:

@@ -11,14 +11,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
+import shutil
+import stat
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from arcgis_pro_mcp.paths import (
     path_under_root,
+    publish_overwrite_allowed,
     require_absolute,
     require_allow_public_share,
     require_allow_publish,
@@ -26,6 +32,10 @@ from arcgis_pro_mcp.paths import (
     validate_input_path_optional,
     validate_new_output_in_export_root,
     validate_output_in_export_root,
+)
+from arcgis_pro_mcp.private_state import (
+    create_private_staging_directory,
+    secure_private_file,
 )
 from arcgis_pro_mcp.redaction import redact_sensitive as _redact
 
@@ -43,7 +53,9 @@ _INLINE_URL_CRED_RE = re.compile(
 )
 _MAX_SDDRAFT_BYTES = 16 * 1024 * 1024
 _MAX_SD_MEMBER_BYTES = 5 * 1024 * 1024
+_MAX_SD_TOTAL_INSPECT_BYTES = 16 * 1024 * 1024
 _MAX_SD_INSPECT_ENTRIES = 256
+_RECOGNIZED_MANIFEST_ROOTS = frozenset({"svcmanifest", "servicedefinition", "sddraft"})
 _OVERWRITE_KEYS = frozenset(
     {"overwriteexistingservice", "overwrite", "replaceexistingservice", "replaceservice"}
 )
@@ -210,6 +222,62 @@ def _is_truthy(value: Any) -> bool:
     return str(value or "").strip().lower() in {"true", "1", "yes"}
 
 
+def _is_falsy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return not value
+    return str(value or "").strip().lower() in {"false", "0", "no"}
+
+
+def _new_detected() -> dict[str, bool]:
+    return {
+        "recognized_manifest": False,
+        "overwrite": False,
+        "overwrite_explicit_new": False,
+        "overwrite_unknown": False,
+        "public": False,
+        "organization": False,
+    }
+
+
+def _apply_policy_key_value(
+    detected: dict[str, bool],
+    key: str,
+    raw_value: Any,
+    *,
+    strict_manifest_type: bool = False,
+) -> None:
+    val = str(raw_value or "").strip().lower()
+    if key in _OVERWRITE_KEYS:
+        detected["recognized_manifest"] = True
+        if _is_truthy(raw_value):
+            detected["overwrite"] = True
+        elif _is_falsy(raw_value):
+            detected["overwrite_explicit_new"] = True
+        else:
+            detected["overwrite_unknown"] = True
+    elif key in _PUBLIC_KEYS:
+        if _is_truthy(raw_value) or val in {"public", "everyone"}:
+            detected["public"] = True
+    elif key in _ORG_KEYS:
+        if _is_truthy(raw_value) or val in {"share_organization", "organization"}:
+            detected["organization"] = True
+    elif key in _SHARING_LEVEL_KEYS:
+        if val in {"everyone", "public"}:
+            detected["public"] = True
+        elif val in {"organization", "org"}:
+            detected["organization"] = True
+    elif key == "type":
+        if "esriservicedefinitiontype_replacement" in val:
+            detected["recognized_manifest"] = True
+            detected["overwrite"] = True
+        elif val == "esriservicedefinitiontype_new":
+            detected["recognized_manifest"] = True
+            detected["overwrite_explicit_new"] = True
+        elif val.startswith("esriservicedefinitiontype_") or (strict_manifest_type and val):
+            detected["recognized_manifest"] = True
+            detected["overwrite_unknown"] = True
+
+
 def _inspect_xml_bytes(raw: bytes, label: str) -> dict[str, bool]:
     ascii_probe = raw.replace(b"\x00", b"").lower()
     if b"<!doctype" in ascii_probe or b"<!entity" in ascii_probe:
@@ -219,34 +287,25 @@ def _inspect_xml_bytes(raw: bytes, label: str) -> dict[str, bool]:
     except ET.ParseError as exc:
         raise RuntimeError(f"{label} 不是有效的 XML 文档，拒绝继续") from exc
 
-    detected = {"overwrite": False, "public": False, "organization": False}
-
-    def _apply_key_value(key: str, raw_value: str) -> None:
-        val = raw_value.strip().lower()
-        if key in _OVERWRITE_KEYS:
-            if _is_truthy(val):
-                detected["overwrite"] = True
-        elif key in _PUBLIC_KEYS:
-            if _is_truthy(val) or val in {"public", "everyone"}:
-                detected["public"] = True
-        elif key in _ORG_KEYS:
-            if _is_truthy(val) or val in {"share_organization", "organization"}:
-                detected["organization"] = True
-        elif key in _SHARING_LEVEL_KEYS:
-            if val in {"everyone", "public"}:
-                detected["public"] = True
-            elif val in {"organization", "org"}:
-                detected["organization"] = True
-        elif key == "type" and "esriservicedefinitiontype_replacement" in val:
-            detected["overwrite"] = True
+    detected = _new_detected()
+    root_tag = _local_xml_name(root.tag)
+    root_is_manifest = root_tag in _RECOGNIZED_MANIFEST_ROOTS
+    if root_is_manifest:
+        detected["recognized_manifest"] = True
+    direct_children = set(root)
 
     for elem in root.iter():
         tag = _local_xml_name(elem.tag)
         text = (elem.text or "").strip()
-        if tag == "type" and "esriservicedefinitiontype_replacement" in text.lower():
-            detected["overwrite"] = True
+        if tag == "type":
+            _apply_policy_key_value(
+                detected,
+                "type",
+                text,
+                strict_manifest_type=root_is_manifest and elem in direct_children,
+            )
         elif tag in _OVERWRITE_KEYS or tag in _PUBLIC_KEYS or tag in _ORG_KEYS or tag in _SHARING_LEVEL_KEYS:
-            _apply_key_value(tag, text)
+            _apply_policy_key_value(detected, tag, text)
         elif tag == "propertysetproperty":
             prop_key = ""
             prop_val = ""
@@ -257,12 +316,12 @@ def _inspect_xml_bytes(raw: bytes, label: str) -> dict[str, bool]:
                 elif child_tag == "value":
                     prop_val = (child.text or "").strip()
             if prop_key:
-                _apply_key_value(prop_key, prop_val)
+                _apply_policy_key_value(detected, prop_key, prop_val)
 
         for attr_name, attr_value in elem.attrib.items():
             attr_local = _local_xml_name(attr_name)
             if attr_local in _OVERWRITE_KEYS or attr_local in _PUBLIC_KEYS or attr_local in _ORG_KEYS or attr_local in _SHARING_LEVEL_KEYS:
-                _apply_key_value(attr_local, attr_value)
+                _apply_policy_key_value(detected, attr_local, attr_value)
 
     return detected
 
@@ -274,22 +333,9 @@ def _inspect_json_payload(payload: Any, detected: dict[str, bool]) -> None:
             if isinstance(value, (dict, list)):
                 _inspect_json_payload(value, detected)
                 continue
-            val = str(value).strip().lower() if value is not None else ""
-            if key in _OVERWRITE_KEYS and _is_truthy(value):
-                detected["overwrite"] = True
-            elif key in _PUBLIC_KEYS and (_is_truthy(value) or val in {"public", "everyone"}):
-                detected["public"] = True
-            elif key in _ORG_KEYS and (
-                _is_truthy(value) or val in {"share_organization", "organization"}
-            ):
-                detected["organization"] = True
-            elif key in _SHARING_LEVEL_KEYS:
-                if val in {"everyone", "public"}:
-                    detected["public"] = True
-                elif val in {"organization", "org"}:
-                    detected["organization"] = True
-            elif key == "type" and "esriservicedefinitiontype_replacement" in val:
-                detected["overwrite"] = True
+            if value is None:
+                continue
+            _apply_policy_key_value(detected, key, value)
     elif isinstance(payload, list):
         for item in payload:
             _inspect_json_payload(item, detected)
@@ -302,11 +348,18 @@ def _enforce_artifact_policy(
     overwrite_existing_service: bool,
     artifact_kind: str,
 ) -> None:
+    if not detected["recognized_manifest"]:
+        raise RuntimeError(f"{artifact_kind} 缺少可识别的服务定义清单，拒绝继续")
     if detected["overwrite"]:
         require_allow_publish_overwrite()
         if not overwrite_existing_service:
             raise RuntimeError(
                 f"{artifact_kind} 内嵌覆盖/替换现有服务配置，但未声明 overwrite_existing_service=True"
+            )
+    elif detected["overwrite_unknown"] or not detected["overwrite_explicit_new"]:
+        if not overwrite_existing_service or not publish_overwrite_allowed():
+            raise RuntimeError(
+                f"{artifact_kind} 无法确认非覆盖服务定义类型（缺少明确 New/overwrite=false 声明），拒绝继续"
             )
     if detected["public"]:
         require_allow_public_share()
@@ -331,6 +384,8 @@ def _validate_sddraft_policy(
         raise RuntimeError(f"sddraft 文件超过安全大小上限（{_MAX_SDDRAFT_BYTES} 字节），拒绝打包")
     with open(sddraft_path, "rb") as handle:
         raw = handle.read(_MAX_SDDRAFT_BYTES + 1)
+    if len(raw) > _MAX_SDDRAFT_BYTES:
+        raise RuntimeError(f"sddraft 文件超过安全大小上限（{_MAX_SDDRAFT_BYTES} 字节），拒绝打包")
     detected = _inspect_xml_bytes(raw, "sddraft")
     _enforce_artifact_policy(
         detected,
@@ -341,13 +396,52 @@ def _validate_sddraft_policy(
     return detected
 
 
+def _normalize_zip_entry_name(filename: str) -> str:
+    raw = filename.replace("\\", "/")
+    if raw.startswith("/") or raw.startswith("../") or "/../" in raw or raw == "..":
+        raise RuntimeError(f"sd 压缩包包含非法路径条目 {filename}，拒绝发布")
+    normalized = posixpath.normpath(raw).lstrip("/")
+    if not normalized or normalized in {".", ".."} or normalized.startswith("../"):
+        raise RuntimeError(f"sd 压缩包包含非法路径条目 {filename}，拒绝发布")
+    return normalized.lower()
+
+
+def _read_zip_member(
+    archive: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    max_member_bytes: int,
+    remaining_total_bytes: int,
+) -> bytes:
+    if info.file_size > max_member_bytes:
+        raise RuntimeError(
+            f"sd 内部清单 {info.filename} 超过安全大小上限，拒绝发布"
+        )
+    if info.file_size > remaining_total_bytes:
+        raise RuntimeError(
+            f"sd 压缩包累计解压清单大小超过安全上限（{_MAX_SD_TOTAL_INSPECT_BYTES} 字节），拒绝发布"
+        )
+    limit = min(max_member_bytes, remaining_total_bytes)
+    with archive.open(info, "r") as stream:
+        member_bytes = stream.read(limit + 1)
+    if len(member_bytes) > max_member_bytes:
+        raise RuntimeError(
+            f"sd 内部清单 {info.filename} 解压后超过安全大小上限，拒绝发布"
+        )
+    if len(member_bytes) > remaining_total_bytes:
+        raise RuntimeError(
+            f"sd 压缩包累计解压清单大小超过安全上限（{_MAX_SD_TOTAL_INSPECT_BYTES} 字节），拒绝发布"
+        )
+    return member_bytes
+
+
 def _validate_sd_policy(
     sd_path: str,
     *,
     sharing_level: str,
     overwrite_existing_service: bool,
 ) -> dict[str, bool]:
-    detected = {"overwrite": False, "public": False, "organization": False}
+    detected = _new_detected()
     with open(sd_path, "rb") as handle:
         prefix = handle.read(64)
     if zipfile.is_zipfile(sd_path):
@@ -356,18 +450,28 @@ def _validate_sd_policy(
                 infos = archive.infolist()
                 if len(infos) > _MAX_SD_INSPECT_ENTRIES:
                     raise RuntimeError("sd 压缩包条目数量超过安全上限，拒绝发布")
+                seen_names: set[str] = set()
+                total_inspected_bytes = 0
                 for info in infos:
                     if info.is_dir():
                         continue
-                    lower_name = info.filename.lower()
-                    if not lower_name.endswith((".sddraft", ".xml", ".json")):
-                        continue
-                    if info.file_size > _MAX_SD_MEMBER_BYTES:
+                    normalized_name = _normalize_zip_entry_name(info.filename)
+                    if normalized_name in seen_names:
                         raise RuntimeError(
-                            f"sd 内部清单 {info.filename} 超过安全大小上限，拒绝发布"
+                            f"sd 压缩包包含重复条目 {info.filename}，拒绝发布"
                         )
-                    member_bytes = archive.read(info.filename)
-                    if lower_name.endswith((".sddraft", ".xml")):
+                    seen_names.add(normalized_name)
+                    if not normalized_name.endswith((".sddraft", ".xml", ".json")):
+                        continue
+                    remaining = _MAX_SD_TOTAL_INSPECT_BYTES - total_inspected_bytes
+                    member_bytes = _read_zip_member(
+                        archive,
+                        info,
+                        max_member_bytes=_MAX_SD_MEMBER_BYTES,
+                        remaining_total_bytes=remaining,
+                    )
+                    total_inspected_bytes += len(member_bytes)
+                    if normalized_name.endswith((".sddraft", ".xml")):
                         sub = _inspect_xml_bytes(member_bytes, f"sd:{info.filename}")
                         for key in detected:
                             detected[key] = detected[key] or sub[key]
@@ -389,6 +493,8 @@ def _validate_sd_policy(
         if len(raw) > _MAX_SDDRAFT_BYTES:
             raise RuntimeError("sd XML 内容超过安全大小上限，拒绝发布")
         detected = _inspect_xml_bytes(raw, "sd")
+    else:
+        raise RuntimeError("sd 工件格式无法识别（缺少可验证的 ZIP/XML 服务定义清单），拒绝发布")
 
     _enforce_artifact_policy(
         detected,
@@ -402,11 +508,7 @@ def _validate_sd_policy(
 def artifact_digest(path: str) -> dict[str, Any]:
     """Return a non-secret identity for a publishing artifact."""
 
-    require_absolute(path, "artifact_path")
-    root = _require_export_root()
-    resolved = os.path.realpath(path)
-    if not path_under_root(resolved, root):
-        raise RuntimeError(f"artifact_path 必须位于 {_EXPORT_ROOT_ENV} 内")
+    resolved = validate_output_in_export_root(path, "artifact_path")
     if not os.path.isfile(resolved):
         raise RuntimeError(f"工件不存在或不是文件：{resolved}")
     digest = hashlib.sha256()
@@ -421,14 +523,55 @@ def artifact_digest(path: str) -> dict[str, Any]:
     return {"path": resolved, "sha256": digest.hexdigest(), "size_bytes": size}
 
 
-def _require_digest(path: str, expected_sha256: str) -> dict[str, Any]:
+@contextmanager
+def _staged_publishing_artifact(
+    source_path: str,
+    *,
+    expected_sha256: str,
+    suffix: str,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Copy a controlled artifact into an isolated private-ACL temp dir and verify SHA-256."""
+
     expected = _required_text(expected_sha256, "expected_sha256", 64)
     if not _SHA256_RE.fullmatch(expected):
         raise RuntimeError("expected_sha256 必须为 64 位十六进制 SHA-256")
-    identity = artifact_digest(path)
-    if identity["sha256"].lower() != expected.lower():
-        raise RuntimeError("发布工件 SHA-256 与 expected_sha256 不一致，拒绝继续")
-    return identity
+    stage_dir = create_private_staging_directory(prefix="arcgis-pro-mcp-pub-")
+    try:
+        stem = os.path.splitext(os.path.basename(source_path))[0]
+        safe_stem = "".join(ch for ch in stem if ch.isalnum() or ch in ("_", "-"))[:80] or "artifact"
+        staged_path = stage_dir / f"{safe_stem}{suffix}"
+        digest = hashlib.sha256()
+        size = 0
+        read_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if hasattr(os, "O_NOFOLLOW"):
+            read_flags |= os.O_NOFOLLOW
+        write_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        src_fd = os.open(source_path, read_flags)
+        try:
+            src_stat = os.fstat(src_fd)
+            if not stat.S_ISREG(src_stat.st_mode):
+                raise RuntimeError(f"发布工件不是普通文件：{source_path}")
+            dst_fd = os.open(staged_path, write_flags, 0o600)
+            with os.fdopen(dst_fd, "wb", closefd=True) as dst_handle:
+                while True:
+                    chunk = os.read(src_fd, 1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    digest.update(chunk)
+                    dst_handle.write(chunk)
+                dst_handle.flush()
+                os.fsync(dst_handle.fileno())
+        finally:
+            os.close(src_fd)
+        secure_private_file(staged_path)
+        actual_sha256 = digest.hexdigest()
+        if actual_sha256.lower() != expected.lower():
+            raise RuntimeError("发布工件 SHA-256 与 expected_sha256 不一致，拒绝继续")
+        identity = {"path": source_path, "sha256": actual_sha256, "size_bytes": size}
+        yield str(staged_path), identity
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _gp_messages(result: Any) -> list[str]:
@@ -695,24 +838,30 @@ def stage_service_definition(
     if overwrite_existing_service:
         require_allow_publish_overwrite()
     source = _publishing_artifact(sddraft_path, "sddraft_path", ".sddraft", must_exist=True)
-    source_identity = _require_digest(source, expected_sha256)
-    _validate_sddraft_policy(
-        source,
-        sharing_level=level,
-        overwrite_existing_service=bool(overwrite_existing_service),
-    )
     out = _publishing_artifact(output_sd_path, "output_sd_path", ".sd", must_exist=False)
     server_module = getattr(arcpy, "server", None)
     stage = getattr(server_module, "StageService", None)
     if not callable(stage):
         raise RuntimeError("当前 ArcPy 不支持 arcpy.server.StageService")
-    if staging_version is None:
-        result = stage(source, out)
-    else:
+    version: int | None = None
+    if staging_version is not None:
         version = int(staging_version)
         if version <= 0:
             raise RuntimeError("staging_version 必须为正整数")
-        result = stage(source, out, version)
+    with _staged_publishing_artifact(
+        source,
+        expected_sha256=expected_sha256,
+        suffix=".sddraft",
+    ) as (staged_source, source_identity):
+        _validate_sddraft_policy(
+            staged_source,
+            sharing_level=level,
+            overwrite_existing_service=bool(overwrite_existing_service),
+        )
+        if version is None:
+            result = stage(staged_source, out)
+        else:
+            result = stage(staged_source, out, version)
     output_identity = artifact_digest(out)
     return {
         "input_artifact": source_identity,
@@ -758,12 +907,6 @@ def publish_service_definition(
         server_connection=server_connection,
     )
     source = _publishing_artifact(sd_path, "sd_path", ".sd", must_exist=True)
-    identity = _require_digest(source, expected_sha256)
-    _validate_sd_policy(
-        source,
-        sharing_level=level,
-        overwrite_existing_service=bool(overwrite_existing_service),
-    )
     server_module = getattr(arcpy, "server", None)
     upload = getattr(server_module, "UploadServiceDefinition", None)
     if not callable(upload):
@@ -772,13 +915,23 @@ def publish_service_definition(
     in_organization = (
         "SHARE_ORGANIZATION" if level in {"ORGANIZATION", "EVERYONE"} else "NO_SHARE_ORGANIZATION"
     )
-    result = upload(
+    with _staged_publishing_artifact(
         source,
-        target["upload_target"],
-        in_override="OVERRIDE_DEFINITION",
-        in_public=in_public,
-        in_organization=in_organization,
-    )
+        expected_sha256=expected_sha256,
+        suffix=".sd",
+    ) as (staged_source, identity):
+        _validate_sd_policy(
+            staged_source,
+            sharing_level=level,
+            overwrite_existing_service=bool(overwrite_existing_service),
+        )
+        result = upload(
+            staged_source,
+            target["upload_target"],
+            in_override="OVERRIDE_DEFINITION",
+            in_public=in_public,
+            in_organization=in_organization,
+        )
     return {
         "published": True,
         "artifact": identity,

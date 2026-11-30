@@ -110,19 +110,19 @@ def require_exists(
     path: Any,
     label: str = "dataset_path",
     *,
-    require_api: bool = False,
+    require_api: bool = True,
     missing_api_message: str = "当前 ArcPy 不支持 Exists，无法核验数据集",
     fallback_os_exists: bool = False,
 ) -> None:
     """Raise ``RuntimeError`` when the target dataset/path does not exist."""
     checker = getattr(arcpy_mod, "Exists", None)
     if not callable(checker):
-        if require_api:
-            raise RuntimeError(missing_api_message)
         if fallback_os_exists:
             if isinstance(path, str) and os.path.exists(path):
                 return
             raise RuntimeError(f"{label} 不存在：{path}")
+        if require_api:
+            raise RuntimeError(missing_api_message)
         return
     if not arcpy_exists(
         arcpy_mod,
@@ -138,7 +138,7 @@ def require_schema_lock(
     arcpy_mod: Any,
     path: str,
     *,
-    require_api: bool = False,
+    require_api: bool = True,
 ) -> None:
     """Raise ``RuntimeError`` when a schema lock cannot be acquired."""
     tester = getattr(arcpy_mod, "TestSchemaLock", None)

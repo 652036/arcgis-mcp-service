@@ -475,6 +475,62 @@ class ProHostHttpTests(unittest.TestCase):
             self.assertFalse(host.state_path.exists())
             self.assertEqual(host.errors, [])
 
+    def test_idempotent_replay_is_rejected_once_host_is_stopping(self) -> None:
+        blocking_started = threading.Event()
+        release_blocking = threading.Event()
+        blocking_client: threading.Thread | None = None
+
+        def invoke_tool(
+            name: str,
+            arguments: dict[str, Any],
+            environment: dict[str, Any] | None = None,
+            current_project: Any | None = None,
+            current_project_path: str = "",
+        ) -> str:
+            del arguments, environment, current_project, current_project_path
+            if name == "blocking":
+                blocking_started.set()
+                release_blocking.wait(timeout=3.0)
+            return json.dumps({"tool": name})
+
+        with _running_host(invoke_tool, job_timeout=3.0) as host:
+            first_payload = {
+                **_valid_call(host, "first-idem-req", "fast"),
+                "idempotency_key": "idem-stop-key",
+            }
+            status, body = _request_json(
+                host.base, "/call", token=host.token, payload=first_payload
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(body["ok"])
+
+            blocking_payload = _valid_call(host, "hold-host-open", "blocking")
+            blocking_client = threading.Thread(
+                target=lambda: _request_json(
+                    host.base, "/call", token=host.token, payload=blocking_payload, timeout=4.0
+                ),
+                daemon=True,
+            )
+            blocking_client.start()
+            try:
+                self.assertTrue(blocking_started.wait(timeout=2.0))
+                stop_status, stop_body = _request_json(
+                    host.base, "/stop", token=host.token, payload={}
+                )
+                self.assertEqual(stop_status, 200)
+                self.assertTrue(stop_body["stopping"])
+
+                replay_payload = {**first_payload, "request_id": "replay-after-stop"}
+                replay_status, replay_body = _request_json(
+                    host.base, "/call", token=host.token, payload=replay_payload
+                )
+                self.assertEqual(replay_status, 503)
+                self.assertIn("stopping", replay_body["error"])
+            finally:
+                release_blocking.set()
+                if blocking_client is not None:
+                    blocking_client.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import threading
 import time
 import uuid
@@ -34,6 +35,32 @@ _LOCK = threading.RLock()
 _REQUIRED = {"grid", "coverage", "outside_aoi", "values_preserved", "input_versions", "environment_restored"}
 _ASSET_KEYS = {"asset_id", "path", "role", "identity_basis", "vector_layer", "fingerprint", "files", "metadata"}
 _ASSET_REQUIRED = {"asset_id", "path", "role", "identity_basis", "fingerprint"}
+_TIFF_APPENDED_SIDECARS = (".aux.xml", ".ovr", ".msk", ".xml", ".vat.dbf", ".vat.cpg")
+_TIFF_REPLACED_SIDECARS = (".tfw", ".tfwx", ".wld", ".prj")
+_INTEGER_PIXEL_TYPES = frozenset({"Byte", "Int8", "UInt16", "Int16", "UInt32", "Int32"})
+
+
+def _is_reparse_point(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction) and isjunction(path):
+        return True
+    try:
+        attrs = getattr(path.lstat(), "st_file_attributes", 0)
+    except OSError:
+        return False
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def _tiff_allowed_family(path: Path) -> set[str]:
+    parent_real = path.parent.resolve()
+    family = {os.path.normcase(str(path.resolve()))}
+    for suffix in _TIFF_APPENDED_SIDECARS:
+        family.add(os.path.normcase(str((parent_real / (path.name + suffix)).resolve())))
+    for suffix in _TIFF_REPLACED_SIDECARS:
+        family.add(os.path.normcase(str((parent_real / (path.stem + suffix)).resolve())))
+    return family
 
 
 def _backend():
@@ -65,33 +92,39 @@ def _hash(path: Path) -> str:
 
 def _file_version(path: Path) -> tuple[str, list[dict[str, Any]]]:
     """Fingerprint the dataset family, including sidecars; primary rename is neutral."""
-    if path.is_symlink() or not path.is_file():
+    if _is_reparse_point(path) or not path.is_file():
         raise RuntimeError("ASSET_NOT_LOCAL_FILE")
     ext = path.suffix.lower()
     if ext not in {".tif", ".tiff", ".shp", ".gpkg", ".geojson"}:
         raise RuntimeError("UNSUPPORTED_ASSET_FORMAT: use a controlled file snapshot")
-    if ext == ".gpkg" and any(Path(str(path) + x).exists() for x in ("-wal", "-journal")):
+    if ext == ".gpkg" and any(os.path.lexists(str(path) + x) for x in ("-wal", "-journal")):
         raise RuntimeError("ACTIVE_GEOPACKAGE: create a supported consistent snapshot first")
     files = {"main": path}
     if ext == ".shp":
         for suffix in (".shx", ".dbf", ".prj", ".cpg", ".sbn", ".sbx", ".qix", ".shp.xml"):
             p = path.with_suffix(suffix)
-            if p.exists():
+            if os.path.lexists(p):
                 files[suffix] = p
         if not {".shx", ".dbf"}.issubset(files):
             raise RuntimeError("INCOMPLETE_SHAPEFILE")
     elif ext in {".tif", ".tiff"}:
-        for suffix in (".aux.xml", ".ovr", ".msk", ".xml"):
+        for suffix in _TIFF_APPENDED_SIDECARS:
             p = Path(str(path) + suffix)
-            if p.exists():
+            if os.path.lexists(p):
                 files[suffix] = p
-        for suffix in (".tfw", ".tfwx", ".wld", ".prj"):
+        for suffix in _TIFF_REPLACED_SIDECARS:
             p = path.with_suffix(suffix)
-            if p.exists():
+            if os.path.lexists(p):
                 files[suffix] = p
+    parent_real = os.path.normcase(str(path.parent.resolve()))
     records = []
     for key, p in sorted(files.items()):
-        if p.is_symlink() or not path_under_root(str(p), str(path.parent)):
+        if (
+            _is_reparse_point(p)
+            or not p.is_file()
+            or not path_under_root(str(p), str(path.parent))
+            or os.path.normcase(str(p.resolve().parent)) != parent_real
+        ):
             raise RuntimeError("UNSAFE_ASSET_SIDECAR")
         before = p.stat()
         digest = _hash(p)
@@ -137,13 +170,18 @@ def _raster(path: str):
         raise RuntimeError("UNSUPPORTED_ROTATED_OR_NON_NORTH_UP_GRID")
     wkt = ds.GetProjectionRef()
     s = _srs(wkt)
-    family = {str(Path(path).resolve())}
-    for suffix in (".aux.xml", ".ovr", ".msk", ".xml"):
-        family.add(str(Path(path + suffix).resolve()))
-    for suffix in (".tfw", ".tfwx", ".wld", ".prj"):
-        family.add(str(Path(path).with_suffix(suffix).resolve()))
-    if any(str(Path(p).resolve()) not in family for p in ds.GetFileList() or []):
-        raise RuntimeError("UNTRACKED_RASTER_COMPONENT: materialize a self-contained GeoTIFF first")
+    resolved_parent = os.path.normcase(str(Path(path).parent.resolve()))
+    family = _tiff_allowed_family(Path(path))
+    for comp in ds.GetFileList() or []:
+        comp_path = Path(comp)
+        if _is_reparse_point(comp_path) or not comp_path.is_file():
+            raise RuntimeError("UNSAFE_ASSET_SIDECAR")
+        resolved_comp = comp_path.resolve()
+        if (
+            os.path.normcase(str(resolved_comp)) not in family
+            or os.path.normcase(str(resolved_comp.parent)) != resolved_parent
+        ):
+            raise RuntimeError("UNTRACKED_RASTER_COMPONENT: materialize a self-contained GeoTIFF first")
     band = ds.GetRasterBand(1)
     for label, v in (("scale", band.GetScale()), ("offset", band.GetOffset())):
         if v is not None:
@@ -362,11 +400,32 @@ def result_status(run_id: str) -> dict[str, Any]:
 
 def _snapshot(asset: dict[str, Any], folder: Path) -> str:
     folder.mkdir()
+    src_main = Path(asset["path"])
+    src_parent = src_main.parent
+    src_parent_real = os.path.normcase(str(src_parent.resolve()))
+    expected_names: set[str] = set()
     for item in asset["files"]:
-        shutil.copy2(Path(asset["path"]).parent / item["name"], folder / item["name"])
-    path = folder / Path(asset["path"]).name
-    if _file_version(path)[0] != asset["fingerprint"]:
+        name = item["name"]
+        if Path(name).name != name:
+            raise RuntimeError("UNSAFE_ASSET_SIDECAR")
+        src_file = src_parent / name
+        if (
+            _is_reparse_point(src_file)
+            or not src_file.is_file()
+            or not path_under_root(str(src_file), str(src_parent))
+            or os.path.normcase(str(src_file.resolve().parent)) != src_parent_real
+        ):
+            raise RuntimeError("UNSAFE_ASSET_SIDECAR")
+        shutil.copy2(src_file, folder / name)
+        expected_names.add(name)
+    path = folder / src_main.name
+    snap_fp, _snap_files = _file_version(path)
+    if snap_fp != asset["fingerprint"]:
         raise RuntimeError("SNAPSHOT_VERSION_MISMATCH")
+    if {p.name for p in folder.iterdir()} != expected_names:
+        raise RuntimeError("SNAPSHOT_VERSION_MISMATCH")
+    if _file_version(src_main)[0] != asset["fingerprint"]:
+        raise RuntimeError("INPUT_CHANGED_BEFORE_EXECUTION")
     return str(path)
 
 
@@ -386,22 +445,26 @@ def _window(reference: dict[str, Any], bounds: list[float]) -> dict[str, Any]:
 
 
 def _read_on_grid(ds: Any, grid: dict[str, Any], col: int, row: int, width: int, height: int, validity: dict[str, Any]):
-    np, _gdal, _ogr, _osr = _backend()
+    np, gdal, _ogr, _osr = _backend()
     gt = ds.GetGeoTransform()
     dc = round((gt[0] - grid["x0"]) / grid["dx"])
     dr = round((grid["y0"] - gt[3]) / grid["dy"])
     left, top = max(col, dc), max(row, dr)
     right, bottom = min(col + width, dc + ds.RasterXSize), min(row + height, dr + ds.RasterYSize)
+    band = ds.GetRasterBand(1)
+    is_int = gdal.GetDataTypeName(band.DataType) in _INTEGER_PIXEL_TYPES
+    raw_values = np.zeros((height, width), dtype="int64" if is_int else "float64")
     values = np.zeros((height, width), dtype="float64")
+    raw_present = np.zeros((height, width), dtype=bool)
     valid = np.zeros((height, width), dtype=bool)
     if right <= left or bottom <= top:
-        return values, valid
-    band = ds.GetRasterBand(1)
+        return raw_values, values, raw_present, valid
     data = band.ReadAsArray(left - dc, top - dr, right - left, bottom - top)
     flags = band.GetMaskBand().ReadAsArray(left - dc, top - dr, right - left, bottom - top)
     if data is None or flags is None:
         raise RuntimeError("RASTER_BLOCK_READ_FAILED")
-    ok = (flags != 0) & np.isfinite(data)
+    present = flags != 0
+    ok = present & np.isfinite(data)
     physical = data.astype("float64") * (band.GetScale() if band.GetScale() is not None else 1)
     physical += band.GetOffset() if band.GetOffset() is not None else 0
     tested = physical if validity.get("value_space") == "PHYSICAL" else data
@@ -412,8 +475,11 @@ def _read_on_grid(ds: Any, grid: dict[str, Any], col: int, row: int, width: int,
     if "maximum" in validity:
         ok &= tested <= validity["maximum"]
     sl = (slice(top - row, bottom - row), slice(left - col, right - col))
-    values[sl], valid[sl] = physical, ok
-    return values, valid
+    raw_values[sl] = data.astype("int64" if is_int else "float64")
+    values[sl] = physical
+    raw_present[sl] = present
+    valid[sl] = ok
+    return raw_values, values, raw_present, valid
 
 
 def _validate_output(
@@ -427,59 +493,113 @@ def _validate_output(
     diagnostic: str,
 ):
     np, gdal, _ogr, _osr = _backend()
-    src, sm = _raster(source)
-    out, om = _raster(output)
-    _same_crs(grid["crs_wkt"], om["grid"]["crs_wkt"])
-    col_offset, row_offset = qa.grid_offset(grid, om["grid"])
-    if (
-        col_offset < 0
-        or row_offset < 0
-        or col_offset + om["grid"]["cols"] > grid["cols"]
-        or row_offset + om["grid"]["rows"] > grid["rows"]
-    ):
-        raise RuntimeError("OUTPUT_EXTENDS_BEYOND_DECLARED_WINDOW")
-    checks = [qa.check("grid", True, expected=grid, actual=om["grid"])]
-    gt = (grid["x0"], grid["dx"], 0, grid["y0"], 0, -grid["dy"])
-    diag = gdal.GetDriverByName("GTiff").Create(
-        diagnostic, grid["cols"], grid["rows"], 1, gdal.GDT_Byte, options=["COMPRESS=LZW", "TILED=YES"]
-    )
-    if diag is None:
-        raise RuntimeError("DIAGNOSTIC_CREATE_FAILED")
-    diag.SetGeoTransform(gt)
-    diag.SetProjection(grid["crs_wkt"])
-    diag.GetRasterBand(1).SetNoDataValue(255)
-    expected = covered = outside = different = blocks = 0
-    for row in range(0, grid["rows"], 512):
-        for col in range(0, grid["cols"], 512):
-            w, h = min(512, grid["cols"] - col), min(512, grid["rows"] - row)
-            x, y = gt[0] + col * gt[1], gt[3] + row * gt[5]
-            if layer is not None:
-                mem = gdal.GetDriverByName("MEM").Create("", w, h, 1, gdal.GDT_Byte)
-                mem.SetGeoTransform((x, gt[1], 0, y, 0, gt[5]))
-                mem.SetProjection(grid["crs_wkt"])
-                layer.SetSpatialFilterRect(x, y - h * grid["dy"], x + w * grid["dx"], y)
-                if gdal.RasterizeLayer(mem, [1], layer, burn_values=[1], options=["ALL_TOUCHED=FALSE"]) != 0:
-                    raise RuntimeError("EXPECTED_MASK_RASTERIZATION_FAILED")
-                e = mem.ReadAsArray() == 1
-                mem = None
-            else:
-                xx = x + (np.arange(w) + 0.5) * grid["dx"]
-                yy = y - (np.arange(h) + 0.5) * grid["dy"]
-                e = ((xx >= bounds[0]) & (xx < bounds[2]))[None, :] & ((yy > bounds[1]) & (yy <= bounds[3]))[:, None]
-            a, v = _read_on_grid(out, grid, col, row, w, h, validity)
-            b, bv = _read_on_grid(src, grid, col, row, w, h, validity)
-            expected += int(e.sum())
-            covered += int((e & v).sum())
-            outside += int((~e & v).sum())
-            different += int((e & v & (~bv | (a != b))).sum())
-            # 0 = covered expected cell; 1 = missing expected cell; 255 = outside AOI.
-            diagnostic_block = np.where(e, np.where(v, 0, 1), 255).astype("uint8")
-            diag.GetRasterBand(1).WriteArray(diagnostic_block, col, row)
-            blocks += 1
-    diag.FlushCache()
+    src = None
+    out = None
     diag = None
-    if layer is not None:
-        layer.SetSpatialFilter(None)
+    try:
+        src, sm = _raster(source)
+        out, om = _raster(output)
+        _same_crs(grid["crs_wkt"], om["grid"]["crs_wkt"])
+        col_offset, row_offset = qa.grid_offset(grid, om["grid"])
+        if (
+            col_offset < 0
+            or row_offset < 0
+            or col_offset + om["grid"]["cols"] > grid["cols"]
+            or row_offset + om["grid"]["rows"] > grid["rows"]
+        ):
+            raise RuntimeError("OUTPUT_EXTENDS_BEYOND_DECLARED_WINDOW")
+        checks = [qa.check("grid", True, expected=grid, actual=om["grid"])]
+        gt = (grid["x0"], grid["dx"], 0, grid["y0"], 0, -grid["dy"])
+        diag = gdal.GetDriverByName("GTiff").Create(
+            diagnostic, grid["cols"], grid["rows"], 1, gdal.GDT_Byte, options=["COMPRESS=LZW", "TILED=YES"]
+        )
+        if diag is None:
+            raise RuntimeError("DIAGNOSTIC_CREATE_FAILED")
+        diag.SetGeoTransform(gt)
+        diag.SetProjection(grid["crs_wkt"])
+        diag.GetRasterBand(1).SetNoDataValue(255)
+        exact_int_compare = (
+            sm["pixel_type"] in _INTEGER_PIXEL_TYPES
+            and om["pixel_type"] in _INTEGER_PIXEL_TYPES
+            and sm["scale"] == om["scale"]
+            and sm["offset"] == om["offset"]
+        )
+        expected = covered = outside = boundary_ties = different = blocks = 0
+        for row in range(0, grid["rows"], 512):
+            for col in range(0, grid["cols"], 512):
+                w, h = min(512, grid["cols"] - col), min(512, grid["rows"] - row)
+                x, y = gt[0] + col * gt[1], gt[3] + row * gt[5]
+                if layer is not None:
+                    eps_x = 1e-6 * grid["dx"]
+                    eps_y = 1e-6 * grid["dy"]
+                    layer.SetSpatialFilterRect(
+                        x - eps_x, y - h * grid["dy"] - eps_y, x + w * grid["dx"] + eps_x, y + eps_y
+                    )
+                    mem = gdal.GetDriverByName("MEM").Create("", w, h, 1, gdal.GDT_Byte)
+                    mem.SetGeoTransform((x, gt[1], 0, y, 0, gt[5]))
+                    mem.SetProjection(grid["crs_wkt"])
+                    if gdal.RasterizeLayer(mem, [1], layer, burn_values=[1], options=["ALL_TOUCHED=FALSE"]) != 0:
+                        raise RuntimeError("EXPECTED_MASK_RASTERIZATION_FAILED")
+                    e = mem.ReadAsArray() == 1
+                    mem = None
+
+                    mem_touched = gdal.GetDriverByName("MEM").Create("", w, h, 1, gdal.GDT_Byte)
+                    mem_touched.SetGeoTransform((x, gt[1], 0, y, 0, gt[5]))
+                    mem_touched.SetProjection(grid["crs_wkt"])
+                    if gdal.RasterizeLayer(mem_touched, [1], layer, burn_values=[1], options=["ALL_TOUCHED=TRUE"]) != 0:
+                        raise RuntimeError("EXPECTED_MASK_RASTERIZATION_FAILED")
+                    e_touched = (mem_touched.ReadAsArray() == 1) | e
+                    mem_touched = None
+                else:
+                    # Expected coverage uses cell centers in the requested rectangle; accepted
+                    # boundary-tie cells use Esri cell-intersection semantics on the pinned grid
+                    # (never derived from observed output bounds).
+                    cell_x0 = x + np.arange(w) * grid["dx"]
+                    cell_x1 = cell_x0 + grid["dx"]
+                    cell_y1 = y - np.arange(h) * grid["dy"]
+                    cell_y0 = cell_y1 - grid["dy"]
+                    xx = cell_x0 + 0.5 * grid["dx"]
+                    yy = cell_y1 - 0.5 * grid["dy"]
+                    eps_x = 1e-8 * grid["dx"]
+                    eps_y = 1e-8 * grid["dy"]
+                    e = (
+                        ((xx >= bounds[0]) & (xx < bounds[2]))[None, :]
+                        & ((yy > bounds[1]) & (yy <= bounds[3]))[:, None]
+                    )
+                    e_intersect = (
+                        ((cell_x1 > bounds[0] + eps_x) & (cell_x0 < bounds[2] - eps_x))[None, :]
+                        & ((cell_y1 > bounds[1] + eps_y) & (cell_y0 < bounds[3] - eps_y))[:, None]
+                    )
+                    e_touched = e_intersect | e
+                boundary_tie_zone = e_touched & ~e
+                a_raw, a_phys, a_present, a_valid = _read_on_grid(out, grid, col, row, w, h, validity)
+                b_raw, b_phys, b_present, _b_valid = _read_on_grid(src, grid, col, row, w, h, validity)
+                expected += int(e.sum())
+                covered += int((e & a_valid).sum())
+                outside_leak = (~e_touched) & a_present
+                outside += int(outside_leak.sum())
+                boundary_ties += int((boundary_tie_zone & a_present).sum())
+                if exact_int_compare:
+                    vals_equal = a_raw == b_raw
+                else:
+                    vals_equal = (a_phys == b_phys) | (np.isnan(a_phys) & np.isnan(b_phys))
+                different += int((e_touched & a_present & (~b_present | ~vals_equal)).sum())
+                # 0 = covered expected cell; 1 = missing expected cell;
+                # 2 = outside_aoi_leakage (raw non-NoData outside AOI); 255 = outside AOI.
+                diagnostic_block = np.where(
+                    e,
+                    np.where(a_valid, 0, 1),
+                    np.where(outside_leak, 2, 255),
+                ).astype("uint8")
+                diag.GetRasterBand(1).WriteArray(diagnostic_block, col, row)
+                blocks += 1
+        diag.FlushCache()
+    finally:
+        diag = None
+        out = None
+        src = None
+        if layer is not None:
+            layer.SetSpatialFilter(None)
     fraction = qa.coverage_counts(expected, covered)
     checks += [
         qa.check(
@@ -493,11 +613,17 @@ def _validate_output(
             complete_blocks_read=blocks,
             failed_blocks=0,
         ),
-        qa.check("outside_aoi", outside == 0, valid_outside_cells=outside),
+        qa.check(
+            "outside_aoi",
+            outside == 0,
+            valid_outside_cells=outside,
+            boundary_tie_cells=boundary_ties,
+        ),
         qa.check(
             "values_preserved",
             different == 0 and sm["scale"] == om["scale"] and sm["offset"] == om["offset"],
             changed_cells=different,
+            checked_boundary_tie_cells=boundary_ties,
             source_scale=sm["scale"],
             output_scale=om["scale"],
         ),
@@ -661,6 +787,7 @@ def run_clip_checked(
                 report["checks"].append(qa.check("environment_restored", before == after))
             report["execution_status"] = "SUCCEEDED"
             report["diagnostic_raster"] = str(folder / "missing_cells.tif")
+            pre_qa_fp, _pre_files = _file_version(Path(output))
             checks, coverage = _validate_output(
                 snapshots["source"], output, grid, layer, bounds, validity, minimum, report["diagnostic_raster"]
             )
@@ -668,7 +795,11 @@ def run_clip_checked(
             unchanged = all(_file_version(Path(a["path"]))[0] == a["fingerprint"] for a in assets.values())
             report["checks"].append(qa.check("input_versions", unchanged))
             report["coverage"] = coverage
-            report["output_fingerprint"], _files = _file_version(Path(output))
+            output_fp, output_files = _file_version(Path(output))
+            if output_fp != pre_qa_fp:
+                raise RuntimeError("OUTPUT_CHANGED_DURING_VALIDATION")
+            report["output_fingerprint"] = output_fp
+            report["output_files"] = output_files
             report.update(qa.assess("SUCCEEDED", report["checks"], _REQUIRED))
             # The immutable run directory is the asset location. Failed runs remain
             # diagnostic-only; a server-generated certificate is the promotion.

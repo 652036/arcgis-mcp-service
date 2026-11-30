@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from contextlib import contextmanager
@@ -111,6 +112,154 @@ _SENSITIVE_PARAM_TOKENS = (
     "accountkey",
     "authorization",
 )
+_OPAQUE_COMPOUND_DATATYPE_KEYWORDS = (
+    "value table",
+    "gpvaluetable",
+    "field mappings",
+    "gpfieldmapping",
+    "weighted overlay table",
+    "weighted sum",
+    "gpsaweightedoverlaytable",
+    "值表",
+    "字段映射",
+    "加权叠加表",
+    "加权总和",
+)
+_FIELD_MAPPING_DATATYPE_KEYWORDS = (
+    "field mappings",
+    "gpfieldmapping",
+    "字段映射",
+)
+_DATASET_DATATYPE_EXACT = frozenset({"table", "表", "layer", "图层"})
+_DATASET_DATATYPE_KEYWORDS = (
+    "feature class",
+    "feature layer",
+    "feature set",
+    "feature dataset",
+    "table view",
+    "record set",
+    "raster",
+    "mosaic",
+    "workspace",
+    "folder",
+    "file",
+    "dataset",
+    "shapefile",
+    "layer",
+    "catalog",
+    "coverage",
+    "tin",
+    "terrain",
+    "topology",
+    "locator",
+    "network",
+    "parcel",
+    "las",
+    "bim",
+    "cad",
+    "kml",
+    "geojson",
+    "geodataset",
+    "geostatistical",
+    "diagram",
+    "scene",
+    "voxel",
+    "trajectory",
+    "spatial weights",
+    "toolbox",
+    "geodatabase",
+    "map",
+    "defile",
+    "defolder",
+    "deworkspace",
+    "detable",
+    "defeatureclass",
+    "derasterdataset",
+    "gpfeaturelayer",
+    "gptableview",
+    "gprasterlayer",
+    "gprasterdatalayer",
+    "gplayer",
+    "gpdataset",
+    "gpmosaiclayer",
+    "gpmap",
+    "要素",
+    "栅格",
+    "图层",
+    "表视图",
+    "工作空间",
+    "文件夹",
+    "文件",
+    "数据集",
+    "镶嵌",
+    "网络",
+    "拓扑",
+    "地形",
+    "宗地",
+    "定位器",
+    "地理数据库",
+    "地图",
+    "场景",
+    "体素",
+    "工具箱",
+    "目录",
+)
+_CONSTANT_CAPABLE_DATATYPE_KEYWORDS = (
+    "composite geodataset",
+    "复合地理数据集",
+    "double",
+    "long",
+    "float",
+    "short",
+    "constant",
+    "any value",
+    "variant",
+    "双精度",
+    "长整型",
+    "浮点",
+    "短整型",
+    "常量",
+    "任意值",
+)
+_DATASET_KEY_EXACT = frozenset(
+    {
+        "inputs",
+        "in_data",
+        "in_rows",
+        "in_features",
+        "in_table",
+        "in_raster",
+        "source",
+        "target",
+        "mask",
+        "template",
+        "clip_features",
+        "target_features",
+    }
+)
+_DATASET_KEY_SUFFIXES = (
+    "_features",
+    "_feature_class",
+    "_raster",
+    "_rasters",
+    "_raster_dataset",
+    "_table",
+    "_tables",
+    "_dataset",
+    "_datasets",
+    "_workspace",
+    "_folder",
+    "_file",
+    "_path",
+    "_paths",
+    "_source",
+    "_layer",
+    "_layers",
+    "_mosaic",
+    "_rows",
+    "_class",
+    "_model",
+)
 
 
 def generic_gp_enabled() -> bool:
@@ -205,9 +354,224 @@ def _path_mode_for_key(key: str | None) -> str | None:
     return None
 
 
-def _sanitize_parameter_value(key: str | None, value: Any, native_mode: str | None = None) -> Any:
+def _datatype_tokens(param: Any) -> tuple[str, ...]:
+    raw = getattr(param, "datatype", None)
+    if raw is None:
+        return ()
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    tokens: list[str] = []
+    for item in items:
+        if isinstance(item, str):
+            cleaned = item.strip().casefold()
+            if cleaned:
+                tokens.append(cleaned)
+    return tuple(tokens)
+
+
+def _is_opaque_compound_datatype(tokens: tuple[str, ...]) -> bool:
+    return any(
+        keyword in token
+        for token in tokens
+        for keyword in _OPAQUE_COMPOUND_DATATYPE_KEYWORDS
+    )
+
+
+def _is_field_mapping_datatype(tokens: tuple[str, ...]) -> bool:
+    return any(
+        keyword in token
+        for token in tokens
+        for keyword in _FIELD_MAPPING_DATATYPE_KEYWORDS
+    )
+
+
+def _is_dataset_datatype(tokens: tuple[str, ...]) -> bool:
+    for token in tokens:
+        if any(keyword in token for keyword in _OPAQUE_COMPOUND_DATATYPE_KEYWORDS):
+            continue
+        if token in _DATASET_DATATYPE_EXACT:
+            return True
+        if any(keyword in token for keyword in _DATASET_DATATYPE_KEYWORDS):
+            return True
+    return False
+
+
+def _allows_constant_value(tokens: tuple[str, ...], key: str | None) -> bool:
+    if any(
+        keyword in token
+        for token in tokens
+        for keyword in _CONSTANT_CAPABLE_DATATYPE_KEYWORDS
+    ):
+        return True
+    if not tokens and key:
+        lower = key.strip().lower()
+        return "constant" in lower or "raster" in lower
+    return False
+
+
+def _is_dataset_key(key: str | None) -> bool:
+    if not key:
+        return False
+    name = key.strip().lower()
+    return name in _DATASET_KEY_EXACT or name.endswith(_DATASET_KEY_SUFFIXES)
+
+
+def _is_numeric_literal(text: str) -> bool:
+    try:
+        return math.isfinite(float(text))
+    except ValueError:
+        return False
+
+
+def _is_uncontrolled_memory_path(text: str) -> bool:
+    lower = text.strip().strip('"').lower()
+    return lower in {"in_memory", "memory", "current"} or lower.startswith(
+        ("in_memory\\", "in_memory/", "memory\\", "memory/")
+    )
+
+
+def _sanitize_dataset_operand(
+    key: str,
+    value: Any,
+    *,
+    mode: str,
+    allows_constant: bool,
+    required: bool,
+) -> Any:
+    if value is None:
+        if required:
+            raise RuntimeError(f"数据集参数 {key!r} 不能为空")
+        return None
+    if isinstance(value, (list, tuple)):
+        sanitized = [
+            _sanitize_dataset_operand(
+                key,
+                item,
+                mode=mode,
+                allows_constant=allows_constant,
+                required=required,
+            )
+            for item in value
+        ]
+        return tuple(sanitized) if isinstance(value, tuple) else sanitized
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if mode == "input" and allows_constant and math.isfinite(float(value)):
+            return value
+        raise RuntimeError(f"数据集参数 {key!r} 必须为受控路径字符串")
+    if not isinstance(value, str):
+        raise RuntimeError(f"数据集参数 {key!r} 不允许使用未验证的结构化对象")
+    s = value.strip()
+    if s in {"", "#"}:
+        if required:
+            raise RuntimeError(f"必填数据集参数 {key!r} 必须提供受控绝对路径")
+        return value
+    if session_refs.is_reference(s):
+        if mode == "output":
+            raise RuntimeError(f"输出参数 {key!r} 不允许使用临时对象引用")
+        return session_refs.resolve(s)
+    if _is_uncontrolled_memory_path(s):
+        raise RuntimeError(
+            f"数据集参数 {key!r} 不允许使用未受控的 memory/in_memory/CURRENT 名称；"
+            "请提供受控绝对路径或已登记会话引用。"
+        )
+    if mode == "input" and allows_constant and _is_numeric_literal(s):
+        return value
+    if mode == "output":
+        return validate_gp_output_path(value, key)
+    if mode == "input":
+        return validate_input_path_optional(value, key)
+    raise RuntimeError(f"数据集参数 {key!r} 方向不明，拒绝执行")
+
+
+def _sanitize_opaque_compound_value(
+    key: str,
+    value: Any,
+    *,
+    tokens: tuple[str, ...],
+    mode: str,
+    required: bool,
+) -> Any:
+    if value is None:
+        if required:
+            raise RuntimeError(f"复合参数 {key!r} 不能为空")
+        return None
+    if isinstance(value, str):
+        s = value.strip()
+        if s in {"", "#"}:
+            if required:
+                raise RuntimeError(f"必填复合参数 {key!r} 不能为空")
+            return value
+        raise RuntimeError(
+            f"通用 GP 拒绝未验证的不透明多值/值表字符串参数 {key!r}；"
+            "请改用结构化参数或专用语义 MCP 工具。"
+        )
+    if _is_field_mapping_datatype(tokens):
+        raise RuntimeError(
+            f"通用 GP 拒绝字段映射复合参数 {key!r}，因其中可能嵌入未受控路径；"
+            "请改用专用语义 MCP 工具。"
+        )
+    if not isinstance(value, (list, tuple)):
+        raise RuntimeError(f"通用 GP 拒绝未验证的复合参数对象 {key!r}")
+    dataset_first_col = _is_dataset_key(key)
+    rows: list[Any] = []
+    for row in value:
+        if isinstance(row, (list, tuple)):
+            if not row:
+                raise RuntimeError(f"值表参数 {key!r} 不允许空行")
+            cleaned_row = []
+            for idx, cell in enumerate(row):
+                if idx == 0 and dataset_first_col:
+                    cleaned_row.append(
+                        _sanitize_dataset_operand(
+                            key,
+                            cell,
+                            mode=mode,
+                            allows_constant=False,
+                            required=True,
+                        )
+                    )
+                else:
+                    cleaned_row.append(_sanitize_parameter_value(key, cell, mode))
+            rows.append(tuple(cleaned_row) if isinstance(row, tuple) else cleaned_row)
+        elif dataset_first_col:
+            rows.append(
+                _sanitize_dataset_operand(
+                    key,
+                    row,
+                    mode=mode,
+                    allows_constant=False,
+                    required=True,
+                )
+            )
+        else:
+            raise RuntimeError(f"值表参数 {key!r} 每项须为显式行列表")
+    return tuple(rows) if isinstance(value, tuple) else rows
+
+
+def _sanitize_parameter_value(
+    key: str | None,
+    value: Any,
+    native_mode: str | None = None,
+    native_param: Any = None,
+) -> Any:
     inferred = _path_mode_for_key(key)
     mode = "secret" if inferred == "secret" else native_mode or inferred
+    if mode != "secret" and native_param is not None and key:
+        tokens = _datatype_tokens(native_param)
+        required = getattr(native_param, "parameterType", None) == "Required"
+        if _is_opaque_compound_datatype(tokens):
+            return _sanitize_opaque_compound_value(
+                key, value, tokens=tokens, mode=mode or "input", required=required
+            )
+        if _is_dataset_datatype(tokens) or (
+            not tokens and (mode == "output" or _is_dataset_key(key))
+        ):
+            return _sanitize_dataset_operand(
+                key,
+                value,
+                mode=mode or "input",
+                allows_constant=_allows_constant_value(tokens, key),
+                required=required,
+            )
     if isinstance(value, dict):
         return {k: _sanitize_parameter_value(str(k), v, native_mode) for k, v in value.items()}
     if isinstance(value, list):
@@ -240,18 +604,20 @@ def _sanitize_parameter_value(key: str | None, value: Any, native_mode: str | No
     return value
 
 
-def _controlled_output_targets(parameters: dict[str, Any], output_names: set[str]) -> list[str]:
-    """Return exact durable outputs and reject ambiguous container/name outputs."""
-
+def _controlled_output_targets(
+    parameters: dict[str, Any],
+    output_params: list[Any],
+) -> list[str]:
+    """Verify ALL output parameters resolve under GP_OUTPUT_ROOT and reject container/name splits."""
     container_keys = {
         str(key).strip().lower()
         for key, value in parameters.items()
-        if str(key).strip().lower() in _OUTPUT_CONTAINER_KEYS and value not in (None, "")
+        if str(key).strip().lower() in _OUTPUT_CONTAINER_KEYS and value not in (None, "", "#")
     }
     name_keys = {
         str(key).strip().lower()
         for key, value in parameters.items()
-        if str(key).strip().lower() in _OUTPUT_NAME_KEYS and value not in (None, "")
+        if str(key).strip().lower() in _OUTPUT_NAME_KEYS and value not in (None, "", "#")
     }
     if container_keys or name_keys:
         raise RuntimeError(
@@ -259,14 +625,44 @@ def _controlled_output_targets(parameters: dict[str, Any], output_names: set[str
             "请改用具有完整 out_* 路径的工具或专用语义工具。"
         )
     outputs: list[str] = []
-    for key, value in parameters.items():
-        if key not in output_names:
+    missing_required_outputs: list[str] = []
+    for param in output_params:
+        key = param.name
+        lower_key = key.strip().lower()
+        is_required = getattr(param, "parameterType", None) == "Required"
+        if lower_key in _OUTPUT_CONTAINER_KEYS or lower_key in _OUTPUT_NAME_KEYS:
+            if is_required or (key in parameters and parameters[key] not in (None, "", "#")):
+                raise RuntimeError(
+                    "通用 GP 不接受输出容器与名称分离的参数，因无法可靠证明最终目标；"
+                    "请改用具有完整 out_* 路径的工具或专用语义工具。"
+                )
             continue
+        if key not in parameters or parameters[key] in (None, "", "#"):
+            if is_required:
+                missing_required_outputs.append(key)
+            continue
+        value = parameters[key]
         candidates = value if isinstance(value, (list, tuple)) else [value]
+        if not candidates:
+            if is_required:
+                missing_required_outputs.append(key)
+            continue
         for item in candidates:
             if not isinstance(item, str) or not item.strip():
-                continue
+                raise RuntimeError(f"输出参数 {key!r} 必须提供受控绝对路径")
+            if session_refs.is_reference(item.strip()) or _is_uncontrolled_memory_path(item):
+                raise RuntimeError(f"输出参数 {key!r} 必须为 GP_OUTPUT_ROOT 内的持久绝对路径")
             outputs.append(validate_gp_output_path(item, str(key)))
+    if not outputs:
+        raise RuntimeError(
+            "通用 GP 只允许创建受 ARCGIS_PRO_MCP_GP_OUTPUT_ROOT 约束的持久输出；"
+            "就地修改或无输出操作必须使用专用语义工具。"
+        )
+    if missing_required_outputs:
+        raise RuntimeError(
+            "通用 GP 要求所有必填输出参数均明确指向 ARCGIS_PRO_MCP_GP_OUTPUT_ROOT 内的新路径，"
+            f"缺失输出参数：{', '.join(missing_required_outputs)}"
+        )
     return list(dict.fromkeys(outputs))
 
 
@@ -321,15 +717,18 @@ def run_tool(
             and key == "model_param_xpath"
             and by_name[key].direction == "Input"
             and isinstance(value, str)
-        ) else _sanitize_parameter_value(key, value, by_name[key].direction.lower())
+        ) else _sanitize_parameter_value(
+            key,
+            value,
+            by_name[key].direction.lower(),
+            by_name[key],
+        )
         for key, value in supplied_parameters.items()
     }
-    targets = _controlled_output_targets(params, {p.name for p in native_parameters if p.direction == "Output"})
-    if not targets:
-        raise RuntimeError(
-            "通用 GP 只允许创建受 ARCGIS_PRO_MCP_GP_OUTPUT_ROOT 约束的持久输出；"
-            "就地修改或无输出操作必须使用专用语义工具。"
-        )
+    targets = _controlled_output_targets(
+        params,
+        [p for p in native_parameters if p.direction == "Output"],
+    )
     existing = [target for target in targets if _output_exists(arcpy, target)]
     if existing:
         raise RuntimeError(f"通用 GP 拒绝覆盖已有输出：{existing[:20]}")

@@ -161,11 +161,24 @@ def _detach_selected_window() -> str:
 
 @tool(
     name="arcgis_pro_server_capabilities",
-    description="",
+    description=(
+        "读取服务策略开关、根目录配置、窗口状态与工具能力目录；"
+        "传 compact=true（或 include_tool_list=false / include_tool_policy=false）可跳过大字段仅返回策略与分类计数，"
+        "单工具详情可通过 arcgis_pro_tool_info(name=...) 按需查询。"
+    ),
 )
-def arcgis_pro_server_capabilities() -> str:
+def arcgis_pro_server_capabilities(
+    compact: bool = False,
+    include_tool_list: bool = True,
+    include_tool_policy: bool = True,
+) -> str:
     write = _srv.writes_allowed()
-    tools_read = [
+    want_tool_list = False if compact else bool(include_tool_list)
+    want_tool_policy = False if compact else bool(include_tool_policy)
+    registered_names = sorted(_srv.mcp._tool_manager._tools)
+    registered_set = set(registered_names)
+
+    base_read = [
         "arcgis_pro_list_windows",
         "arcgis_pro_environment_info",
         "arcgis_pro_server_capabilities",
@@ -222,7 +235,7 @@ def arcgis_pro_server_capabilities() -> str:
         "arcgis_pro_list_versions",
         "arcgis_pro_dataset_maintenance_info",
     ]
-    tools_write = [
+    base_write = [
         "arcgis_pro_detach_window",
         "arcgis_pro_save_project",
         "arcgis_pro_save_project_copy",
@@ -410,7 +423,7 @@ def arcgis_pro_server_capabilities() -> str:
         "arcgis_pro_disable_editor_tracking",
         "arcgis_pro_add_global_ids",
     ]
-    tools_export = [
+    base_export = [
         "arcgis_pro_save_project_copy",
         "arcgis_pro_export_layout_pdf",
         "arcgis_pro_export_layout_image",
@@ -427,14 +440,12 @@ def arcgis_pro_server_capabilities() -> str:
         "arcgis_pro_stage_service_definition",
         "arcgis_pro_export_chart",
     ]
-    tools_require_allow_publish = [
+    base_publish = [
         "arcgis_pro_create_sharing_draft",
         "arcgis_pro_stage_service_definition",
         "arcgis_pro_publish_service_definition",
     ]
-    tools_require_allow_public_share_when_everyone = list(tools_require_allow_publish)
-    tools_require_allow_publish_overwrite_when_overwrite = list(tools_require_allow_publish)
-    tools_require_allow_enterprise_write = [
+    base_enterprise = [
         "arcgis_pro_create_version",
         "arcgis_pro_change_version",
         "arcgis_pro_reconcile_versions",
@@ -452,7 +463,7 @@ def arcgis_pro_server_capabilities() -> str:
         "arcgis_pro_validate_utility_network_topology",
         "arcgis_pro_update_subnetwork",
     ]
-    tools_require_allow_destructive = [
+    base_destructive = [
         "arcgis_pro_reconcile_versions",
         "arcgis_pro_post_version",
         "arcgis_pro_delete_version",
@@ -460,7 +471,7 @@ def arcgis_pro_server_capabilities() -> str:
         "arcgis_pro_remove_index",
         "arcgis_pro_disable_editor_tracking",
     ]
-    tools_require_window = [
+    base_window = [
         "arcgis_pro_detach_window",
         "arcgis_pro_active_view_info",
         "arcgis_pro_open_map_view",
@@ -479,35 +490,21 @@ def arcgis_pro_server_capabilities() -> str:
         "arcgis_pro_current_layer_set_selection",
         "arcgis_pro_set_active_view_camera",
     ]
-    registered_names = sorted(_srv.mcp._tool_manager._tools)
-    registered_set = set(registered_names)
-    tools_read = [name for name in tools_read if name in registered_set]
-    tools_write = [name for name in tools_write if name in registered_set]
-    tools_export = [name for name in tools_export if name in registered_set]
-    tools_require_allow_publish = [
-        name for name in tools_require_allow_publish if name in registered_set
-    ]
-    tools_require_allow_public_share_when_everyone = [
-        name
-        for name in tools_require_allow_public_share_when_everyone
-        if name in registered_set
-    ]
-    tools_require_allow_publish_overwrite_when_overwrite = [
-        name
-        for name in tools_require_allow_publish_overwrite_when_overwrite
-        if name in registered_set
-    ]
+
+    tools_read = [name for name in base_read if name in registered_set]
+    tools_write = [name for name in base_write if name in registered_set]
+    tools_export = [name for name in base_export if name in registered_set]
+    tools_require_allow_publish = [name for name in base_publish if name in registered_set]
+    tools_require_allow_public_share_when_everyone = list(tools_require_allow_publish)
+    tools_require_allow_publish_overwrite_when_overwrite = list(tools_require_allow_publish)
     tools_require_allow_enterprise_write = [
-        name for name in tools_require_allow_enterprise_write if name in registered_set
+        name for name in base_enterprise if name in registered_set
     ]
     tools_require_allow_destructive = [
-        name for name in tools_require_allow_destructive if name in registered_set
+        name for name in base_destructive if name in registered_set
     ]
-    tools_require_window = [name for name in tools_require_window if name in registered_set]
-    policy_catalog = {
-        tool_name: _srv.tool_protocol.tool_policy(tool_name)
-        for tool_name in registered_names
-    }
+    tools_require_window = [name for name in base_window if name in registered_set]
+
     read_set = set(tools_read)
     write_set = set(tools_write)
     export_set = set(tools_export)
@@ -515,159 +512,230 @@ def arcgis_pro_server_capabilities() -> str:
     enterprise_set = set(tools_require_allow_enterprise_write)
     destructive_set = set(tools_require_allow_destructive)
     window_set = set(tools_require_window)
+
+    policy_catalog: dict[str, dict[str, Any]] | None = {} if want_tool_policy else None
     sdk_bridge_tools: list[str] = []
     sdk_feature_edit_tools: list[str] = []
     sdk_edit_command_tools: list[str] = []
     sdk_discard_tools: list[str] = []
     gp_output_tools: list[str] = []
     input_root_tools: list[str] = []
+
+    sdk_bridge_count = 0
+    sdk_feature_edit_count = 0
+    sdk_edit_command_count = 0
+    sdk_discard_count = 0
+    gp_output_count = 0
+    input_root_count = 0
+
     for tool_name in registered_names:
-        policy = policy_catalog[tool_name]
+        policy = _srv.tool_protocol.tool_policy(tool_name)
+        if policy_catalog is not None:
+            policy_catalog[tool_name] = policy
         gates = set(policy["gates"])
         conditional_gates = {
             item["gate"] for item in policy.get("conditional_gates", [])
         }
         all_gates = gates | conditional_gates
         if policy["read_only"] and tool_name not in read_set and tool_name not in write_set:
-            tools_read.append(tool_name)
             read_set.add(tool_name)
+            if want_tool_list:
+                tools_read.append(tool_name)
         if "ARCGIS_PRO_MCP_ALLOW_WRITE" in all_gates and tool_name not in write_set:
-            tools_write.append(tool_name)
             write_set.add(tool_name)
+            if want_tool_list:
+                tools_write.append(tool_name)
         if "ARCGIS_PRO_MCP_EXPORT_ROOT" in all_gates and tool_name not in export_set:
-            tools_export.append(tool_name)
             export_set.add(tool_name)
+            if want_tool_list:
+                tools_export.append(tool_name)
         if "ARCGIS_PRO_MCP_ALLOW_PUBLISH" in all_gates and tool_name not in publish_set:
-            tools_require_allow_publish.append(tool_name)
             publish_set.add(tool_name)
+            if want_tool_list:
+                tools_require_allow_publish.append(tool_name)
         if (
             "ARCGIS_PRO_MCP_ALLOW_ENTERPRISE_WRITE" in all_gates
             and tool_name not in enterprise_set
         ):
-            tools_require_allow_enterprise_write.append(tool_name)
             enterprise_set.add(tool_name)
+            if want_tool_list:
+                tools_require_allow_enterprise_write.append(tool_name)
         if policy["destructive"] and tool_name not in destructive_set:
-            tools_require_allow_destructive.append(tool_name)
             destructive_set.add(tool_name)
+            if want_tool_list:
+                tools_require_allow_destructive.append(tool_name)
         if policy["requires_current"] and tool_name not in window_set:
-            tools_require_window.append(tool_name)
             window_set.add(tool_name)
+            if want_tool_list:
+                tools_require_window.append(tool_name)
         if policy["requires_sdk_bridge"]:
-            sdk_bridge_tools.append(tool_name)
+            sdk_bridge_count += 1
+            if want_tool_list:
+                sdk_bridge_tools.append(tool_name)
         if "ARCGIS_PRO_MCP_SDK_ALLOW_FEATURE_EDITS" in all_gates:
-            sdk_feature_edit_tools.append(tool_name)
+            sdk_feature_edit_count += 1
+            if want_tool_list:
+                sdk_feature_edit_tools.append(tool_name)
         if "ARCGIS_PRO_MCP_SDK_ALLOW_EDIT_COMMANDS" in all_gates:
-            sdk_edit_command_tools.append(tool_name)
+            sdk_edit_command_count += 1
+            if want_tool_list:
+                sdk_edit_command_tools.append(tool_name)
         if "ARCGIS_PRO_MCP_SDK_ALLOW_DISCARD_EDITS" in all_gates:
-            sdk_discard_tools.append(tool_name)
+            sdk_discard_count += 1
+            if want_tool_list:
+                sdk_discard_tools.append(tool_name)
         if "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT" in all_gates:
-            gp_output_tools.append(tool_name)
+            gp_output_count += 1
+            if want_tool_list:
+                gp_output_tools.append(tool_name)
         if "ARCGIS_PRO_MCP_INPUT_ROOTS" in all_gates:
-            input_root_tools.append(tool_name)
-    return _srv._json_dumps(
-        {
-            "allow_write": write,
-            "writes_enabled_by_default": True,
-            "writes_disable_env": "ARCGIS_PRO_MCP_ALLOW_WRITE=0",
-            "writes_required_env": None,
-            "allow_destructive": _srv.destructive_allowed(),
-            "destructive_required_env": "ARCGIS_PRO_MCP_ALLOW_DESTRUCTIVE=1",
-            "allow_cim_write": _srv.cim_write_allowed(),
-            "cim_write_required_env": "ARCGIS_PRO_MCP_ALLOW_CIM_WRITE=1",
-            "allow_publish": _srv.publish_allowed(),
-            "publish_required_env": "ARCGIS_PRO_MCP_ALLOW_PUBLISH=1",
-            "allow_public_share": _srv.public_share_allowed(),
-            "public_share_required_env": "ARCGIS_PRO_MCP_ALLOW_PUBLIC_SHARE=1",
-            "allow_publish_overwrite": _srv.publish_overwrite_allowed(),
-            "publish_overwrite_required_env": (
-                "ARCGIS_PRO_MCP_ALLOW_PUBLISH_OVERWRITE=1"
-            ),
-            "allow_enterprise_write": _srv.enterprise_write_allowed(),
-            "enterprise_write_required_env": (
-                "ARCGIS_PRO_MCP_ALLOW_ENTERPRISE_WRITE=1"
-            ),
-            "portal_allowlist_configured": bool(
-                os.environ.get("ARCGIS_PRO_MCP_PORTAL_ALLOWLIST", "").strip(),
-            ),
-            "server_allowlist_configured": bool(
-                os.environ.get("ARCGIS_PRO_MCP_SERVER_ALLOWLIST", "").strip(),
-            ),
-            "db_instance_allowlist_configured": bool(
-                os.environ.get(_srv._DB_INSTANCE_ALLOWLIST_ENV, "").strip(),
-            ),
-            "db_username_configured": bool(os.environ.get(_srv._DB_USERNAME_ENV, "")),
-            "db_password_configured": bool(os.environ.get(_srv._DB_PASSWORD_ENV, "")),
-            "export_root_configured": bool(
-                os.environ.get("ARCGIS_PRO_MCP_EXPORT_ROOT", "").strip(),
-            ),
-            "gp_output_root_configured": bool(
-                os.environ.get("ARCGIS_PRO_MCP_GP_OUTPUT_ROOT", "").strip(),
-            ),
-            "input_roots_configured": bool(
-                os.environ.get("ARCGIS_PRO_MCP_INPUT_ROOTS", "").strip(),
-            ),
-            "project_roots_configured": bool(_srv.project_roots()),
-            "generic_gp_enabled": _srv.gp_generic.generic_gp_enabled(),
-            "analysis_quality": {
-                "checker_version": _srv.analysis_quality.CHECKER_VERSION, "checked_operations": ["clip_raster"],
-                "scope": "file-mode single-band north-up GeoTIFF; explicit rectangle or polygon file",
-                "asset_versions": "SHA256 dataset families", "runtime_mode": "FILE",
-                "required_checks": sorted(_srv.raster_checked._REQUIRED),
-                "unsupported": ["GUI selections", "multiband", "rotated grids", "implicit reprojection", "scientific model suitability"],
-                "legacy_tool_success_is_quality_qualification": False,
+            input_root_count += 1
+            if want_tool_list:
+                input_root_tools.append(tool_name)
+
+    payload: dict[str, Any] = {
+        "allow_write": write,
+        "writes_enabled_by_default": True,
+        "writes_disable_env": "ARCGIS_PRO_MCP_ALLOW_WRITE=0",
+        "writes_required_env": None,
+        "allow_destructive": _srv.destructive_allowed(),
+        "destructive_required_env": "ARCGIS_PRO_MCP_ALLOW_DESTRUCTIVE=1",
+        "allow_cim_write": _srv.cim_write_allowed(),
+        "cim_write_required_env": "ARCGIS_PRO_MCP_ALLOW_CIM_WRITE=1",
+        "allow_publish": _srv.publish_allowed(),
+        "publish_required_env": "ARCGIS_PRO_MCP_ALLOW_PUBLISH=1",
+        "allow_public_share": _srv.public_share_allowed(),
+        "public_share_required_env": "ARCGIS_PRO_MCP_ALLOW_PUBLIC_SHARE=1",
+        "allow_publish_overwrite": _srv.publish_overwrite_allowed(),
+        "publish_overwrite_required_env": (
+            "ARCGIS_PRO_MCP_ALLOW_PUBLISH_OVERWRITE=1"
+        ),
+        "allow_enterprise_write": _srv.enterprise_write_allowed(),
+        "enterprise_write_required_env": (
+            "ARCGIS_PRO_MCP_ALLOW_ENTERPRISE_WRITE=1"
+        ),
+        "allow_unrooted_current": _srv._allow_unrooted_current(),
+        "portal_allowlist_configured": bool(
+            os.environ.get("ARCGIS_PRO_MCP_PORTAL_ALLOWLIST", "").strip(),
+        ),
+        "server_allowlist_configured": bool(
+            os.environ.get("ARCGIS_PRO_MCP_SERVER_ALLOWLIST", "").strip(),
+        ),
+        "db_instance_allowlist_configured": bool(
+            os.environ.get(_srv._DB_INSTANCE_ALLOWLIST_ENV, "").strip(),
+        ),
+        "db_username_configured": bool(os.environ.get(_srv._DB_USERNAME_ENV, "")),
+        "db_password_configured": bool(os.environ.get(_srv._DB_PASSWORD_ENV, "")),
+        "export_root_configured": bool(
+            os.environ.get("ARCGIS_PRO_MCP_EXPORT_ROOT", "").strip(),
+        ),
+        "gp_output_root_configured": bool(
+            os.environ.get("ARCGIS_PRO_MCP_GP_OUTPUT_ROOT", "").strip(),
+        ),
+        "input_roots_configured": bool(
+            os.environ.get("ARCGIS_PRO_MCP_INPUT_ROOTS", "").strip(),
+        ),
+        "project_roots_configured": bool(_srv.project_roots()),
+        "generic_gp_enabled": _srv.gp_generic.generic_gp_enabled(),
+        "analysis_quality": {
+            "checker_version": _srv.analysis_quality.CHECKER_VERSION,
+            "checked_operations": ["clip_raster"],
+            "scope": "file-mode single-band north-up GeoTIFF; explicit rectangle or polygon file",
+            "asset_versions": "SHA256 dataset families",
+            "runtime_mode": "FILE",
+            "required_checks": sorted(_srv.raster_checked._REQUIRED),
+            "unsupported": [
+                "GUI selections",
+                "multiband",
+                "rotated grids",
+                "implicit reprojection",
+                "scientific model suitability",
+            ],
+            "legacy_tool_success_is_quality_qualification": False,
+        },
+        "generic_gp_allowlist": _srv.gp_generic.generic_gp_allowlist(),
+        "generic_gp_allowlist_required": False,
+        "generic_gp_parameter_adapters": {
+            "WeightedOverlay_sa.in_weighted_overlay_table": {
+                "format": "JSON object with rasters and evaluation_scale",
+                "remap_type": "numeric RemapValue",
+                "embedded_input_roots_enforced": True,
             },
-            "generic_gp_allowlist": _srv.gp_generic.generic_gp_allowlist(),
-            "generic_gp_allowlist_required": False,
-            "generic_gp_parameter_adapters": {
-                "WeightedOverlay_sa.in_weighted_overlay_table": {
-                    "format": "JSON object with rasters and evaluation_scale",
-                    "remap_type": "numeric RemapValue",
-                    "embedded_input_roots_enforced": True,
-                },
-            },
-            "preferred_gp_execution": "native_generic",
-            "multi_window": {
-                "supported": True,
-                "automatic_port_assignment": True,
-                "discovery_tool": "arcgis_pro_list_windows",
-                "selection_tool": "arcgis_pro_select_window",
-                "explicit_target_format": "CURRENT:<process_id>",
-                "concurrent_explicit_targets": True,
-            },
-            **_srv._window_status_fields(),
-            "tools_read_only": tools_read,
-            "tools_require_allow_write": tools_write,
-            "tools_export": tools_export,
-            "tools_require_allow_publish": tools_require_allow_publish,
-            "tools_require_allow_public_share_when_everyone": (
+        },
+        "preferred_gp_execution": "native_generic",
+        "multi_window": {
+            "supported": True,
+            "automatic_port_assignment": True,
+            "discovery_tool": "arcgis_pro_list_windows",
+            "selection_tool": "arcgis_pro_select_window",
+            "explicit_target_format": "CURRENT:<process_id>",
+            "concurrent_explicit_targets": True,
+        },
+        **_srv._window_status_fields(),
+        "compact": bool(compact),
+        "include_tool_list": want_tool_list,
+        "include_tool_policy": want_tool_policy,
+        "tool_profile": _srv._ACTIVE_TOOL_PROFILE,
+        "available_tool_profiles": list(_srv._AVAILABLE_TOOL_PROFILES),
+        "registered_tool_count": len(registered_names),
+        "tool_category_counts": {
+            "read_only": len(read_set),
+            "require_allow_write": len(write_set),
+            "export": len(export_set),
+            "require_allow_publish": len(publish_set),
+            "require_allow_public_share_when_everyone": len(
                 tools_require_allow_public_share_when_everyone
             ),
-            "tools_require_allow_publish_overwrite_when_overwrite": (
+            "require_allow_publish_overwrite_when_overwrite": len(
                 tools_require_allow_publish_overwrite_when_overwrite
             ),
-            "tools_require_allow_enterprise_write": (
-                tools_require_allow_enterprise_write
-            ),
-            "tools_require_allow_destructive": tools_require_allow_destructive,
-            "tools_require_window": tools_require_window,
-            "tools_require_sdk_bridge": sdk_bridge_tools,
-            "tools_require_sdk_feature_edits": sdk_feature_edit_tools,
-            "tools_require_sdk_edit_commands": sdk_edit_command_tools,
-            "tools_require_sdk_discard_edits": sdk_discard_tools,
-            "tools_require_gp_output_root": gp_output_tools,
-            "tools_require_input_roots": input_root_tools,
-            "tool_profile": _srv._ACTIVE_TOOL_PROFILE,
-            "available_tool_profiles": list(_srv._AVAILABLE_TOOL_PROFILES),
-            "registered_tool_count": len(registered_names),
-            "registered_tools": registered_names,
-            "tool_policy": policy_catalog,
-            "note": (
-                "Python 宿主覆盖 CURRENT 工程、活动视图、选择、布局、图表、数据管理、栅格/网络分析和发布；"
-                "原生 DrawComplete、Pro UI Undo/Redo 与可取消 QueuedTask 由可选 ArcGIS Pro SDK Add-In 提供。"
-                "若要接管当前 Pro 窗口，请在 Pro 中运行仓库根目录的 接入当前窗口.pyt 或 接入当前窗口.py。"
-            ),
+            "require_allow_enterprise_write": len(enterprise_set),
+            "require_allow_destructive": len(destructive_set),
+            "require_window": len(window_set),
+            "require_sdk_bridge": sdk_bridge_count,
+            "require_sdk_feature_edits": sdk_feature_edit_count,
+            "require_sdk_edit_commands": sdk_edit_command_count,
+            "require_sdk_discard_edits": sdk_discard_count,
+            "require_gp_output_root": gp_output_count,
+            "require_input_roots": input_root_count,
         },
-    )
+        "tool_inspection_hint": "单工具完整 schema 与策略可通过 arcgis_pro_tool_info(name=...) 按需查询。",
+        "note": (
+            "Python 宿主覆盖 CURRENT 工程、活动视图、选择、布局、图表、数据管理、栅格/网络分析和发布；"
+            "原生 DrawComplete、Pro UI Undo/Redo 与可取消 QueuedTask 由可选 ArcGIS Pro SDK Add-In 提供。"
+            "若要接管当前 Pro 窗口，请在 Pro 中运行仓库根目录的 接入当前窗口.pyt 或 接入当前窗口.py。"
+        ),
+    }
+    if want_tool_list:
+        payload.update(
+            {
+                "tools_read_only": tools_read,
+                "tools_require_allow_write": tools_write,
+                "tools_export": tools_export,
+                "tools_require_allow_publish": tools_require_allow_publish,
+                "tools_require_allow_public_share_when_everyone": (
+                    tools_require_allow_public_share_when_everyone
+                ),
+                "tools_require_allow_publish_overwrite_when_overwrite": (
+                    tools_require_allow_publish_overwrite_when_overwrite
+                ),
+                "tools_require_allow_enterprise_write": (
+                    tools_require_allow_enterprise_write
+                ),
+                "tools_require_allow_destructive": tools_require_allow_destructive,
+                "tools_require_window": tools_require_window,
+                "tools_require_sdk_bridge": sdk_bridge_tools,
+                "tools_require_sdk_feature_edits": sdk_feature_edit_tools,
+                "tools_require_sdk_edit_commands": sdk_edit_command_tools,
+                "tools_require_sdk_discard_edits": sdk_discard_tools,
+                "tools_require_gp_output_root": gp_output_tools,
+                "tools_require_input_roots": input_root_tools,
+                "registered_tools": registered_names,
+            }
+        )
+    if want_tool_policy and policy_catalog is not None:
+        payload["tool_policy"] = policy_catalog
+    return _srv._json_dumps(payload)
 
 
 @tool(
@@ -1314,9 +1382,30 @@ def arcgis_pro_window_job_submit(
         "arcgis_pro_detach_window",
     }:
         raise RuntimeError("该宿主控制工具不能作为异步子任务提交")
+    registered_tool = _srv.mcp._tool_manager.get_tool(tool_name)
+    if registered_tool is None:
+        raise RuntimeError(
+            f"工具 {tool_name!r} 未在当前工具配置（profile={_srv._ACTIVE_TOOL_PROFILE}）中注册，无法作为异步任务提交"
+        )
+    if not isinstance(arguments, dict):
+        raise RuntimeError("arguments 必须是对象")
+    raw_fn = getattr(registered_tool.fn, "__arcgis_raw_fn__", registered_tool.fn)
+    try:
+        params = _srv.inspect.signature(raw_fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "aprx_path" not in params:
+        raise RuntimeError(
+            f"工具 {tool_name!r} 没有 aprx_path 参数，不能作为窗口异步任务提交"
+        )
+    validated_arguments = _srv._validate_tool_arguments(
+        tool_name,
+        registered_tool,
+        arguments,
+    )
     from arcgis_pro_mcp.pro_attach import submit_host_job
 
-    return _srv._json_dumps(submit_host_job(tool_name, arguments, idempotency_key))
+    return _srv._json_dumps(submit_host_job(tool_name, validated_arguments, idempotency_key))
 
 
 @tool(

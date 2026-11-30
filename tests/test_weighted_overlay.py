@@ -16,7 +16,7 @@ class WeightedOverlayTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(os.path.realpath(self.tmp.name))
         env = patch.dict(os.environ, {
             "ARCGIS_PRO_MCP_INPUT_ROOTS": str(self.root),
             "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": str(self.root),

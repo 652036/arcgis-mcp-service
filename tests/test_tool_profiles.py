@@ -137,6 +137,26 @@ class ToolProfileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _fresh_import_server("core,does_not_exist")
 
+    def test_validate_tool_specs_enforces_uniqueness_and_core_membership(self) -> None:
+        from arcgis_pro_mcp.tools import ToolSpec, validate_tool_specs
+
+        dummy = lambda: "{}"  # noqa: E731
+        dup_specs = [
+            ToolSpec(name="arcgis_pro_dup", description="", fn=dummy, domain="window"),
+            ToolSpec(name="arcgis_pro_dup", description="", fn=dummy, domain="project"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "Duplicate MCP tool names"):
+            validate_tool_specs(dup_specs, required_core_tools=frozenset({"arcgis_pro_dup"}))
+
+        missing_core_specs = [
+            ToolSpec(name="arcgis_pro_only_one", description="", fn=dummy, domain="window"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "CORE_PROFILE_TOOLS"):
+            validate_tool_specs(
+                missing_core_specs,
+                required_core_tools=frozenset({"arcgis_pro_only_one", "arcgis_pro_missing"}),
+            )
+
     def test_single_pass_schema_build_and_idempotent_finalize(self) -> None:
         orig_from_function = Tool.from_function
         call_count = 0
@@ -262,8 +282,8 @@ class ProjectCacheLruTests(unittest.TestCase):
                 p.touch()
                 paths.append(str(p))
 
-            opened = {os.path.normpath(p): SimpleNamespace(name=p) for p in paths}
-            arcgis_project = MagicMock(side_effect=lambda p: opened[os.path.normpath(p)])
+            opened = {os.path.realpath(p): SimpleNamespace(name=p) for p in paths}
+            arcgis_project = MagicMock(side_effect=lambda p: opened[os.path.realpath(p)])
             fake_arcpy = SimpleNamespace(mp=SimpleNamespace(ArcGISProject=arcgis_project))
 
             with patch.dict(

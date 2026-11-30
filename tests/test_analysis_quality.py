@@ -78,16 +78,17 @@ class QualityContractTests(unittest.TestCase):
 
     def test_calculator_signature_save_and_no_retry(self):
         with (
-            tempfile.TemporaryDirectory() as root,
+            tempfile.TemporaryDirectory() as raw_root,
             patch.dict(
                 os.environ,
                 {
                     "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
-                    "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
-                    "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+                    "ARCGIS_PRO_MCP_INPUT_ROOTS": os.path.realpath(raw_root),
+                    "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": os.path.realpath(raw_root),
                 },
             ),
         ):
+            root = os.path.realpath(raw_root)
             inp = Path(root, "in.tif")
             inp.touch()
             out = str(Path(root, "out.tif"))

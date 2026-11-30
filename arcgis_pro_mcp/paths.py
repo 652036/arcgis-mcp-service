@@ -72,15 +72,47 @@ def _has_ntfs_ads(value: str) -> bool:
     return ":" in rest
 
 
+def _path_components(path: str) -> list[str]:
+    cleaned = path.strip().strip('"')
+    if _is_unc_path(cleaned):
+        normalized = cleaned.replace("/", "\\").lstrip("\\")
+        parts = [part for part in normalized.split("\\") if part]
+        # First two components are server and share, not filesystem ancestors.
+        return parts[2:] if len(parts) > 2 else []
+    rest = cleaned[2:] if _DRIVE_PREFIX_RE.match(cleaned) else cleaned
+    return [part for part in re.split(r"[\\/]", rest) if part]
+
+
+def _has_ambiguous_win32_component(value: str) -> bool:
+    candidate = value
+    if len(candidate) >= 2 and candidate[0] == '"' and candidate[-1] == '"':
+        candidate = candidate[1:-1]
+    if _is_unc_path(candidate):
+        parts = candidate.replace("/", "\\").lstrip("\\").split("\\")
+    else:
+        rest = candidate[2:] if _DRIVE_PREFIX_RE.match(candidate) else candidate
+        parts = re.split(r"[\\/]", rest)
+    for part in parts:
+        if not part or part in {".", ".."}:
+            continue
+        if part.endswith((" ", ".")):
+            return True
+    return False
+
+
+def _canonicalize_path(path: str) -> str:
+    if _is_unc_path(path):
+        if os.name == "nt":
+            return os.path.realpath(os.path.expanduser(path))
+        return ntpath.normpath(path.strip().strip('"'))
+    return os.path.realpath(os.path.expanduser(path))
+
+
 def _has_external_connection_ancestor(path: str) -> bool:
-    ancestor = os.path.dirname(path)
-    while ancestor:
+    components = _path_components(path)
+    for ancestor in components[:-1]:
         if os.path.splitext(ancestor)[1].lower() in _EXTERNAL_CONNECTION_SUFFIXES:
             return True
-        next_ancestor = os.path.dirname(ancestor)
-        if next_ancestor == ancestor:
-            break
-        ancestor = next_ancestor
     return False
 
 
@@ -98,6 +130,10 @@ def _validate_path_string(raw: Any, label: str) -> str:
         raise RuntimeError(f"{label} 禁止使用 Windows 设备路径前缀")
     if _has_ntfs_ads(cleaned):
         raise RuntimeError(f"{label} 禁止包含 NTFS 备用数据流或非法冒号")
+    if _has_ambiguous_win32_component(raw):
+        raise RuntimeError(f"{label} 禁止包含以空格或点号结尾的歧义 Windows 路径组件")
+    if _is_unc_path(cleaned) and os.name != "nt":
+        return ntpath.normpath(cleaned)
     return os.path.normpath(cleaned)
 
 
@@ -117,6 +153,8 @@ def validate_output_name(value: str, label: str, *, maximum: int = 255) -> str:
     if ";" in value:
         raise RuntimeError(f"{label} 不能包含分号（;）")
     if _has_control_chars(value):
+        raise RuntimeError(f"{label} 含 Windows 不支持的字符")
+    if value.endswith((" ", ".")):
         raise RuntimeError(f"{label} 含 Windows 不支持的字符")
     name = value.strip()
     if not name or len(name) > maximum or name in {".", ".."}:
@@ -144,6 +182,8 @@ def path_under_root(path: str, root: str) -> bool:
         or _is_device_path(root)
         or _has_ntfs_ads(path)
         or _has_ntfs_ads(root)
+        or _has_ambiguous_win32_component(path)
+        or _has_ambiguous_win32_component(root)
     ):
         return False
     path_is_unc = _is_unc_path(path)
@@ -240,16 +280,20 @@ def validate_output_in_export_root(output_path: str, label: str) -> str:
     root = _validate_path_string(root_raw, "ARCGIS_PRO_MCP_EXPORT_ROOT")
     require_absolute(root, "ARCGIS_PRO_MCP_EXPORT_ROOT")
     if not path_under_root(p, root):
-        rr = os.path.realpath(os.path.expanduser(root))
+        rr = _canonicalize_path(root)
         raise RuntimeError(f"{label} 必须位于 ARCGIS_PRO_MCP_EXPORT_ROOT 内：{rr}")
-    return p
+    canonical = _canonicalize_path(p)
+    if _has_ambiguous_win32_component(canonical):
+        raise RuntimeError(f"{label} 解析结果包含歧义 Windows 路径组件")
+    return canonical
 
 
 def validate_new_output_in_export_root(output_path: str, label: str) -> str:
     """Validate an export target and fail closed rather than overwriting it."""
 
+    lexical = _validate_path_string(output_path, label)
     path = validate_output_in_export_root(output_path, label)
-    if os.path.lexists(path):
+    if os.path.lexists(lexical) or os.path.lexists(path):
         raise RuntimeError(f"{label} 已存在；此工具拒绝隐式覆盖：{path}")
     return path
 
@@ -271,9 +315,16 @@ def validate_gp_output_path(output_path: str, label: str, *, create_parent: bool
     else:
         root = _validate_path_string(root_raw, "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT")
         if not path_under_root(p, root):
-            rr = os.path.realpath(os.path.expanduser(root))
+            rr = _canonicalize_path(root)
             raise RuntimeError(f"{label} 必须位于 ARCGIS_PRO_MCP_GP_OUTPUT_ROOT 内：{rr}")
-    parent = os.path.dirname(p)
+    canonical = _canonicalize_path(p)
+    if _has_ambiguous_win32_component(canonical):
+        raise RuntimeError(f"{label} 解析结果包含歧义 Windows 路径组件")
+    if _has_external_connection_ancestor(canonical):
+        raise RuntimeError(
+            f"{label} 禁止通过普通 GP 输出写入 .sde/.ags 外部连接内部子项"
+        )
+    parent = os.path.dirname(canonical)
     if parent and create_parent:
         # Catalog members are not filesystem directories. Creating a folder
         # such as data.gdb/FD shadows the real ArcGIS feature dataset.
@@ -288,7 +339,7 @@ def validate_gp_output_path(output_path: str, label: str, *, create_parent: bool
                 break
             ancestor = next_ancestor
         os.makedirs(parent, exist_ok=True)
-    return p
+    return canonical
 
 
 def require_gp_output_root_mandatory() -> str:
@@ -301,7 +352,7 @@ def require_gp_output_root_mandatory() -> str:
         )
     root = _validate_path_string(root_raw, "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT")
     require_absolute(root, "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT")
-    return os.path.realpath(os.path.expanduser(root))
+    return _canonicalize_path(root)
 
 
 def validate_input_path_optional(input_path: Any, label: str) -> Any:
@@ -318,12 +369,18 @@ def validate_input_path_optional(input_path: Any, label: str) -> Any:
     if not roots:
         if _is_unc_path(input_path) or _is_unc_path(p):
             raise RuntimeError(f"{label} 未配置 {_INPUT_ROOT_ENV} 时禁止使用 UNC 网络路径")
-        return p
+        canonical = _canonicalize_path(p)
+        if _has_ambiguous_win32_component(canonical):
+            raise RuntimeError(f"{label} 解析结果包含歧义 Windows 路径组件")
+        return canonical
     if not any(path_under_root(p, r) for r in roots):
         raise RuntimeError(
             f"{label} 必须位于 {_INPUT_ROOT_ENV} 中的某一目录下（使用 {os.pathsep!r} 分隔多个根路径）"
         )
-    return p
+    canonical = _canonicalize_path(p)
+    if _has_ambiguous_win32_component(canonical):
+        raise RuntimeError(f"{label} 解析结果包含歧义 Windows 路径组件")
+    return canonical
 
 
 def is_current_project_token(project_path: str) -> bool:
@@ -354,13 +411,19 @@ def validate_project_path(project_path: str, label: str = "aprx_path") -> str:
             raise RuntimeError(
                 f"{label} 未配置 {_PROJECT_ROOT_ENV}/{_INPUT_ROOT_ENV} 时禁止使用 UNC 网络路径"
             )
-        return p
+        canonical = _canonicalize_path(p)
+        if _has_ambiguous_win32_component(canonical):
+            raise RuntimeError(f"{label} 解析结果包含歧义 Windows 路径组件")
+        return canonical
     if not any(path_under_root(p, r) for r in roots):
         source_env = _PROJECT_ROOT_ENV if _roots_from_env(_PROJECT_ROOT_ENV) else _INPUT_ROOT_ENV
         raise RuntimeError(
             f"{label} 必须位于 {source_env} 中的某一目录下（使用 {os.pathsep!r} 分隔多个根路径）"
         )
-    return p
+    canonical = _canonicalize_path(p)
+    if _has_ambiguous_win32_component(canonical):
+        raise RuntimeError(f"{label} 解析结果包含歧义 Windows 路径组件")
+    return canonical
 
 
 def writes_allowed() -> bool:

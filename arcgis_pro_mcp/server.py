@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc  # noqa: F401 - kept for backwards-compatible attribute access on server
 import hashlib  # noqa: F401 - kept for backwards-compatible attribute access on server
+import inspect
 import json
 import os
 import re  # noqa: F401 - kept for backwards-compatible attribute access on server
@@ -273,18 +274,94 @@ def _project_cache_key(aprx_path: str) -> str:
     return os.path.realpath(os.path.abspath(os.path.expanduser(p))).lower()
 
 
+def _allow_unrooted_current() -> bool:
+    return os.environ.get("ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _validate_current_project_root(resolved_path: str) -> str:
+    """Enforce explicit ARCGIS_PRO_MCP_PROJECT_ROOTS on CURRENT unless opt-out is set."""
+    if not os.environ.get("ARCGIS_PRO_MCP_PROJECT_ROOTS", "").strip():
+        return resolved_path
+    if _allow_unrooted_current():
+        return resolved_path
+    candidate = str(resolved_path or "").strip().strip('"')
+    if not candidate or is_current_project_token(candidate):
+        raise RuntimeError(
+            "已配置 ARCGIS_PRO_MCP_PROJECT_ROOTS，但 CURRENT 工程尚未保存或缺少有效 .aprx 路径；"
+            "请先保存工程到受控目录，或显式设置 ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT=1"
+        )
+    return validate_project_path(candidate, "CURRENT 工程路径")
+
+
+def _validate_tool_arguments(
+    name: str,
+    tool: Any,
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate tool arguments against FastMCP's Pydantic arg_model (or signature fallback)."""
+    if not isinstance(arguments, dict):
+        raise RuntimeError(f"工具 {name!r} 参数必须是对象")
+    fn = getattr(tool, "fn", None)
+    if fn is None:
+        raise RuntimeError(f"工具 {name!r} 缺少可执行函数")
+    raw_fn = getattr(fn, "__arcgis_raw_fn__", fn)
+    fn_metadata = getattr(tool, "fn_metadata", None)
+    arg_model = getattr(fn_metadata, "arg_model", None)
+    if arg_model is not None and hasattr(arg_model, "model_validate"):
+        model_fields = getattr(arg_model, "model_fields", {})
+        accepts_var_kw = False
+        try:
+            accepts_var_kw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in inspect.signature(raw_fn).parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_var_kw = False
+        if not accepts_var_kw:
+            unknown = sorted(set(arguments) - set(model_fields))
+            if unknown:
+                raise RuntimeError(f"工具 {name!r} 包含未知参数：{unknown}")
+        try:
+            pre_parsed = (
+                fn_metadata.pre_parse_json(arguments)
+                if hasattr(fn_metadata, "pre_parse_json")
+                else arguments
+            )
+            validated = arg_model.model_validate(pre_parsed)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"工具 {name!r} 参数校验失败：{_safe_error(exc, 500)}"
+            ) from exc
+        if hasattr(validated, "model_dump_one_level"):
+            return dict(validated.model_dump_one_level())
+        return {field_name: getattr(validated, field_name) for field_name in model_fields}
+    try:
+        inspect.signature(raw_fn).bind(**arguments)
+    except TypeError as exc:
+        raise RuntimeError(
+            f"工具 {name!r} 参数校验失败：{_safe_error(exc, 500)}"
+        ) from exc
+    return dict(arguments)
+
+
 def _open_project(aprx_path: str) -> tuple[Any, Any, str]:
     from arcgis_pro_mcp.pro_attach import current_process_id
 
     explicit_pid = current_process_id(aprx_path)
     if explicit_pid and explicit_pid != os.getpid():
         raise RuntimeError("指定窗口的 CURRENT 调用必须通过 MCP 代理路由，不能在另一进程内直接打开")
-    arcpy = _arcpy()
     path = validate_project_path(aprx_path, "aprx_path")
     if is_current_project_token(path):
         bound = _CURRENT_PROJECT_CONTEXT.get()
         if bound is not None:
-            return arcpy, bound[0], bound[1]
+            _validate_current_project_root(bound[1])
+            return _arcpy(), bound[0], bound[1]
+        arcpy = _arcpy()
         try:
             project = arcpy.mp.ArcGISProject("CURRENT")
         except Exception as ex:  # noqa: BLE001
@@ -293,8 +370,10 @@ def _open_project(aprx_path: str) -> tuple[Any, Any, str]:
                 "  接入当前窗口.py\n"
                 f"原始错误：{_safe_error(ex, 400)}"
             ) from ex
-        file_path = getattr(project, "filePath", None) or "CURRENT"
-        return arcpy, project, str(file_path)
+        file_path = str(getattr(project, "filePath", None) or "CURRENT")
+        _validate_current_project_root(file_path)
+        return arcpy, project, file_path
+    arcpy = _arcpy()
     key = _project_cache_key(path)
     with _PROJECT_CACHE_LOCK:
         project = _PROJECT_CACHE.get(key)
@@ -827,6 +906,7 @@ def _describe_summary(arcpy: Any, dataset_path: str) -> dict[str, Any]:
 
 _ACTIVE_TOOL_PROFILE: str = "full"
 _AVAILABLE_TOOL_PROFILES: list[str] = []
+_TOOL_DOMAINS: dict[str, str] = {}
 
 
 def _register_server_tools(profile: str | None = None) -> dict[str, Any]:

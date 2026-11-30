@@ -24,13 +24,13 @@ class SdkBridgeClientTests(unittest.TestCase):
         self.project = str(Path(self.temp.name) / "project.aprx")
         Path(self.project).touch()
         self.discovery = sdk_bridge._Discovery(
-            path=str(Path(self.temp.name) / "bridge-42.json"),
+            path=str(Path(self.temp.name) / f"bridge-{os.getpid()}.json"),
             protocol_version="1",
-            process_id=42,
+            process_id=os.getpid(),
             port=50000,
             token="bearer-secret",
             server_session_id="server-session",
-            created_at_utc="2026-09-03T00:00:00Z",
+            created_at_utc=_future_utc(0),
         )
         self.env = patch.dict(
             os.environ,
@@ -68,7 +68,10 @@ class SdkBridgeClientTests(unittest.TestCase):
             patch.object(sdk_bridge, "_discoveries", return_value=[self.discovery]),
             patch.object(sdk_bridge, "_request", return_value=response),
         ):
-            result = sdk_bridge.acquire_lease(self.project, process_id=42)
+            result = sdk_bridge.acquire_lease(
+                self.project,
+                process_id=self.discovery.process_id,
+            )
         self.assertNotIn(lease_id, str(result))
         self.assertNotIn("bearer-secret", str(result))
         self.assertEqual(result["lease_generation"], 7)
@@ -125,6 +128,9 @@ class SdkBridgeClientTests(unittest.TestCase):
                 return_value={
                     "ok": True,
                     "protocolVersion": "1",
+                    "processId": self.discovery.process_id,
+                    "port": self.discovery.port,
+                    "serverSessionId": "server-session",
                     "writeEnabled": True,
                     "featureEditsEnabled": True,
                     "gpAllowlistCount": 3,
@@ -282,8 +288,7 @@ class SdkBridgeClientTests(unittest.TestCase):
         request.assert_not_called()
 
     def test_discovery_enforces_private_acl_and_rejects_reparse_points(self) -> None:
-        workspace = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory(dir=workspace) as local_app_data:
+        with tempfile.TemporaryDirectory() as local_app_data:
             bridge_dir = Path(local_app_data) / "ArcGISProMcp" / "sdk-bridge"
             trusted_path = bridge_dir / "bridge-42.json"
             document = {
@@ -306,7 +311,7 @@ class SdkBridgeClientTests(unittest.TestCase):
                     self.assertEqual(sdk_bridge._discoveries(), [])
 
         # Plain temp directory/file without private ACL must fail closed.
-        with tempfile.TemporaryDirectory(dir=workspace) as untrusted_root:
+        with tempfile.TemporaryDirectory() as untrusted_root:
             untrusted_dir = Path(untrusted_root) / "ArcGISProMcp" / "sdk-bridge"
             untrusted_dir.mkdir(parents=True, exist_ok=True)
             untrusted_file = untrusted_dir / "bridge-99.json"
@@ -359,6 +364,240 @@ class SdkBridgeClientTests(unittest.TestCase):
                 sdk_bridge._session(ref2)
             with sdk_bridge._SESSIONS_LOCK:
                 self.assertEqual(len(sdk_bridge._SESSIONS), 2)
+
+    def test_sdk_opener_disables_proxies_and_rejects_3xx_redirects(self) -> None:
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        redirect_handlers = [
+            h
+            for h in sdk_bridge._DIRECT_HTTP_OPENER.handlers
+            if isinstance(h, sdk_bridge.urllib.request.HTTPRedirectHandler)
+        ]
+        self.assertEqual(len(redirect_handlers), 1)
+        self.assertIsInstance(redirect_handlers[0], sdk_bridge._NoRedirectHandler)
+        self.assertFalse(
+            any(
+                isinstance(h, sdk_bridge.urllib.request.ProxyHandler) and h.proxies
+                for h in sdk_bridge._DIRECT_HTTP_OPENER.handlers
+            )
+        )
+
+        trap_hits: list[dict[str, str]] = []
+
+        class TrapHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                trap_hits.append(dict(self.headers))
+                self.send_response(200)
+                self.end_headers()
+
+        trap = ThreadingHTTPServer(("127.0.0.1", 0), TrapHandler)
+        trap.daemon_threads = True
+        trap_port = trap.server_address[1]
+        trap_thread = threading.Thread(
+            target=trap.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        trap_thread.start()
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{trap_port}/steal")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        redir = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redir.daemon_threads = True
+        redir_port = redir.server_address[1]
+        redir_thread = threading.Thread(
+            target=redir.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        redir_thread.start()
+        try:
+            disc = sdk_bridge._Discovery(
+                path=self.discovery.path,
+                protocol_version="1",
+                process_id=os.getpid(),
+                port=redir_port,
+                token="super-secret-sdk-bearer",
+                server_session_id="server-session",
+                created_at_utc=_future_utc(0),
+            )
+            with self.assertRaisesRegex(RuntimeError, "重定向|302"):
+                sdk_bridge._request(disc, "GET", "/v1/status", timeout_seconds=1.0)
+            self.assertEqual(trap_hits, [])
+        finally:
+            redir.shutdown()
+            redir.server_close()
+            redir_thread.join(timeout=2)
+            trap.shutdown()
+            trap.server_close()
+            trap_thread.join(timeout=2)
+
+    def test_sdk_http_error_body_is_redacted_and_truncated(self) -> None:
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        secret_msg = (
+            "failed with Authorization: Bearer topsecret_token_xyz "
+            "and password=hunter2_secret " + ("x" * 1000)
+        )
+        body = BytesIO(
+            json.dumps(
+                {"ok": False, "error": {"code": "auth_failed", "message": secret_msg}}
+            ).encode("utf-8")
+        )
+        err = HTTPError("http://127.0.0.1:50000/v1/status", 403, "Forbidden", {}, body)
+        with patch.object(sdk_bridge._DIRECT_HTTP_OPENER, "open", side_effect=err):
+            with self.assertRaises(RuntimeError) as ctx:
+                sdk_bridge._request(self.discovery, "GET", "/v1/status")
+        text = str(ctx.exception)
+        self.assertNotIn("topsecret_token_xyz", text)
+        self.assertNotIn("hunter2_secret", text)
+        self.assertIn("[REDACTED]", text)
+        self.assertLessEqual(len(text), 620)
+
+    def test_bridge_status_skips_dead_pids_fast_without_unlinking_files(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as local_app_data:
+            bridge_dir = Path(local_app_data) / "ArcGISProMcp" / "sdk-bridge"
+            created_files: list[Path] = []
+            for idx in range(20):
+                dead_pid = 99_000_000 + idx * 4
+                path = bridge_dir / f"bridge-{dead_pid}.json"
+                private_state.write_private_json(
+                    path,
+                    {
+                        "protocolVersion": "1",
+                        "processId": dead_pid,
+                        "port": 52000 + idx,
+                        "token": f"dead-token-{idx}",
+                        "serverSessionId": f"dead-sess-{idx}",
+                        "createdAtUtc": _future_utc(0),
+                    },
+                    temp_tag=f"dead{idx}",
+                )
+                created_files.append(path)
+
+            with (
+                patch.dict(os.environ, {"LOCALAPPDATA": local_app_data}, clear=False),
+                patch.object(sdk_bridge, "_request") as req,
+            ):
+                started = time.monotonic()
+                status = sdk_bridge.bridge_status()
+                elapsed = time.monotonic() - started
+
+            self.assertLess(elapsed, 0.5)
+            self.assertEqual(status["bridge_count"], 0)
+            self.assertEqual(status["skipped_stale_count"], 20)
+            req.assert_not_called()
+            # Strictly read-only: status must NEVER unlink stale discovery files.
+            self.assertTrue(all(path.exists() for path in created_files))
+
+    def test_bridge_status_rejects_mismatched_response_identity(self) -> None:
+        with (
+            patch.object(sdk_bridge, "_discoveries", return_value=[self.discovery]),
+            patch.object(
+                sdk_bridge,
+                "_request",
+                return_value={
+                    "ok": True,
+                    "protocolVersion": "1",
+                    "processId": self.discovery.process_id + 1,
+                    "port": self.discovery.port,
+                    "serverSessionId": "wrong-session",
+                },
+            ),
+        ):
+            status = sdk_bridge.bridge_status()
+        self.assertEqual(status["bridge_count"], 1)
+        self.assertFalse(status["bridges"][0]["reachable"])
+        self.assertIn("身份", status["bridges"][0]["error"])
+
+    def test_acquire_lease_ignores_dead_and_unreachable_stale_records(self) -> None:
+        dead_disc = sdk_bridge._Discovery(
+            path=str(Path(self.temp.name) / "bridge-99999992.json"),
+            protocol_version="1",
+            process_id=99_999_992,
+            port=50001,
+            token="dead-token",
+            server_session_id="dead-session",
+            created_at_utc=_future_utc(0),
+        )
+        unreachable_disc = sdk_bridge._Discovery(
+            path=str(Path(self.temp.name) / "bridge-99999996.json"),
+            protocol_version="1",
+            process_id=os.getpid(),
+            port=50002,
+            token="stale-token",
+            server_session_id="stale-session",
+            created_at_utc=_future_utc(0),
+        )
+        lease_resp = {
+            "ok": True,
+            "lease": {
+                "leaseId": "lease-live",
+                "serverSessionId": "server-session",
+                "projectUri": self.project,
+                "generation": 1,
+                "expiresAtUtc": _future_utc(300),
+            },
+        }
+        # Case 1: 1 live + 1 dead PID -> resolves cleanly without ambiguity
+        with (
+            patch.object(sdk_bridge, "_discoveries", return_value=[self.discovery, dead_disc]),
+            patch.object(sdk_bridge, "_request", return_value=lease_resp),
+        ):
+            result = sdk_bridge.acquire_lease(self.project)
+        self.assertEqual(result["process_id"], self.discovery.process_id)
+
+        # Case 2: 1 live + 1 alive-PID-but-unreachable -> resolves cleanly without ambiguity
+        def fake_request(disc, method, target, **kwargs):
+            del method, kwargs
+            if target == "/v1/status":
+                if disc is self.discovery:
+                    return {
+                        "ok": True,
+                        "protocolVersion": "1",
+                        "processId": disc.process_id,
+                        "port": disc.port,
+                        "serverSessionId": disc.server_session_id,
+                    }
+                raise RuntimeError("SDK bridge 不可达：ConnectionRefusedError")
+            return lease_resp
+
+        with (
+            patch.object(
+                sdk_bridge,
+                "_discoveries",
+                return_value=[self.discovery, unreachable_disc],
+            ),
+            patch.object(sdk_bridge, "_request", side_effect=fake_request),
+        ):
+            result2 = sdk_bridge.acquire_lease(self.project)
+        self.assertEqual(result2["process_id"], self.discovery.process_id)
+
+    def test_pid_reuse_detected_by_process_creation_time(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Win32 GetProcessTimes check is Windows-only")
+        reused = sdk_bridge._Discovery(
+            path=self.discovery.path,
+            protocol_version="1",
+            process_id=os.getpid(),
+            port=50000,
+            token="old-token",
+            server_session_id="old-session",
+            created_at_utc="2020-01-01T00:00:00Z",
+        )
+        self.assertFalse(sdk_bridge._process_matches_discovery(reused))
+        self.assertTrue(sdk_bridge._process_matches_discovery(self.discovery))
 
 
 if __name__ == "__main__":

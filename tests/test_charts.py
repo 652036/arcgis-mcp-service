@@ -248,7 +248,7 @@ class ChartTests(unittest.TestCase):
         target.charts.append(chart)
         listed = charts.list_charts(target)
         self.assertEqual(listed[0]["type"], "BAR")
-        output = os.path.join(self.temp_dir.name, "charts", "bar.png")
+        output = os.path.join(os.path.realpath(self.temp_dir.name), "charts", "bar.png")
         result = charts.export_chart(target, "Export me", output, width=900, height=500)
         self.assertEqual(result["format"], "PNG")
         self.assertEqual(chart.export_calls, [("PNG", output, 900, 500)])

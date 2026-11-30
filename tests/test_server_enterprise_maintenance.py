@@ -175,6 +175,32 @@ class ServerEnterpriseMaintenanceTests(unittest.TestCase):
                 parameters = set(inspect.signature(getattr(server, name)).parameters)
                 self.assertFalse(parameters & forbidden)
 
+    def test_add_global_ids_wrapper_forwards_confirm_arguments_and_preserves_sde_default(self) -> None:
+        with patch.object(server, "_arcpy", return_value="arcpy"), patch.object(
+            server.schema_maintenance,
+            "add_global_ids",
+            return_value={"changed": True, "updated_count": 1},
+        ) as add_ids:
+            server.arcgis_pro_add_global_ids(["C:/connections/owner.sde/OWNER.Roads"])
+            server.arcgis_pro_add_global_ids(
+                ["C:/out/work.gdb/Roads"],
+                confirm=True,
+                confirm_dataset_paths=["C:/out/work.gdb/Roads"],
+            )
+        self.assertEqual(add_ids.call_count, 2)
+        add_ids.assert_any_call(
+            "arcpy",
+            ["C:/connections/owner.sde/OWNER.Roads"],
+            confirm=False,
+            confirm_dataset_paths=None,
+        )
+        add_ids.assert_any_call(
+            "arcpy",
+            ["C:/out/work.gdb/Roads"],
+            confirm=True,
+            confirm_dataset_paths=["C:/out/work.gdb/Roads"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

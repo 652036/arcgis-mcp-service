@@ -165,7 +165,7 @@ class GenericGPTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch.dict(
             os.environ, {"ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root}, clear=True
         ):
-            output = os.path.normpath(str(Path(root) / "abs.tif"))
+            output = os.path.realpath(str(Path(root) / "abs.tif"))
             gp_generic.run_tool(arcpy, "sa.Abs", {"scale": 2, "out_raster": output, "in_raster": 3})
         native.assert_called_once_with(3, output, "#", 2)
         arcpy.GetParameterInfo.assert_called_once_with("Abs_sa")
@@ -199,8 +199,8 @@ class GenericGPTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as source_root, tempfile.TemporaryDirectory() as output_root, patch.dict(
             os.environ, {"ARCGIS_PRO_MCP_INPUT_ROOTS": source_root, "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": output_root}, clear=True
         ):
-            source = os.path.normpath(str(Path(source_root) / "source.shp"))
-            output = os.path.normpath(str(Path(output_root) / "result.shp"))
+            source = os.path.realpath(str(Path(source_root) / "source.shp"))
+            output = os.path.realpath(str(Path(output_root) / "result.shp"))
             gp_generic.run_tool(arcpy, "analysis.Clip", {"clip_features": source, "target_features": [source], "result": output})
             native.assert_called_once_with(clip_features=source, target_features=[source], result=output)
             native.reset_mock()
@@ -232,8 +232,8 @@ class GenericGPTests(unittest.TestCase):
                     },
                 )
         self.assertEqual(message, "message-0; token=[REDACTED]")
-        self.assertEqual(arcpy.management.calls[0]["in_features"], os.path.normpath(in_features))
-        self.assertEqual(arcpy.management.calls[0]["out_feature_class"], os.path.normpath(out_features))
+        self.assertEqual(arcpy.management.calls[0]["in_features"], os.path.realpath(in_features))
+        self.assertEqual(arcpy.management.calls[0]["out_feature_class"], os.path.realpath(out_features))
         self.assertEqual(arcpy.env_calls, [{"overwriteOutput": False}])
 
     def test_generic_gp_refuses_existing_or_ambiguous_outputs(self) -> None:
@@ -247,7 +247,7 @@ class GenericGPTests(unittest.TestCase):
             },
             clear=True,
         ):
-            output = os.path.normpath(str(Path(output_root) / "copy.shp"))
+            output = os.path.realpath(str(Path(output_root) / "copy.shp"))
             arcpy.existing.add(output)
             with self.assertRaisesRegex(RuntimeError, "拒绝覆盖已有输出"):
                 gp_generic.run_tool(
@@ -432,3 +432,157 @@ class GenericGPTests(unittest.TestCase):
             gp_generic.list_tools_in_toolbox(arcpy, "management")
         self.assertNotIn("super_secret_2", str(ctx2.exception))
         self.assertIn("[REDACTED]", str(ctx2.exception))
+
+    def test_dataset_typed_inputs_reject_bare_names_and_opaque_valuetables_en_and_zh(self) -> None:
+        for feat_dt, vt_dt, comp_dt, out_dt in (
+            ("Feature Layer", "Value Table", "Composite Geodataset", "Feature Class"),
+            ("要素图层", "值表", "复合地理数据集", "要素类"),
+        ):
+            with self.subTest(feat_dt=feat_dt):
+                arcpy = _FakeArcpy()
+                native = MagicMock(return_value=_FakeResult())
+                arcpy.Intersect_analysis = native
+                arcpy.ListTools = lambda: ["Intersect_analysis"]
+                arcpy.GetParameterInfo = lambda _name, f=feat_dt, v=vt_dt, c=comp_dt, o=out_dt: [
+                    SimpleNamespace(name="primary", parameterType="Optional", direction="Input", datatype=f),
+                    SimpleNamespace(name="in_features", parameterType="Optional", direction="Input", datatype=v),
+                    SimpleNamespace(name="in_raster_or_constant", parameterType="Optional", direction="Input", datatype=c),
+                    SimpleNamespace(name="out_feature_class", parameterType="Required", direction="Output", datatype=o),
+                ]
+                with tempfile.TemporaryDirectory() as root, patch.dict(
+                    os.environ,
+                    {
+                        "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                        "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                        "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+                    },
+                    clear=True,
+                ):
+                    out_fc = str(Path(root) / "out.shp")
+                    src_fc = str(Path(root) / "src.shp")
+                    # Bare catalog name on dataset-typed Input is rejected.
+                    for bad in ("roads", "in_memory\\temp_fc", "memory/temp_fc"):
+                        with self.assertRaises(RuntimeError):
+                            gp_generic.run_tool(
+                                arcpy,
+                                "analysis.Intersect",
+                                {"primary": bad, "out_feature_class": out_fc},
+                            )
+                    # Opaque ValueTable string is rejected.
+                    with self.assertRaisesRegex(RuntimeError, "不透明多值/值表字符串"):
+                        gp_generic.run_tool(
+                            arcpy,
+                            "analysis.Intersect",
+                            {"in_features": f"{src_fc} 1; bare_layer 2", "out_feature_class": out_fc},
+                        )
+                    # Bare non-numeric name on Composite Geodataset is rejected.
+                    with self.assertRaises(RuntimeError):
+                        gp_generic.run_tool(
+                            arcpy,
+                            "analysis.Intersect",
+                            {"in_raster_or_constant": "bare_raster", "out_feature_class": out_fc},
+                        )
+                    # Structured ValueTable with validated paths + numeric constant succeeds.
+                    gp_generic.run_tool(
+                        arcpy,
+                        "analysis.Intersect",
+                        {
+                            "primary": src_fc,
+                            "in_features": [[src_fc, 1]],
+                            "in_raster_or_constant": "3.5",
+                            "out_feature_class": out_fc,
+                        },
+                    )
+                    self.assertEqual(native.call_count, 1)
+
+    def test_all_output_parameters_must_resolve_under_gp_output_root(self) -> None:
+        arcpy = _FakeArcpy()
+        native = MagicMock(return_value=_FakeResult())
+        arcpy.DualOut_analysis = native
+        arcpy.ListTools = lambda: ["DualOut_analysis"]
+        arcpy.GetParameterInfo = lambda _name: [
+            SimpleNamespace(name="in_features", parameterType="Required", direction="Input", datatype="Feature Layer"),
+            SimpleNamespace(name="out_primary", parameterType="Required", direction="Output", datatype="Feature Class"),
+            SimpleNamespace(name="out_secondary", parameterType="Required", direction="Output", datatype="Table"),
+            SimpleNamespace(name="out_optional", parameterType="Optional", direction="Output", datatype="Table"),
+        ]
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside, patch.dict(
+            os.environ,
+            {
+                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+            },
+            clear=True,
+        ):
+            src = str(Path(root) / "src.shp")
+            out1 = str(Path(root) / "out1.shp")
+            out2 = str(Path(root) / "out2.dbf")
+            out_outside = str(Path(outside) / "escape.dbf")
+
+            # Missing second Required output fails closed.
+            with self.assertRaisesRegex(RuntimeError, "缺失输出参数.*out_secondary"):
+                gp_generic.run_tool(
+                    arcpy, "analysis.DualOut", {"in_features": src, "out_primary": out1}
+                )
+            # Bare name or outside path on optional output fails closed even when primary is valid.
+            for bad_opt in ("bare_table", "in_memory\\tbl", out_outside):
+                with self.assertRaises(RuntimeError):
+                    gp_generic.run_tool(
+                        arcpy,
+                        "analysis.DualOut",
+                        {
+                            "in_features": src,
+                            "out_primary": out1,
+                            "out_secondary": out2,
+                            "out_optional": bad_opt,
+                        },
+                    )
+            # Existing second output refuses overwrite.
+            arcpy.existing.add(os.path.realpath(out2))
+            with self.assertRaisesRegex(RuntimeError, "拒绝覆盖已有输出"):
+                gp_generic.run_tool(
+                    arcpy,
+                    "analysis.DualOut",
+                    {"in_features": src, "out_primary": out1, "out_secondary": out2},
+                )
+            native.assert_not_called()
+
+    def test_gp_common_helpers_fail_closed_when_api_missing(self) -> None:
+        from arcgis_pro_mcp import _gp_common
+
+        empty_arcpy = SimpleNamespace()
+        with self.assertRaisesRegex(RuntimeError, "不支持 Exists"):
+            _gp_common.require_exists(empty_arcpy, "C:/data/a.shp", "dataset_path")
+        with self.assertRaisesRegex(RuntimeError, "不支持 TestSchemaLock"):
+            _gp_common.require_schema_lock(empty_arcpy, "C:/data/a.shp")
+
+    def test_gp_get_count_returns_str_count_and_count_int(self) -> None:
+        import json
+
+        from arcgis_pro_mcp import server
+        from arcgis_pro_mcp.tools import gp_core
+
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            os.environ, {"ARCGIS_PRO_MCP_INPUT_ROOTS": root}, clear=True
+        ):
+            dataset = str(Path(root) / "roads.shp")
+            fake_arcpy = SimpleNamespace(
+                management=SimpleNamespace(
+                    GetCount=lambda _p: SimpleNamespace(getOutput=lambda _i: "1607017")
+                )
+            )
+            with patch.object(server, "_arcpy", return_value=fake_arcpy):
+                payload = json.loads(gp_core.arcgis_pro_gp_get_count(dataset))
+            self.assertEqual(payload["count"], "1607017")
+            self.assertEqual(payload["count_int"], 1607017)
+
+            fake_non_int = SimpleNamespace(
+                management=SimpleNamespace(
+                    GetCount=lambda _p: SimpleNamespace(getOutput=lambda _i: "N/A")
+                )
+            )
+            with patch.object(server, "_arcpy", return_value=fake_non_int):
+                payload2 = json.loads(gp_core.arcgis_pro_gp_get_count(dataset))
+            self.assertEqual(payload2["count"], "N/A")
+            self.assertNotIn("count_int", payload2)

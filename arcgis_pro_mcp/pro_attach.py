@@ -17,11 +17,13 @@ from pathlib import Path
 from typing import Any
 
 from arcgis_pro_mcp import __version__ as PACKAGE_VERSION
+from arcgis_pro_mcp.paths import is_current_project_token, validate_project_path
 from arcgis_pro_mcp.private_state import (
     default_state_directory,
     read_private_json,
     remove_private_json_if,
 )
+from arcgis_pro_mcp.redaction import safe_error
 
 ENV_IN_HOST = "ARCGIS_PRO_MCP_IN_PRO_HOST"
 ENV_PORT = "ARCGIS_PRO_MCP_HOST_PORT"
@@ -46,10 +48,12 @@ FORWARDED_ENV_KEYS = (
     "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT",
     "ARCGIS_PRO_MCP_INPUT_ROOTS",
     "ARCGIS_PRO_MCP_PROJECT_ROOTS",
+    "ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT",
     "ARCGIS_PRO_MCP_ENABLE_GENERIC_GP",
     "ARCGIS_PRO_MCP_ALLOW_INLINE_DB_PASSWORD",
     "ARCGIS_PRO_MCP_PORTAL_ALLOWLIST",
     "ARCGIS_PRO_MCP_SERVER_ALLOWLIST",
+    "ARCGIS_PRO_MCP_TOOL_PROFILE",
 )
 
 
@@ -113,7 +117,54 @@ class _WindowResolutionError(RuntimeError):
         self.selected = selected
 
 
-_DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP 3xx redirects on loopback bridge endpoints to prevent token leakage."""
+
+    def _reject_redirect(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"redirect rejected ({msg})",
+            headers,
+            fp,
+        )
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Any:
+        del newurl
+        return self._reject_redirect(req, fp, code, msg, headers)
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        return self._reject_redirect(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_DIRECT_HTTP_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 _TARGET_LOCK = threading.Lock()
 _CONFIRMED_TARGET: _ConfirmedTarget | None = None
 _CONFIRMED_TARGETS: dict[tuple[object, ...], _ConfirmedTarget] = {}
@@ -431,8 +482,14 @@ def clear_window_target(
     window_id: str = "",
     session_id: str = "",
     endpoint_base: str = "",
+    clear_selected: bool = True,
 ) -> None:
-    """Clear confirmation and default selection for one disconnected or detached window."""
+    """Clear confirmation (and optionally unpin default selection) for one window.
+
+    Never unpins ``_SELECTED_WINDOW`` while another confirmed target still exists,
+    so a disconnected default window cannot silently redirect bare ``CURRENT``
+    to a different window.
+    """
     global _CONFIRMED_TARGET, _SELECTED_WINDOW
     target_pid = process_id if type(process_id) is int and process_id > 0 else 0
     target_session = session_id.strip()
@@ -453,7 +510,7 @@ def clear_window_target(
                 if target_base and key_base != target_base:
                     continue
                 _CONFIRMED_TARGETS.pop(key, None)
-        if _SELECTED_WINDOW:
+        if clear_selected and _SELECTED_WINDOW and not _CONFIRMED_TARGETS:
             sel_pid_str, _, sel_session = _SELECTED_WINDOW.partition(":")
             sel_pid = int(sel_pid_str) if sel_pid_str.isdecimal() else 0
             matches_selected = (
@@ -508,17 +565,75 @@ def _target_is_confirmed(snapshot: dict[str, Any]) -> bool:
 def _require_confirmed_target(snapshot: dict[str, Any]) -> None:
     if _target_is_confirmed(snapshot):
         return
+    pid = snapshot.get("pid")
+    has_pid = type(pid) is int and pid > 0
+    key = _confirmation_key(snapshot)
     with _TARGET_LOCK:
-        target = _CONFIRMED_TARGET
-    if target is None:
+        exact_target = _CONFIRMED_TARGETS.get(key)
+        same_pid_target: _ConfirmedTarget | None = None
+        if has_pid:
+            for (entry_pid, _, _), confirmed in reversed(list(_CONFIRMED_TARGETS.items())):
+                if entry_pid == pid:
+                    same_pid_target = confirmed
+                    break
+        fallback_target = _CONFIRMED_TARGET
+
+    if exact_target is not None:
+        if has_pid:
+            raise RuntimeError(
+                f"ArcGIS Pro 窗口（PID {pid}）会话或工程已变化；"
+                f"上次确认的是 {exact_target.project!r}。"
+                f"请重新调用 arcgis_pro_window_status(process_id={pid}) 并核对目标"
+            )
+        raise RuntimeError(
+            "ArcGIS Pro 窗口会话或工程已变化；"
+            f"上次确认的是 {exact_target.project!r}。请重新调用 arcgis_pro_window_status 并核对目标"
+        )
+    if has_pid:
+        if same_pid_target is not None:
+            raise RuntimeError(
+                f"ArcGIS Pro 窗口（PID {pid}）会话或工程已变化；"
+                f"上次确认的是 {same_pid_target.project!r}。"
+                f"请重新调用 arcgis_pro_window_status(process_id={pid}) 并核对目标"
+            )
+        raise RuntimeError(
+            f"ArcGIS Pro 窗口（PID {pid}）尚未确认目标；"
+            f"请先调用 arcgis_pro_window_status(process_id={pid})，"
+            f"核对 current_project 后再执行 aprx_path=CURRENT:{pid}"
+        )
+    if fallback_target is None:
         raise RuntimeError(
             "尚未确认 ArcGIS Pro 窗口目标；请先调用 arcgis_pro_window_status，"
             "核对 current_project 后再执行 aprx_path=CURRENT"
         )
     raise RuntimeError(
         "ArcGIS Pro 窗口会话或工程已变化；"
-        f"上次确认的是 {target.project!r}。请重新调用 arcgis_pro_window_status 并核对目标"
+        f"上次确认的是 {fallback_target.project!r}。请重新调用 arcgis_pro_window_status 并核对目标"
     )
+
+
+def _allow_unrooted_current() -> bool:
+    return os.environ.get("ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _validate_current_project_root(project_path: object) -> None:
+    """Validate CURRENT's resolved project path against explicit ARCGIS_PRO_MCP_PROJECT_ROOTS."""
+    if not os.environ.get("ARCGIS_PRO_MCP_PROJECT_ROOTS", "").strip():
+        return
+    if _allow_unrooted_current():
+        return
+    candidate = str(project_path or "").strip().strip('"')
+    if not candidate or is_current_project_token(candidate):
+        raise RuntimeError(
+            "已配置 ARCGIS_PRO_MCP_PROJECT_ROOTS，但 CURRENT 工程尚未保存或缺少有效 .aprx 路径；"
+            "请先保存工程到受控目录，或显式设置 ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT=1"
+        )
+    validate_project_path(candidate, "CURRENT 工程路径")
 
 
 def _resolve_endpoint_and_health(
@@ -624,12 +739,12 @@ def _read_json_response(resp: Any) -> dict[str, Any]:
 
 def _http_error_message(exc: urllib.error.HTTPError) -> str:
     try:
-        data = json.loads(exc.read().decode("utf-8"))
+        data = json.loads(exc.read(65536).decode("utf-8"))
         if isinstance(data, dict) and data.get("error"):
-            return str(data["error"])
+            return safe_error(data["error"], 1000)
     except Exception:  # noqa: BLE001
         pass
-    return str(exc.reason or exc)
+    return safe_error(exc.reason or exc, 500)
 
 
 def _probe_endpoint(endpoint: _HostEndpoint) -> dict[str, Any] | None:
@@ -774,7 +889,11 @@ def host_status(*, confirm_target: bool = False, process_id: int = 0, window_id:
     except _WindowResolutionError as exc:
         if scope:
             if confirm_target:
-                clear_window_target(process_id=scope[0], window_id=scope[1])
+                clear_window_target(
+                    process_id=scope[0],
+                    window_id=scope[1],
+                    clear_selected=False,
+                )
             if exc.reason == "ambiguous" and exc.live:
                 return _ambiguous_window_status([item_health for _, item_health in exc.live])
             return {"window_attached": False, "execution_mode": "file", "window_host": None}
@@ -784,26 +903,29 @@ def host_status(*, confirm_target: bool = False, process_id: int = 0, window_id:
                 for _, item_health in _discover_live_endpoints()
                 if item_health.get("ok")
             ]
-            if not live:
-                clear_window_target(window_id=exc.selected)
-                return {"window_attached": False, "execution_mode": "file", "window_host": None}
-            if len(live) > 1:
-                clear_window_target(window_id=exc.selected)
-                return _ambiguous_window_status(live)
-            candidate = live[0]
-            if confirm_target or not _target_is_confirmed(candidate):
-                clear_window_target(window_id=exc.selected)
-                health = candidate
-            else:
+            if not confirm_target:
+                if len(live) > 1:
+                    status = _ambiguous_window_status(live)
+                    status["selected_window_id"] = exc.selected
+                    status["selected_window_disconnected"] = True
+                    return status
                 return {
                     "window_attached": False,
                     "execution_mode": "file",
                     "window_host": None,
                     "selected_window_id": exc.selected,
                     "selected_window_disconnected": True,
-                    "window_count": 1,
-                    "windows": [_public_window(candidate)],
+                    "window_count": len(live),
+                    "windows": [_public_window(item) for item in live],
                 }
+            if not live:
+                clear_confirmed_target()
+                return {"window_attached": False, "execution_mode": "file", "window_host": None}
+            if len(live) > 1:
+                clear_window_target(window_id=exc.selected, clear_selected=False)
+                return _ambiguous_window_status(live)
+            clear_window_target(window_id=exc.selected, clear_selected=False)
+            health = live[0]
         elif exc.reason == "ambiguous":
             return _ambiguous_window_status([item_health for _, item_health in exc.live])
         else:
@@ -811,7 +933,11 @@ def host_status(*, confirm_target: bool = False, process_id: int = 0, window_id:
     if not health or not health.get("ok"):
         if confirm_target:
             if scope:
-                clear_window_target(process_id=scope[0], window_id=scope[1])
+                clear_window_target(
+                    process_id=scope[0],
+                    window_id=scope[1],
+                    clear_selected=False,
+                )
             else:
                 clear_confirmed_target()
         return {"window_attached": False, "execution_mode": "file", "window_host": None}
@@ -864,6 +990,7 @@ def host_call(
     if not snapshot or not snapshot.get("ok"):
         raise RuntimeError("ArcGIS Pro 窗口宿主未连接或协议不匹配")
     _require_confirmed_target(snapshot)
+    _validate_current_project_root(snapshot.get("project"))
     payload = json.dumps(
         {
             "protocol_version": PROTOCOL_VERSION,
@@ -958,6 +1085,7 @@ def submit_host_job(
     if not snapshot or not snapshot.get("ok"):
         raise RuntimeError("ArcGIS Pro 窗口宿主未连接或协议不匹配")
     _require_confirmed_target(snapshot)
+    _validate_current_project_root(snapshot.get("project"))
     if not should_forward_to_host(arguments):
         raise RuntimeError("异步窗口任务只接受 arguments.aprx_path=CURRENT")
     request_id = uuid.uuid4().hex
@@ -1171,6 +1299,7 @@ def install_stdio_proxy(mcp: Any) -> int:
 
             proxy.__name__ = getattr(original, "__name__", tool_name)
             proxy.__doc__ = getattr(original, "__doc__", None)
+            proxy.__arcgis_raw_fn__ = getattr(original, "__arcgis_raw_fn__", original)
             return proxy
 
         proxy_fn = make_proxy(name, orig)

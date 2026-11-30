@@ -68,16 +68,17 @@ class FakeArcpy:
 class LidarTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.lasd = os.path.join(self.temp.name, "source.lasd")
+        root = os.path.realpath(self.temp.name)
+        self.lasd = os.path.join(root, "source.lasd")
         self.arcpy = FakeArcpy(self.lasd)
         self.env = patch.dict(
             os.environ,
             {
                 "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
                 "ARCGIS_PRO_MCP_ALLOW_DESTRUCTIVE": "1",
-                "ARCGIS_PRO_MCP_INPUT_ROOTS": self.temp.name,
-                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": self.temp.name,
-                "ARCGIS_PRO_MCP_EXPORT_ROOT": self.temp.name,
+                "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+                "ARCGIS_PRO_MCP_EXPORT_ROOT": root,
             },
             clear=False,
         )

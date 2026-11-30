@@ -12,7 +12,7 @@ from arcgis_pro_mcp import raster_advanced
 
 
 def _norm(path: Any) -> Any:
-    return os.path.normpath(path) if isinstance(path, str) else path
+    return os.path.normpath(os.path.realpath(path)) if isinstance(path, str) else path
 
 
 class _Result:

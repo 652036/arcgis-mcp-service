@@ -257,7 +257,9 @@ class NetworkAnalysisTests(unittest.TestCase):
 
     def test_one_shot_route_solves_exports_and_verifies_results(self) -> None:
         arcpy = _Arcpy()
-        with tempfile.TemporaryDirectory() as input_root, tempfile.TemporaryDirectory() as output_root:
+        with tempfile.TemporaryDirectory() as raw_input_root, tempfile.TemporaryDirectory() as raw_output_root:
+            input_root = os.path.realpath(raw_input_root)
+            output_root = os.path.realpath(raw_output_root)
             network = str(Path(input_root) / "network.gdb" / "Streets_ND")
             stops = str(Path(input_root) / "stops.shp")
             barriers = str(Path(input_root) / "barriers.shp")
@@ -348,7 +350,9 @@ class NetworkAnalysisTests(unittest.TestCase):
 
     def test_existing_output_is_rejected_without_explicit_overwrite(self) -> None:
         arcpy = _Arcpy()
-        with tempfile.TemporaryDirectory() as input_root, tempfile.TemporaryDirectory() as output_root:
+        with tempfile.TemporaryDirectory() as raw_input_root, tempfile.TemporaryDirectory() as raw_output_root:
+            input_root = os.path.realpath(raw_input_root)
+            output_root = os.path.realpath(raw_output_root)
             routes = str(Path(output_root) / "results.gdb" / "Routes")
             arcpy.outputs.add(os.path.normpath(routes))
             with patch.dict(
@@ -428,7 +432,9 @@ class NetworkAnalysisTests(unittest.TestCase):
 
     def test_service_area_sets_typed_properties_loads_and_exports(self) -> None:
         arcpy = _Arcpy()
-        with tempfile.TemporaryDirectory() as input_root, tempfile.TemporaryDirectory() as output_root:
+        with tempfile.TemporaryDirectory() as raw_input_root, tempfile.TemporaryDirectory() as raw_output_root:
+            input_root = os.path.realpath(raw_input_root)
+            output_root = os.path.realpath(raw_output_root)
             network = str(Path(input_root) / "network.gdb" / "Streets_ND")
             facilities = str(Path(input_root) / "facilities.shp")
             barriers = str(Path(input_root) / "barriers.shp")
@@ -486,7 +492,9 @@ class NetworkAnalysisTests(unittest.TestCase):
 
     def test_closest_facility_sets_cutoff_units_direction_and_exports(self) -> None:
         arcpy = _Arcpy()
-        with tempfile.TemporaryDirectory() as input_root, tempfile.TemporaryDirectory() as output_root:
+        with tempfile.TemporaryDirectory() as raw_input_root, tempfile.TemporaryDirectory() as raw_output_root:
+            input_root = os.path.realpath(raw_input_root)
+            output_root = os.path.realpath(raw_output_root)
             network = str(Path(input_root) / "network.gdb" / "Streets_ND")
             incidents = str(Path(input_root) / "incidents.shp")
             facilities = str(Path(input_root) / "facilities.shp")
@@ -538,7 +546,9 @@ class NetworkAnalysisTests(unittest.TestCase):
 
     def test_od_cost_matrix_sets_limits_units_and_exports(self) -> None:
         arcpy = _Arcpy()
-        with tempfile.TemporaryDirectory() as input_root, tempfile.TemporaryDirectory() as output_root:
+        with tempfile.TemporaryDirectory() as raw_input_root, tempfile.TemporaryDirectory() as raw_output_root:
+            input_root = os.path.realpath(raw_input_root)
+            output_root = os.path.realpath(raw_output_root)
             network = str(Path(input_root) / "network.gdb" / "Streets_ND")
             origins = str(Path(input_root) / "origins.shp")
             destinations = str(Path(input_root) / "destinations.shp")
@@ -599,7 +609,9 @@ class NetworkAnalysisTests(unittest.TestCase):
 
     def test_typed_solver_rejects_existing_output_without_solver_creation(self) -> None:
         arcpy = _Arcpy()
-        with tempfile.TemporaryDirectory() as input_root, tempfile.TemporaryDirectory() as output_root:
+        with tempfile.TemporaryDirectory() as raw_input_root, tempfile.TemporaryDirectory() as raw_output_root:
+            input_root = os.path.realpath(raw_input_root)
+            output_root = os.path.realpath(raw_output_root)
             routes = str(Path(output_root) / "results.gdb" / "Routes")
             arcpy.outputs.add(os.path.normpath(routes))
             with self._policy(input_root, output_root):

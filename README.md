@@ -126,7 +126,7 @@ Inspect a tool's full schema, risks, and prerequisites:
 arcgis_pro_tool_info(name="arcgis_pro_network_solve_route")
 ```
 
-Use the runtime catalog instead of a static README tool list. `arcgis_pro_server_capabilities()` and `arcgis_pro_environment_info()` report the active `tool_profile`, `available_tool_profiles`, and `registered_tool_count`, along with read/write classifications, path requirements, extra gates, and window status.
+Use the runtime catalog instead of a static README tool list. `arcgis_pro_server_capabilities()` and `arcgis_pro_environment_info()` report the active `tool_profile`, `available_tool_profiles`, and `registered_tool_count`, along with read/write classifications, path requirements, extra gates, and window status. Pass `compact=True` (or `include_tool_list=False` / `include_tool_policy=False`) to `arcgis_pro_server_capabilities` for a lightweight policy-and-counts summary, then inspect individual tools on demand with `arcgis_pro_tool_info(name="...")`.
 
 ### 4. Work with a project file
 
@@ -235,6 +235,7 @@ Ordinary reads and writes are enabled by default. Set `ARCGIS_PRO_MCP_ALLOW_WRIT
 | `ARCGIS_PRO_MCP_DB_USERNAME` / `ARCGIS_PRO_MCP_DB_PASSWORD` | Fixed credential variables for database connection creation; tools cannot choose other variable names |
 | `ARCGIS_PRO_MCP_INPUT_ROOTS` | Allowed input data roots |
 | `ARCGIS_PRO_MCP_PROJECT_ROOTS` | Allowed `.aprx` roots; falls back to input roots when unset |
+| `ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT=1` | Optional opt-in bypass allowing `CURRENT` window calls when `ARCGIS_PRO_MCP_PROJECT_ROOTS` is set and the open project is outside configured roots (fail-closed by default) |
 | `ARCGIS_PRO_MCP_EXPORT_ROOT` | Root for map, layout, report, chart, and audit exports |
 | `ARCGIS_PRO_MCP_GP_OUTPUT_ROOT` | Required output root for GP operations that write data |
 | `ARCGIS_PRO_MCP_ENABLE_GENERIC_GP` | Generic Python GP defaults to enabled; set `0` to disable. No tool allowlist is required. |
@@ -244,6 +245,7 @@ Ordinary reads and writes are enabled by default. Set `ARCGIS_PRO_MCP_ALLOW_WRIT
 | `ARCGIS_PRO_MCP_SDK_ALLOW_FEATURE_EDITS=1` | Native SDK feature create/update/delete operations |
 | `ARCGIS_PRO_MCP_SDK_ALLOW_DISCARD_EDITS=1` | SDK discard of all pending edits |
 | `ARCGIS_PRO_MCP_HOST_PORT` | Optional exact loopback-port pin; omit for automatic multi-window allocation and discovery |
+| `ARCGIS_PRO_MCP_HOST_STATE_DIR` | Optional explicit private state directory override for window-host discovery files (must be a local absolute non-symlink directory with private user permissions and trusted ancestors) |
 | `ARCGIS_PRO_MCP_TOOL_PROFILE` | Selects which MCP tools register. Defaults to `full` (460 tools, ~492 KB `tools/list`). Use `core` (60 high-leverage tools, ~52 KB) or comma-separated domain combinations such as `core,editing,raster`. Canonical domains: `window`, `project`, `data`, `gp`, `analysis`, `raster`, `stats_network`, `editing`, `cartography`, `enterprise` (module names and shorthand aliases `stats`, `network`, `schema`, `publishing`, `utility`, `sdk` are also accepted; unknown tokens fail closed) |
 
 Additional rules:

@@ -57,6 +57,8 @@ from arcgis_pro_mcp.redaction import safe_error  # noqa: E402
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_QUEUE_SIZE = 32
+MAX_CONCURRENT_CONNECTIONS = 32
+SOCKET_IO_TIMEOUT = 15.0
 JOB_RETENTION_SECONDS = 3600
 MAX_RETAINED_JOBS = 256
 _MISSING = object()
@@ -128,10 +130,65 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
 
     allow_reuse_address = False
 
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[BaseHTTPRequestHandler],
+        *,
+        max_connections: int = MAX_CONCURRENT_CONNECTIONS,
+    ) -> None:
+        self._max_connections = max(1, int(max_connections))
+        self._connection_semaphore = threading.BoundedSemaphore(self._max_connections)
+        super().__init__(server_address, RequestHandlerClass)
+
     def server_bind(self) -> None:
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._connection_semaphore.acquire(blocking=False):
+            try:
+                request.settimeout(0.2)
+                body = json.dumps(
+                    {"ok": False, "error": "window host busy: too many concurrent connections"},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                response = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                    + b"Connection: close\r\n\r\n"
+                    + body
+                )
+                request.sendall(response)
+                try:
+                    request.shutdown(socket.SHUT_WR)
+                    request.settimeout(0.05)
+                    drained = 0
+                    while drained < 65536:
+                        chunk = request.recv(4096)
+                        if not chunk:
+                            break
+                        drained += len(chunk)
+                except OSError:
+                    pass
+            except OSError:
+                pass
+            finally:
+                self.close_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connection_semaphore.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_semaphore.release()
 
 
 def _candidate_ports() -> list[int]:
@@ -322,9 +379,29 @@ def _invoke_tool(
     current_project_path: str = "",
 ) -> str:
     with _client_environment(environment):
-        from arcgis_pro_mcp.server import _bind_current_project, mcp
+        from arcgis_pro_mcp import server as srv
+        from arcgis_pro_mcp.tools._registry import TOOL_PROFILE_ENV, parse_tool_profile
 
-        mgr = mcp._tool_manager
+        raw_profile = os.environ.get(TOOL_PROFILE_ENV, "").strip()
+        if raw_profile:
+            try:
+                resolved_profile = parse_tool_profile(raw_profile)
+            except ValueError as exc:
+                raise RuntimeError(f"工具配置 {TOOL_PROFILE_ENV} 无效：{safe_error(exc, 300)}") from exc
+            tool_domain = getattr(srv, "_TOOL_DOMAINS", {}).get(name)
+            if tool_domain is not None and not resolved_profile.allows(name, tool_domain):
+                raise RuntimeError(
+                    f"工具 {name!r} 不在当前工具配置（profile={resolved_profile.profile}）允许范围内"
+                )
+            if tool_domain is None and not resolved_profile.include_all and name not in resolved_profile.explicit_tools:
+                raise RuntimeError(
+                    f"工具 {name!r} 不在当前工具配置（profile={resolved_profile.profile}）允许范围内"
+                )
+
+        if current_project_path:
+            srv._validate_current_project_root(current_project_path)
+
+        mgr = srv.mcp._tool_manager
         tool = mgr.get_tool(name)
         if tool is None:
             raise RuntimeError(f"未知工具：{name}")
@@ -335,8 +412,9 @@ def _invoke_tool(
                 "窗口宿主 RPC 只接受 aprx_path=CURRENT；"
                 "无工程目标或绝对 .aprx 路径的工具必须由 stdio 文件模式执行"
             )
+        raw_fn = getattr(tool.fn, "__arcgis_raw_fn__", tool.fn)
         try:
-            params = inspect.signature(tool.fn).parameters
+            params = inspect.signature(raw_fn).parameters
         except (TypeError, ValueError):
             params = {}
         if "aprx_path" not in params:
@@ -344,11 +422,12 @@ def _invoke_tool(
                 f"工具 {name!r} 没有 aprx_path 参数，不能通过窗口宿主 RPC 执行"
             )
         args["aprx_path"] = "CURRENT"
+        validated_args = srv._validate_tool_arguments(name, tool, args)
         if current_project is None:
-            result = tool.fn(**args)
+            result = tool.fn(**validated_args)
         else:
-            with _bind_current_project(current_project, current_project_path):
-                result = tool.fn(**args)
+            with srv._bind_current_project(current_project, current_project_path):
+                result = tool.fn(**validated_args)
     if isinstance(result, str):
         return result
     return json.dumps(result, ensure_ascii=False, default=str)
@@ -576,39 +655,53 @@ def _run_host_main() -> None:
         body = json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
         return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
-    def register_job(payload: dict[str, Any], request_id: str, asynchronous: bool) -> tuple[_Job, bool]:
-        prune_jobs()
+    def admit_job(
+        payload: dict[str, Any],
+        request_id: str,
+        asynchronous: bool,
+    ) -> tuple[str, _Job | None, str]:
+        """Atomically check stop/idempotency/queue admission without holding locks during I/O."""
         idempotency_key = str(payload.get("idempotency_key") or "").strip()
         if len(idempotency_key) > 128:
-            raise RuntimeError("idempotency_key 过长")
+            return "conflict", None, "idempotency_key 过长"
         digest = payload_digest(payload)
-        with job_registry_lock:
-            if idempotency_key:
-                existing = idempotency_registry.get(idempotency_key)
-                if existing:
-                    existing_request, existing_digest = existing
-                    if existing_digest != digest:
-                        raise RuntimeError("同一 idempotency_key 对应不同请求")
-                    job = job_registry.get(existing_request)
-                    if job is not None:
-                        return job, False
-            if request_id in job_registry:
-                raise RuntimeError("request_id 已存在")
-            if len(job_registry) >= MAX_RETAINED_JOBS and not any(
-                item.finished_at is not None for item in job_registry.values()
-            ):
-                raise RuntimeError("任务状态仓库已满")
-            # Construct with the historical two-argument shape so embedded Pro
-            # toolboxes and test doubles that replace ``_Job`` keep working.
-            job = _Job(payload, request_id)
-            job.asynchronous = asynchronous
-            job.idempotency_key = idempotency_key
-            job_registry[request_id] = job
-            if idempotency_key:
-                idempotency_registry[idempotency_key] = (request_id, digest)
-            return job, True
+        # Construct with the historical two-argument shape outside locks so
+        # embedded Pro toolboxes and test doubles that wrap ``_Job`` never block /stop.
+        candidate = _Job(payload, request_id)
+        candidate.asynchronous = asynchronous
+        candidate.idempotency_key = idempotency_key
+        with admission_lock:
+            if stop.is_set():
+                return "stopping", None, "window host is stopping"
+            with job_registry_lock:
+                prune_jobs()
+                if idempotency_key:
+                    existing = idempotency_registry.get(idempotency_key)
+                    if existing:
+                        existing_request, existing_digest = existing
+                        if existing_digest != digest:
+                            return "conflict", None, "同一 idempotency_key 对应不同请求"
+                        existing_job = job_registry.get(existing_request)
+                        if existing_job is not None:
+                            return "replay", existing_job, ""
+                if request_id in job_registry:
+                    return "conflict", None, "request_id 已存在"
+                if len(job_registry) >= MAX_RETAINED_JOBS and not any(
+                    item.finished_at is not None for item in job_registry.values()
+                ):
+                    return "conflict", None, "任务状态仓库已满"
+                try:
+                    jobs.put_nowait(candidate)
+                except queue.Full:
+                    return "queue_full", None, "窗口宿主队列已满"
+                job_registry[request_id] = candidate
+                if idempotency_key:
+                    idempotency_registry[idempotency_key] = (request_id, digest)
+                return "admitted", candidate, ""
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = SOCKET_IO_TIMEOUT
+
         def log_message(self, fmt: str, *args: object) -> None:
             return
 
@@ -696,6 +789,15 @@ def _run_host_main() -> None:
                 return
             route = self.path.split("?", 1)[0]
             if route == "/stop":
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = 0
+                if 0 < length <= MAX_REQUEST_BYTES:
+                    try:
+                        self.rfile.read(length)
+                    except (TimeoutError, OSError):
+                        pass
                 with admission_lock:
                     stop.set()
                     with _LIVE_COND:
@@ -734,7 +836,14 @@ def _run_host_main() -> None:
             if length < 0 or length > MAX_REQUEST_BYTES:
                 self._send(413, {"ok": False, "error": "request body too large"})
                 return
-            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                raw = self.rfile.read(length) if length else b"{}"
+            except TimeoutError:
+                self._send(408, {"ok": False, "error": "request body read timed out"})
+                return
+            if length and len(raw) != length:
+                self._send(400, {"ok": False, "error": "incomplete request body"})
+                return
             try:
                 payload = json.loads(raw.decode("utf-8"))
             except Exception:  # noqa: BLE001
@@ -785,23 +894,29 @@ def _run_host_main() -> None:
             if not request_id:
                 self._send(400, {"ok": False, "error": "missing request_id"})
                 return
-            try:
-                job, newly_registered = register_job(
-                    payload,
-                    request_id,
-                    asynchronous=route == "/jobs/submit",
-                )
-            except RuntimeError as ex:
+            outcome, job, detail = admit_job(
+                payload,
+                request_id,
+                asynchronous=route == "/jobs/submit",
+            )
+            if outcome == "stopping":
+                self._send(503, {"ok": False, "error": detail or "window host is stopping"})
+                return
+            if outcome == "conflict":
                 self._send(
                     409,
                     {
                         "ok": False,
-                        "error": safe_error(ex, 1000),
+                        "error": safe_error(detail, 1000),
                         "request_id": request_id,
                     },
                 )
                 return
-            if not newly_registered:
+            if outcome == "queue_full":
+                self._send(429, {"ok": False, "error": detail or "窗口宿主队列已满"})
+                return
+            assert job is not None
+            if outcome == "replay":
                 data = job.snapshot(include_result=True)
                 data.update(
                     {
@@ -811,22 +926,6 @@ def _run_host_main() -> None:
                     }
                 )
                 self._send(200, data)
-                return
-            queue_full = False
-            with admission_lock:
-                if stop.is_set():
-                    self._send(503, {"ok": False, "error": "window host is stopping"})
-                    return
-                try:
-                    jobs.put_nowait(job)
-                except queue.Full:
-                    queue_full = True
-            if queue_full:
-                with job_registry_lock:
-                    job_registry.pop(request_id, None)
-                    if job.idempotency_key:
-                        idempotency_registry.pop(job.idempotency_key, None)
-                self._send(429, {"ok": False, "error": "窗口宿主队列已满"})
                 return
             if route == "/jobs/submit":
                 data = job.snapshot(include_result=False)

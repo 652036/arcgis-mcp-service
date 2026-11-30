@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import math
 import os
 from typing import Any
 
@@ -12,6 +13,47 @@ from arcgis_pro_mcp.tools._registry import SERVER_PROXY as _srv
 from arcgis_pro_mcp.tools._registry import tool
 
 SERVER_EXPORTS: tuple[str, ...] = ("_layer_position", "_project_item", "_project_data_source",)
+
+
+def _non_empty_error(exc: Exception, context: str, limit: int = 500) -> str:
+    raw = _srv._safe_error(exc, limit).strip()
+    exc_type = type(exc).__name__
+    if raw:
+        return f"{context}（{exc_type}: {raw}）"
+    return f"{context}（{exc_type}：ArcPy 未返回具体错误文本）"
+
+
+def _safe_bool_attr(obj: Any, attr: str) -> bool:
+    try:
+        return bool(getattr(obj, attr, False))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _layer_supports(layer: Any, capability: str) -> bool | None:
+    supports_fn = getattr(layer, "supports", None)
+    if not callable(supports_fn):
+        return None
+    try:
+        return bool(supports_fn(capability))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _layer_kind_label(layer: Any) -> str:
+    if _safe_bool_attr(layer, "isGroupLayer"):
+        return "组图层"
+    if _safe_bool_attr(layer, "isRasterLayer"):
+        return "栅格图层"
+    if _safe_bool_attr(layer, "isWebLayer"):
+        return "Web 图层"
+    if _safe_bool_attr(layer, "isBasemapLayer"):
+        return "底图图层"
+    if _safe_bool_attr(layer, "isNetworkAnalystLayer"):
+        return "网络分析图层"
+    if _safe_bool_attr(layer, "isFeatureLayer"):
+        return "要素图层"
+    return "图层"
 
 @tool(
     name="arcgis_pro_list_projects",
@@ -1610,20 +1652,150 @@ def arcgis_pro_set_layer_scale_range(
 
 @tool(
     name="arcgis_pro_get_layer_extent",
-    description="",
+    description="读取图层的空间范围（支持要素图层与栅格图层）；组图层或损坏数据源返回明确的结构化状态。",
 )
 def arcgis_pro_get_layer_extent(
     aprx_path: str,
     map_name: str,
     layer_name: str,
 ) -> str:
-    arcpy, project, path = _srv._open_project(aprx_path)
-    m = _srv._get_map(project, map_name)
-    lyr = _srv._find_layer(m, layer_name)
-    desc = arcpy.Describe(lyr)
-    ext = _srv._extent_dict(desc.extent)
+    try:
+        arcpy, project, path = _srv._open_project(aprx_path)
+        m = _srv._get_map(project, map_name)
+        lyr = _srv._find_layer(m, layer_name)
+    except Exception as exc:  # noqa: BLE001
+        if str(exc).strip():
+            raise
+        raise RuntimeError(_non_empty_error(exc, f"定位图层 {layer_name!r} 失败")) from exc
+
+    resolved_name = str(getattr(lyr, "name", layer_name) or layer_name)
+    if _safe_bool_attr(lyr, "isGroupLayer"):
+        return _srv._json_dumps(
+            {
+                "ok": True,
+                "aprx_path": path,
+                "map_name": map_name,
+                "layer_name": resolved_name,
+                "supported": False,
+                "status": "unsupported",
+                "extent": None,
+                "reason": f"组图层 {resolved_name!r} 没有直接的 Describe.extent；请针对组内子要素图层或栅格图层调用此工具。",
+            }
+        )
+    if _safe_bool_attr(lyr, "isBroken"):
+        return _srv._json_dumps(
+            {
+                "ok": False,
+                "aprx_path": path,
+                "map_name": map_name,
+                "layer_name": resolved_name,
+                "supported": True,
+                "status": "broken_source",
+                "extent": None,
+                "reason": f"图层 {resolved_name!r} 数据源已损坏（isBroken=True），无法读取范围。",
+            }
+        )
+    try:
+        desc = arcpy.Describe(lyr)
+        raw_extent = getattr(desc, "extent", None)
+    except Exception as exc:  # noqa: BLE001
+        if _safe_bool_attr(lyr, "isBroken"):
+            return _srv._json_dumps(
+                {
+                    "ok": False,
+                    "aprx_path": path,
+                    "map_name": map_name,
+                    "layer_name": resolved_name,
+                    "supported": True,
+                    "status": "broken_source",
+                    "extent": None,
+                    "reason": _non_empty_error(exc, f"图层 {resolved_name!r} 数据源已损坏，无法读取范围"),
+                }
+            )
+        msg_lower = str(exc).lower()
+        if isinstance(exc, AttributeError) or (
+            "extent" in msg_lower and ("not exist" in msg_lower or "不存在" in str(exc) or "has no attribute" in msg_lower)
+        ):
+            return _srv._json_dumps(
+                {
+                    "ok": True,
+                    "aprx_path": path,
+                    "map_name": map_name,
+                    "layer_name": resolved_name,
+                    "supported": False,
+                    "status": "unsupported",
+                    "extent": None,
+                    "reason": _non_empty_error(exc, f"{_layer_kind_label(lyr)} {resolved_name!r} 不支持读取范围（extent）"),
+                }
+            )
+        return _srv._json_dumps(
+            {
+                "ok": False,
+                "aprx_path": path,
+                "map_name": map_name,
+                "layer_name": resolved_name,
+                "supported": True,
+                "status": "inspection_error",
+                "extent": None,
+                "reason": _non_empty_error(exc, f"读取图层 {resolved_name!r} 范围失败"),
+            }
+        )
+
+    if raw_extent is None:
+        return _srv._json_dumps(
+            {
+                "ok": True,
+                "aprx_path": path,
+                "map_name": map_name,
+                "layer_name": resolved_name,
+                "supported": True,
+                "status": "empty",
+                "extent": None,
+                "reason": f"图层 {resolved_name!r} 当前没有可用范围（可能为空数据集或未暴露 extent）。",
+            }
+        )
+
+    try:
+        ext = _srv._extent_dict(raw_extent)
+    except Exception as exc:  # noqa: BLE001
+        return _srv._json_dumps(
+            {
+                "ok": False,
+                "aprx_path": path,
+                "map_name": map_name,
+                "layer_name": resolved_name,
+                "supported": True,
+                "status": "inspection_error",
+                "extent": None,
+                "reason": _non_empty_error(exc, f"解析图层 {resolved_name!r} 范围对象失败"),
+            }
+        )
+
+    bounds = [ext.get(k) for k in ("xmin", "ymin", "xmax", "ymax")]
+    if any(not isinstance(val, (int, float)) or not math.isfinite(val) for val in bounds):
+        return _srv._json_dumps(
+            {
+                "ok": True,
+                "aprx_path": path,
+                "map_name": map_name,
+                "layer_name": resolved_name,
+                "supported": True,
+                "status": "empty",
+                "extent": None,
+                "reason": f"图层 {resolved_name!r} 范围为空或包含无效坐标（可能为空图层）。",
+            }
+        )
+
     return _srv._json_dumps(
-        {"aprx_path": path, "map_name": map_name, "layer_name": layer_name, "extent": ext},
+        {
+            "ok": True,
+            "aprx_path": path,
+            "map_name": map_name,
+            "layer_name": resolved_name,
+            "supported": True,
+            "status": "ok",
+            "extent": ext,
+        },
     )
 
 
@@ -2233,21 +2405,118 @@ def arcgis_pro_export_bookmarks(aprx_path: str, map_name: str, output_path: str)
     return _srv._json_dumps(result)
 
 
-@tool(name="arcgis_pro_list_definition_queries", description="列出图层或独立表的全部命名定义查询及活动状态。")
+@tool(name="arcgis_pro_list_definition_queries", description="列出图层或独立表的全部命名定义查询及活动状态；对组图层或不支持定义查询的图层返回结构化状态。")
 def arcgis_pro_list_definition_queries(
     aprx_path: str,
     map_name: str,
     member_name: str,
     member_type: str = "LAYER",
 ) -> str:
-    _, project, path = _srv._open_project(aprx_path)
-    map_obj = _srv._get_map(project, map_name)
-    kind = member_type.strip().upper()
-    member = _srv._find_layer(map_obj, member_name) if kind == "LAYER" else _srv._get_table(map_obj, member_name)
+    kind = (member_type or "").strip().upper()
     if kind not in {"LAYER", "TABLE"}:
         raise RuntimeError("member_type 须为 LAYER 或 TABLE")
-    values = _srv.cartography.list_definition_queries(member)
-    return _srv._json_dumps({"ok": True, "aprx_path": path, "queries": values, "count": len(values)})
+    try:
+        _, project, path = _srv._open_project(aprx_path)
+        map_obj = _srv._get_map(project, map_name)
+        member = (
+            _srv._find_layer(map_obj, member_name)
+            if kind == "LAYER"
+            else _srv._get_table(map_obj, member_name)
+        )
+    except Exception as exc:  # noqa: BLE001
+        if str(exc).strip():
+            raise
+        raise RuntimeError(_non_empty_error(exc, f"定位{'图层' if kind == 'LAYER' else '独立表'} {member_name!r} 失败")) from exc
+
+    resolved_name = str(getattr(member, "name", member_name) or member_name)
+    if kind == "LAYER" and _safe_bool_attr(member, "isGroupLayer"):
+        return _srv._json_dumps(
+            {
+                "ok": True,
+                "aprx_path": path,
+                "map_name": map_name,
+                "member_type": kind,
+                "member_name": resolved_name,
+                "supported": False,
+                "status": "unsupported",
+                "reason": f"组图层 {resolved_name!r} 不支持定义查询（DEFINITIONQUERY）；请针对组内子图层或独立表调用此工具。",
+                "queries": [],
+                "definition_queries": [],
+                "count": 0,
+            }
+        )
+
+    supports_dq = _layer_supports(member, "DEFINITIONQUERY")
+    if supports_dq is False or not callable(getattr(member, "listDefinitionQueries", None)):
+        label = _layer_kind_label(member) if kind == "LAYER" else "独立表"
+        return _srv._json_dumps(
+            {
+                "ok": True,
+                "aprx_path": path,
+                "map_name": map_name,
+                "member_type": kind,
+                "member_name": resolved_name,
+                "supported": False,
+                "status": "unsupported",
+                "reason": f"{label} {resolved_name!r} 不支持定义查询（DEFINITIONQUERY）。",
+                "queries": [],
+                "definition_queries": [],
+                "count": 0,
+            }
+        )
+
+    try:
+        values = _srv.cartography.list_definition_queries(member)
+    except Exception as exc:  # noqa: BLE001
+        label = _layer_kind_label(member) if kind == "LAYER" else "独立表"
+        if _safe_bool_attr(member, "isBroken"):
+            return _srv._json_dumps(
+                {
+                    "ok": False,
+                    "aprx_path": path,
+                    "map_name": map_name,
+                    "member_type": kind,
+                    "member_name": resolved_name,
+                    "supported": True,
+                    "status": "broken_source",
+                    "reason": _non_empty_error(
+                        exc, f"{label} {resolved_name!r} 数据源已损坏，无法读取定义查询"
+                    ),
+                    "queries": [],
+                    "definition_queries": [],
+                    "count": 0,
+                }
+            )
+        return _srv._json_dumps(
+            {
+                "ok": False,
+                "aprx_path": path,
+                "map_name": map_name,
+                "member_type": kind,
+                "member_name": resolved_name,
+                "supported": True,
+                "status": "inspection_error",
+                "reason": _non_empty_error(exc, f"读取{label} {resolved_name!r} 定义查询失败"),
+                "queries": [],
+                "definition_queries": [],
+                "count": 0,
+            }
+        )
+
+    return _srv._json_dumps(
+        {
+            "ok": True,
+            "aprx_path": path,
+            "map_name": map_name,
+            "member_type": kind,
+            "member_name": resolved_name,
+            "supported": True,
+            "status": "ok" if values else "empty",
+            "queries": values,
+            "definition_queries": values,
+            "count": len(values),
+        }
+    )
 
 
 @tool(name="arcgis_pro_upsert_definition_query", description="创建或更新图层/表的命名定义查询，并可将其设为唯一活动查询。")
@@ -2260,12 +2529,12 @@ def arcgis_pro_upsert_definition_query(
     member_type: str = "LAYER",
     is_active: bool = False,
 ) -> str:
-    _, project, path = _srv._open_project(aprx_path)
-    map_obj = _srv._get_map(project, map_name)
-    kind = member_type.strip().upper()
-    member = _srv._find_layer(map_obj, member_name) if kind == "LAYER" else _srv._get_table(map_obj, member_name)
+    kind = (member_type or "").strip().upper()
     if kind not in {"LAYER", "TABLE"}:
         raise RuntimeError("member_type 须为 LAYER 或 TABLE")
+    _, project, path = _srv._open_project(aprx_path)
+    map_obj = _srv._get_map(project, map_name)
+    member = _srv._find_layer(map_obj, member_name) if kind == "LAYER" else _srv._get_table(map_obj, member_name)
     result = _srv.cartography.upsert_definition_query(member, name, sql, is_active=is_active)
     result.update({"ok": True, "aprx_path": path})
     return _srv._json_dumps(result)
@@ -2283,12 +2552,12 @@ def arcgis_pro_delete_definition_query(
     _srv.require_allow_destructive()
     if not confirm:
         raise RuntimeError("删除定义查询需要 confirm=true")
-    _, project, path = _srv._open_project(aprx_path)
-    map_obj = _srv._get_map(project, map_name)
-    kind = member_type.strip().upper()
-    member = _srv._find_layer(map_obj, member_name) if kind == "LAYER" else _srv._get_table(map_obj, member_name)
+    kind = (member_type or "").strip().upper()
     if kind not in {"LAYER", "TABLE"}:
         raise RuntimeError("member_type 须为 LAYER 或 TABLE")
+    _, project, path = _srv._open_project(aprx_path)
+    map_obj = _srv._get_map(project, map_name)
+    member = _srv._find_layer(map_obj, member_name) if kind == "LAYER" else _srv._get_table(map_obj, member_name)
     result = _srv.cartography.delete_definition_query(member, name)
     result.update({"ok": True, "aprx_path": path})
     return _srv._json_dumps(result)

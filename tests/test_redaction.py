@@ -75,6 +75,71 @@ class RedactionTests(unittest.TestCase):
         )
         self.assertEqual(redact_text(raw), raw)
 
+    def test_redacts_escaped_quotes_inside_quoted_secret_values(self) -> None:
+        raw = (
+            r'{"password": "head\"tail_secret_1", "mode": "read"}; '
+            r"api_key='part1\'tail_secret_2', "
+            r'client_secret="slash_end\\", '
+            r'db_password="double""quote_tail_3"; '
+            r"portal_token='single''quote_tail_4'; "
+            r'cookie="sid=\"abc_tail_5\""'
+        )
+        result = redact_text(raw)
+        for secret in (
+            "head",
+            "tail_secret_1",
+            "part1",
+            "tail_secret_2",
+            "slash_end",
+            "double",
+            "quote_tail_3",
+            "single",
+            "quote_tail_4",
+            "abc_tail_5",
+        ):
+            self.assertNotIn(secret, result)
+        self.assertIn('"mode": "read"', result)
+
+    def test_redacts_url_encoded_query_parameter_names(self) -> None:
+        raw = (
+            "https://host.test/api?"
+            "pass%77ord=enc_pw_1&"
+            "%74oken=enc_tok_2&"
+            "api%5Fkey=enc_api_3&"
+            "%2574oken=double_enc_4&"
+            "portal_%73ig=enc_sig_5&"
+            "%63ookie=enc_cookie_6&"
+            "bad%ZZname=safe_val&"
+            "mode=read"
+        )
+        result = redact_text(raw)
+        for secret in (
+            "enc_pw_1",
+            "enc_tok_2",
+            "enc_api_3",
+            "double_enc_4",
+            "enc_sig_5",
+            "enc_cookie_6",
+        ):
+            self.assertNotIn(secret, result)
+        self.assertIn("bad%ZZname=safe_val", result)
+        self.assertIn("mode=read", result)
+
+    def test_structured_redaction_masks_cookie_keys(self) -> None:
+        result = redact_sensitive(
+            {
+                "Cookie": "session=secret_cookie_1",
+                "set-cookie": "sid=secret_cookie_2; HttpOnly",
+                "headers": {"X-Auth-Cookie": "secret_cookie_3", "Accept": "application/json"},
+            }
+        )
+        self.assertEqual(result["Cookie"], "[REDACTED]")
+        self.assertEqual(result["set-cookie"], "[REDACTED]")
+        self.assertEqual(result["headers"]["X-Auth-Cookie"], "[REDACTED]")
+        self.assertEqual(result["headers"]["Accept"], "application/json")
+        for secret in ("secret_cookie_1", "secret_cookie_2", "secret_cookie_3"):
+            self.assertNotIn(secret, repr(result))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -124,7 +124,7 @@ arcgis_pro_server_capabilities()
 arcgis_pro_tool_info(name="arcgis_pro_network_solve_route")
 ```
 
-不要依赖 README 中的静态工具清单。`arcgis_pro_server_capabilities()` 和 `arcgis_pro_environment_info()` 会返回当前激活的 `tool_profile`、`available_tool_profiles`、`registered_tool_count`，以及只读/写入分类、路径要求、附加门禁和窗口状态。
+不要依赖 README 中的静态工具清单。`arcgis_pro_server_capabilities()` 和 `arcgis_pro_environment_info()` 会返回当前激活的 `tool_profile`、`available_tool_profiles`、`registered_tool_count`，以及只读/写入分类、路径要求、附加门禁和窗口状态。向 `arcgis_pro_server_capabilities` 传入 `compact=True`（或 `include_tool_list=False` / `include_tool_policy=False`）可跳过大字段仅返回策略与分类计数，单工具详情按需调用 `arcgis_pro_tool_info(name="...")` 查询。
 
 ### 4. 文件模式示例
 
@@ -233,6 +233,7 @@ SDK 写请求使用 `expectedMapUri`、context/selection/edit generation、选�
 | `ARCGIS_PRO_MCP_DB_USERNAME` / `ARCGIS_PRO_MCP_DB_PASSWORD` | 创建数据库连接专用的固定凭据变量；工具不能自行指定其他环境变量名 |
 | `ARCGIS_PRO_MCP_INPUT_ROOTS` | 限制允许读取的数据根目录 |
 | `ARCGIS_PRO_MCP_PROJECT_ROOTS` | 限制 `.aprx` 根目录；未设置时回退到输入根 |
+| `ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT=1` | 可选放行开关：当配置了 `ARCGIS_PRO_MCP_PROJECT_ROOTS` 且已打开的 `CURRENT` 工程不在受控根目录下时显式允许访问（默认失败关闭） |
 | `ARCGIS_PRO_MCP_EXPORT_ROOT` | 约束地图、布局、报表、图表及审计导出 |
 | `ARCGIS_PRO_MCP_GP_OUTPUT_ROOT` | 写入型 GP 的强制输出根目录 |
 | `ARCGIS_PRO_MCP_ENABLE_GENERIC_GP` | Python 通用 GP 默认开启；设为 `0` 可关闭，不需要工具白名单 |
@@ -242,6 +243,7 @@ SDK 写请求使用 `expectedMapUri`、context/selection/edit generation、选�
 | `ARCGIS_PRO_MCP_SDK_ALLOW_FEATURE_EDITS=1` | SDK 原生要素创建/修改/删除 |
 | `ARCGIS_PRO_MCP_SDK_ALLOW_DISCARD_EDITS=1` | SDK 丢弃全部待保存编辑 |
 | `ARCGIS_PRO_MCP_HOST_PORT` | 可选的精确端口固定配置；省略即可自动分配和发现多个窗口 |
+| `ARCGIS_PRO_MCP_HOST_STATE_DIR` | 可选的窗口宿主私有状态目录显式覆盖（须为本地绝对路径、非符号链接目录，且满足当前用户私有权限与可信祖先目录校验） |
 | `ARCGIS_PRO_MCP_TOOL_PROFILE` | 控制 MCP 注册的工具子集。默认 `full`（全部 460 个工具，`tools/list` 约 492 KB）；可设为 `core`（60 个高频核心工具，约 52 KB）或按域逗号组合如 `core,editing,raster`。标准域：`window`、`project`、`data`、`gp`、`analysis`、`raster`、`stats_network`、`editing`、`cartography`、`enterprise`（同时支持模块名及简写别名 `stats`、`network`、`schema`、`publishing`、`utility`、`sdk`；非法值将失败关闭） |
 
 此外：

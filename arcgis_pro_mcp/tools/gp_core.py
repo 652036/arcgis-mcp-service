@@ -25,7 +25,12 @@ def arcgis_pro_gp_get_count(dataset_path: str) -> str:
     arcpy = _srv._arcpy()
     p = _srv.validate_input_path_optional(dataset_path, "dataset_path")
     cnt = _srv.gp_allowlist.gp_get_count(arcpy, p)
-    return _srv._json_dumps({"dataset_path": p, "count": cnt})
+    payload: dict[str, Any] = {"dataset_path": p, "count": cnt}
+    try:
+        payload["count_int"] = int(str(cnt).strip())
+    except (TypeError, ValueError):
+        pass
+    return _srv._json_dumps(payload)
 
 
 @tool(

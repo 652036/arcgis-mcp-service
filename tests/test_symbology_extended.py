@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import json
 import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from arcgis_pro_mcp import symbology
+from arcgis_pro_mcp import server, symbology
 
 
 class _Symbology:
@@ -141,6 +142,133 @@ class ExtendedSymbologyTests(unittest.TestCase):
         self.assertEqual(text_symbol.fontStyleName, "Bold Italic")
         self.assertEqual(color.values, [1, 2, 3, 100])
         self.assertIs(layer.written_cim, cim)
+
+    def test_list_layer_renderers_distinguishes_raster_group_broken_and_errors(self) -> None:
+        class _RasterSymbology:
+            colorizer = SimpleNamespace(
+                type="RasterStretchColorizer",
+                stretchType="MinimumMaximum",
+                band=0,
+                gamma=1.0,
+            )
+
+        class _BrokenSymLayer:
+            name = "损坏图层"
+            longName = "损坏图层"
+            URI = "layer://broken"
+            isGroupLayer = False
+            isFeatureLayer = True
+            isBroken = True
+
+            def supports(self, cap: str) -> bool:
+                return cap == "SYMBOLOGY"
+
+            @property
+            def symbology(self):
+                raise RuntimeError("")
+
+        class _ErrorSymLayer:
+            name = "异常图层"
+            longName = "异常图层"
+            URI = "layer://err"
+            isGroupLayer = False
+            isFeatureLayer = True
+            isBroken = False
+
+            def supports(self, cap: str) -> bool:
+                return cap == "SYMBOLOGY"
+
+            @property
+            def symbology(self):
+                raise RuntimeError("")
+
+        feature_layer = SimpleNamespace(
+            name="道路",
+            longName="道路",
+            URI="layer://roads",
+            isGroupLayer=False,
+            isFeatureLayer=True,
+            isBroken=False,
+            supports=lambda cap: cap == "SYMBOLOGY",
+            symbology=_Symbology(),
+        )
+        raster_layer = SimpleNamespace(
+            name="示例栅格",
+            longName="示例栅格",
+            URI="layer://rain",
+            isGroupLayer=False,
+            isRasterLayer=True,
+            isBroken=False,
+            supports=lambda cap: cap == "SYMBOLOGY",
+            symbology=_RasterSymbology(),
+        )
+        group_layer = SimpleNamespace(
+            name="资料组",
+            longName="资料组",
+            URI="layer://group",
+            isGroupLayer=True,
+            isBroken=False,
+            supports=lambda cap: False,
+        )
+        basemap_layer = SimpleNamespace(
+            name="World Imagery",
+            longName="World Imagery",
+            URI="layer://basemap",
+            isGroupLayer=False,
+            isBasemapLayer=True,
+            isBroken=False,
+            supports=lambda cap: False,
+        )
+        fake_map = SimpleNamespace(
+            name="Map",
+            URI="map://1",
+            listLayers=lambda: [
+                feature_layer,
+                raster_layer,
+                group_layer,
+                basemap_layer,
+                _BrokenSymLayer(),
+                _ErrorSymLayer(),
+            ],
+        )
+        fake_project = SimpleNamespace(listMaps=lambda: [fake_map])
+
+        with patch.object(server, "_open_project", return_value=(None, fake_project, "demo.aprx")):
+            feat = json.loads(server.arcgis_pro_list_layer_renderers("demo.aprx", "Map", "道路"))
+            self.assertTrue(feat["ok"])
+            self.assertTrue(feat["supported"])
+            self.assertEqual(feat["status"], "ok")
+            self.assertEqual(feat["kind"], "renderer")
+            self.assertEqual(feat["type"], "SimpleRenderer")
+
+            rst = json.loads(server.arcgis_pro_list_layer_renderers("demo.aprx", "Map", "示例栅格"))
+            self.assertTrue(rst["ok"])
+            self.assertTrue(rst["supported"])
+            self.assertEqual(rst["status"], "ok")
+            self.assertEqual(rst["kind"], "colorizer")
+            self.assertEqual(rst["type"], "RasterStretchColorizer")
+
+            grp = json.loads(server.arcgis_pro_list_layer_renderers("demo.aprx", "Map", "资料组"))
+            self.assertTrue(grp["ok"])
+            self.assertFalse(grp["supported"])
+            self.assertEqual(grp["status"], "unsupported")
+            self.assertIn("组图层", grp["reason"])
+
+            bm = json.loads(server.arcgis_pro_list_layer_renderers("demo.aprx", "Map", "World Imagery"))
+            self.assertTrue(bm["ok"])
+            self.assertFalse(bm["supported"])
+            self.assertEqual(bm["status"], "unsupported")
+            self.assertIn("底图图层", bm["reason"])
+
+            brk = json.loads(server.arcgis_pro_list_layer_renderers("demo.aprx", "Map", "损坏图层"))
+            self.assertFalse(brk["ok"])
+            self.assertEqual(brk["status"], "broken_source")
+            self.assertIn("RuntimeError", brk["reason"])
+
+            err = json.loads(server.arcgis_pro_list_layer_renderers("demo.aprx", "Map", "异常图层"))
+            self.assertFalse(err["ok"])
+            self.assertEqual(err["status"], "inspection_error")
+            self.assertIn("RuntimeError", err["reason"])
 
 
 if __name__ == "__main__":

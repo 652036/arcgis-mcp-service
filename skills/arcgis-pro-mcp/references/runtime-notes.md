@@ -26,7 +26,7 @@ Do not change modes to work around a rejected gate or path. A deliberate mode ch
 - `full` (default when unset): registers all 460 tools (~492 KB `tools/list` payload).
 - `core`: registers 60 high-leverage tools (~52 KB `tools/list` payload, faster startup) covering discovery/capabilities, live window control, project/map/layer inspection and core manipulation, data/schema inspection, generic GP execution/discovery, checked raster QA, and basic symbology/export.
 - Domain combinations: comma-separated canonical domain names such as `core,editing,raster`. Canonical domains are `window`, `project`, `data`, `gp`, `analysis`, `raster`, `stats_network`, `editing`, `cartography`, and `enterprise`. Module names (`core_window`, `project_map`, `data_access`, `gp_core`, `gp_analysis`, `gp_raster`, `gp_stats_network`, `editing_schema`, `cartography_publishing`, `enterprise_utility_sdk`) and shorthand aliases (`stats`, `network`, `schema`, `publishing`, `utility`, `sdk`) are also accepted.
-- Invalid or empty tokens fail closed with `ValueError`. Inspect `tool_profile`, `available_tool_profiles`, and `registered_tool_count` via `arcgis_pro_environment_info()` or `arcgis_pro_server_capabilities()`.
+- Invalid or empty tokens fail closed with `ValueError`. Inspect `tool_profile`, `available_tool_profiles`, and `registered_tool_count` via `arcgis_pro_environment_info()` or `arcgis_pro_server_capabilities()`. Pass `compact=True` (or `include_tool_list=False` / `include_tool_policy=False`) to `arcgis_pro_server_capabilities()` to omit large per-tool lists and policies while retaining policy flags and category counts.
 
 ## File Mode
 
@@ -45,7 +45,7 @@ Do not change modes to work around a rejected gate or path. A deliberate mode ch
 
 The bootstrap automatically activates a compatible FastMCP installed under the checkout's `.arcgis-pro-mcp-deps`. If `mcp.server.fastmcp` is missing, run the ArcGIS Pro environment's `python.exe -m pip install --target <checkout>\\.arcgis-pro-mcp-deps "mcp>=1.20,<2"`; `ArcGISPro.exe -m pip` is not a valid installer command.
 
-The host is authenticated, loopback-only, bounded, and serialized. It creates one `ArcGISProject("CURRENT")` reference for target verification and execution of each request. On Windows its discovery state is atomically published under `%LOCALAPPDATA%\ArcGISProMcp\window-host` with a protected current-user ACL; the reader rejects symlinks/reparse points and invalid owner/DACL/type/size. Treat the state file as a local capability secret. The stdio client forwards only an allowlisted set of policy variables; the host does not enable permissions itself.
+The host is authenticated, loopback-only, bounded, and serialized. It creates one `ArcGISProject("CURRENT")` reference for target verification and execution of each request. On Windows its discovery state is atomically published under `%LOCALAPPDATA%\ArcGISProMcp\window-host` (or an explicit `ARCGIS_PRO_MCP_HOST_STATE_DIR` override) with a protected current-user ACL; the reader rejects symlinks/reparse points, untrusted ancestors, and invalid owner/DACL/type/size. Treat the state file as a local capability secret. The stdio client forwards only an allowlisted set of policy variables; the host does not enable permissions itself. When `ARCGIS_PRO_MCP_PROJECT_ROOTS` is configured, `CURRENT` project paths are also checked against those roots unless `ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT=1` is explicitly enabled.
 
 `CURRENT` fails closed on a missing/not-ready host, protocol mismatch, new host session, project switch, or stale target confirmation. Call `arcgis_pro_window_status` again after any host restart or project switch. Never automatically substitute the on-disk project path.
 
@@ -88,6 +88,7 @@ The SDK bridge is loopback-only. It does not provide a remote transport, Portal 
 - DA inserts accept geometry through supported JSON/WKT tokens, not live Python geometry objects. Do not update OID/system fields.
 - Temporary feature layers/table views use opaque session references. Release them when no longer needed and do not treat an in-process reference as a durable dataset.
 - In-place cursor/schema changes can leave Pro holding locks or displaying cached state. Re-read schema/selection and request an appropriate refresh rather than assuming the screen has updated.
+- `arcgis_pro_add_global_ids` supports both approved enterprise `.sde` targets and controlled local FileGDB datasets under `ARCGIS_PRO_MCP_GP_OUTPUT_ROOT` (requiring `confirm=True` and write permission; feature dataset members are validated within the same workspace).
 
 ## ArcPy And Extension Constraints
 

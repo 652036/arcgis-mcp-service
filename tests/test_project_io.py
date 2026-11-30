@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from arcgis_pro_mcp import project_io
+from arcgis_pro_mcp import project_io, server
 
 
 class FakeItem:
@@ -81,7 +82,7 @@ class FakeProject:
 class ProjectIoTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
-        self.root = self.temp.name
+        self.root = os.path.realpath(self.temp.name)
         self.env = patch.dict(
             os.environ,
             {
@@ -243,6 +244,232 @@ class ProjectIoTests(unittest.TestCase):
         )
         self.assertEqual(updated["sections"][0]["definition_query"], "TYPE = 1")
         self.assertFalse(updated["sections"][0]["visible"])
+
+
+class LayerInspectionToolsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.env = patch.dict(
+            os.environ,
+            {
+                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                "ARCGIS_PRO_MCP_ALLOW_DESTRUCTIVE": "1",
+            },
+            clear=False,
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_definition_queries_validates_member_type_before_table_lookup(self) -> None:
+        table_lookup_called = False
+
+        class _Map:
+            name = "Map"
+            URI = "map://1"
+
+            def listLayers(self):
+                return []
+
+            def listTables(self):
+                nonlocal table_lookup_called
+                table_lookup_called = True
+                return []
+
+        project = SimpleNamespace(listMaps=lambda: [_Map()])
+        with patch.object(server, "_open_project", return_value=(None, project, "demo.aprx")):
+            with self.assertRaisesRegex(RuntimeError, "member_type 须为 LAYER 或 TABLE"):
+                server.arcgis_pro_list_definition_queries("demo.aprx", "Map", "Anything", member_type="MAP")
+            with self.assertRaisesRegex(RuntimeError, "member_type 须为 LAYER 或 TABLE"):
+                server.arcgis_pro_upsert_definition_query(
+                    "demo.aprx", "Map", "Anything", "Q1", "1=1", member_type="BAD"
+                )
+            with self.assertRaisesRegex(RuntimeError, "member_type 须为 LAYER 或 TABLE"):
+                server.arcgis_pro_delete_definition_query(
+                    "demo.aprx", "Map", "Anything", "Q1", member_type="BAD", confirm=True
+                )
+        self.assertFalse(table_lookup_called)
+
+    def test_list_definition_queries_handles_group_raster_valid_table_and_empty_error(self) -> None:
+        class _Layer:
+            def __init__(
+                self,
+                name: str,
+                *,
+                is_group: bool = False,
+                is_raster: bool = False,
+                is_feature: bool = False,
+                is_broken: bool = False,
+                supports_dq: bool = True,
+                queries=None,
+                raise_exc: Exception | None = None,
+            ) -> None:
+                self.name = name
+                self.longName = name
+                self.URI = f"layer://{name}"
+                self.isGroupLayer = is_group
+                self.isRasterLayer = is_raster
+                self.isFeatureLayer = is_feature
+                self.isBroken = is_broken
+                self._supports_dq = supports_dq
+                self._queries = list(queries or [])
+                self._raise_exc = raise_exc
+
+            def supports(self, cap: str) -> bool:
+                return self._supports_dq if cap == "DEFINITIONQUERY" else False
+
+            def listDefinitionQueries(self):
+                if self._raise_exc is not None:
+                    raise self._raise_exc
+                return list(self._queries)
+
+        group_lyr = _Layer("资料组", is_group=True, supports_dq=False, raise_exc=RuntimeError(""))
+        raster_lyr = _Layer("示例栅格", is_raster=True, supports_dq=False, raise_exc=RuntimeError(""))
+        feat_lyr = _Layer(
+            "道路",
+            is_feature=True,
+            supports_dq=True,
+            queries=[{"name": "Active", "sql": "CLASS = 1", "isActive": True}],
+        )
+        broken_lyr = _Layer("损坏要素", is_feature=True, is_broken=True, raise_exc=RuntimeError(""))
+        err_lyr = _Layer("异常要素", is_feature=True, is_broken=False, raise_exc=RuntimeError(""))
+        table_obj = SimpleNamespace(
+            name="统计表",
+            URI="table://1",
+            isBroken=False,
+            listDefinitionQueries=lambda: [{"name": "T1", "sql": "VAL > 0", "isActive": True}],
+        )
+        fake_map = SimpleNamespace(
+            name="Map",
+            URI="map://1",
+            listLayers=lambda: [group_lyr, raster_lyr, feat_lyr, broken_lyr, err_lyr],
+            listTables=lambda: [table_obj],
+        )
+        fake_project = SimpleNamespace(listMaps=lambda: [fake_map])
+
+        with patch.object(server, "_open_project", return_value=(None, fake_project, "demo.aprx")):
+            grp = json.loads(server.arcgis_pro_list_definition_queries("demo.aprx", "Map", "资料组"))
+            self.assertFalse(grp["supported"])
+            self.assertEqual(grp["status"], "unsupported")
+            self.assertEqual(grp["definition_queries"], [])
+            self.assertEqual(grp["queries"], [])
+            self.assertIn("组图层", grp["reason"])
+
+            rst = json.loads(server.arcgis_pro_list_definition_queries("demo.aprx", "Map", "示例栅格"))
+            self.assertFalse(rst["supported"])
+            self.assertEqual(rst["status"], "unsupported")
+            self.assertEqual(rst["definition_queries"], [])
+            self.assertIn("栅格图层", rst["reason"])
+
+            feat = json.loads(server.arcgis_pro_list_definition_queries("demo.aprx", "Map", "道路"))
+            self.assertTrue(feat["ok"])
+            self.assertTrue(feat["supported"])
+            self.assertEqual(feat["status"], "ok")
+            self.assertEqual(feat["count"], 1)
+            self.assertEqual(feat["queries"][0]["name"], "Active")
+            self.assertEqual(feat["definition_queries"][0]["name"], "Active")
+
+            tbl = json.loads(
+                server.arcgis_pro_list_definition_queries("demo.aprx", "Map", "统计表", member_type="TABLE")
+            )
+            self.assertTrue(tbl["ok"])
+            self.assertTrue(tbl["supported"])
+            self.assertEqual(tbl["status"], "ok")
+            self.assertEqual(tbl["queries"][0]["name"], "T1")
+
+            broken = json.loads(server.arcgis_pro_list_definition_queries("demo.aprx", "Map", "损坏要素"))
+            self.assertFalse(broken["ok"])
+            self.assertEqual(broken["status"], "broken_source")
+            self.assertIn("RuntimeError", broken["reason"])
+
+            err = json.loads(server.arcgis_pro_list_definition_queries("demo.aprx", "Map", "异常要素"))
+            self.assertFalse(err["ok"])
+            self.assertEqual(err["status"], "inspection_error")
+            self.assertIn("RuntimeError", err["reason"])
+
+    def test_get_layer_extent_handles_group_broken_raster_empty_and_errors(self) -> None:
+        describe_calls: list[str] = []
+
+        def fake_describe(lyr):
+            describe_calls.append(lyr.name)
+            if lyr.name == "高程栅格":
+                return SimpleNamespace(
+                    extent=SimpleNamespace(XMin=10.0, YMin=20.0, XMax=30.0, YMax=40.0, spatialReference=None)
+                )
+            if lyr.name == "道路":
+                return SimpleNamespace(
+                    extent=SimpleNamespace(XMin=1.0, YMin=2.0, XMax=3.0, YMax=4.0, spatialReference=None)
+                )
+            if lyr.name == "空图层":
+                return SimpleNamespace(
+                    extent=SimpleNamespace(
+                        XMin=float("nan"), YMin=float("nan"), XMax=float("nan"), YMax=float("nan")
+                    )
+                )
+            if lyr.name == "无范围图层":
+                raise AttributeError("DescribeData: 方法 extent 不存在")
+            raise RuntimeError("")
+
+        arcpy_stub = SimpleNamespace(Describe=fake_describe)
+        layers = [
+            SimpleNamespace(name="资料组", longName="资料组", URI="l://g", isGroupLayer=True, isBroken=False),
+            SimpleNamespace(name="损坏图层", longName="损坏图层", URI="l://b", isGroupLayer=False, isBroken=True),
+            SimpleNamespace(
+                name="高程栅格", longName="高程栅格", URI="l://r", isGroupLayer=False, isRasterLayer=True, isBroken=False
+            ),
+            SimpleNamespace(
+                name="道路", longName="道路", URI="l://f", isGroupLayer=False, isFeatureLayer=True, isBroken=False
+            ),
+            SimpleNamespace(
+                name="空图层", longName="空图层", URI="l://e", isGroupLayer=False, isFeatureLayer=True, isBroken=False
+            ),
+            SimpleNamespace(
+                name="无范围图层", longName="无范围图层", URI="l://u", isGroupLayer=False, isWebLayer=True, isBroken=False
+            ),
+            SimpleNamespace(
+                name="空异常图层", longName="空异常图层", URI="l://x", isGroupLayer=False, isFeatureLayer=True, isBroken=False
+            ),
+        ]
+        fake_map = SimpleNamespace(name="Map", URI="map://1", listLayers=lambda: layers)
+        fake_project = SimpleNamespace(listMaps=lambda: [fake_map])
+
+        with patch.object(server, "_open_project", return_value=(arcpy_stub, fake_project, "demo.aprx")):
+            grp = json.loads(server.arcgis_pro_get_layer_extent("demo.aprx", "Map", "资料组"))
+            self.assertFalse(grp["supported"])
+            self.assertEqual(grp["status"], "unsupported")
+            self.assertIsNone(grp["extent"])
+            self.assertIn("组图层", grp["reason"])
+
+            brk = json.loads(server.arcgis_pro_get_layer_extent("demo.aprx", "Map", "损坏图层"))
+            self.assertFalse(brk["ok"])
+            self.assertEqual(brk["status"], "broken_source")
+            self.assertIsNone(brk["extent"])
+            # Neither group nor broken layers should trigger slow arcpy.Describe()
+            self.assertEqual(describe_calls, [])
+
+            rst = json.loads(server.arcgis_pro_get_layer_extent("demo.aprx", "Map", "高程栅格"))
+            self.assertTrue(rst["ok"])
+            self.assertTrue(rst["supported"])
+            self.assertEqual(rst["status"], "ok")
+            self.assertEqual(rst["extent"]["xmin"], 10.0)
+            self.assertEqual(rst["extent"]["ymax"], 40.0)
+
+            feat = json.loads(server.arcgis_pro_get_layer_extent("demo.aprx", "Map", "道路"))
+            self.assertEqual(feat["status"], "ok")
+            self.assertEqual(feat["extent"]["xmax"], 3.0)
+
+            emp = json.loads(server.arcgis_pro_get_layer_extent("demo.aprx", "Map", "空图层"))
+            self.assertTrue(emp["ok"])
+            self.assertEqual(emp["status"], "empty")
+            self.assertIsNone(emp["extent"])
+
+            unsup = json.loads(server.arcgis_pro_get_layer_extent("demo.aprx", "Map", "无范围图层"))
+            self.assertFalse(unsup["supported"])
+            self.assertEqual(unsup["status"], "unsupported")
+            self.assertIn("extent", unsup["reason"])
+
+            err = json.loads(server.arcgis_pro_get_layer_extent("demo.aprx", "Map", "空异常图层"))
+            self.assertFalse(err["ok"])
+            self.assertEqual(err["status"], "inspection_error")
+            self.assertIn("RuntimeError", err["reason"])
 
 
 if __name__ == "__main__":

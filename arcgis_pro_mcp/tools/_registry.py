@@ -180,6 +180,33 @@ def collect_module_tools(module: Any, domain: str) -> list[ToolSpec]:
     return specs
 
 
+def validate_tool_specs(
+    specs: list[ToolSpec],
+    *,
+    required_core_tools: frozenset[str] = CORE_PROFILE_TOOLS,
+) -> dict[str, ToolSpec]:
+    """Verify MCP tool name uniqueness and CORE_PROFILE_TOOLS completeness at startup."""
+    by_name: dict[str, ToolSpec] = {}
+    duplicates: list[str] = []
+    for spec in specs:
+        name = (spec.name or "").strip()
+        if not name:
+            raise RuntimeError(f"Empty MCP tool name detected in domain {spec.domain!r}")
+        if name in by_name:
+            duplicates.append(name)
+        else:
+            by_name[name] = spec
+    if duplicates:
+        unique_dups = sorted(set(duplicates))
+        raise RuntimeError(f"Duplicate MCP tool names detected at startup: {unique_dups}")
+    missing_core = sorted(required_core_tools - set(by_name))
+    if missing_core:
+        raise RuntimeError(
+            f"CORE_PROFILE_TOOLS contains unregistered tool names: {missing_core}"
+        )
+    return by_name
+
+
 def parse_tool_profile(raw_profile: str | None = None) -> ResolvedToolProfile:
     """Parse and validate ``ARCGIS_PRO_MCP_TOOL_PROFILE`` (failing closed on invalid names)."""
     raw = os.environ.get(TOOL_PROFILE_ENV, "") if raw_profile is None else raw_profile
