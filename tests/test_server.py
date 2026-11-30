@@ -1006,9 +1006,12 @@ class ServerToolTests(unittest.TestCase):
             mock_arcpy.assert_not_called()
 
     def test_open_project_current_enforces_explicit_project_roots_and_opt_out(self) -> None:
-        with tempfile.TemporaryDirectory() as allowed_root:
+        with (
+            tempfile.TemporaryDirectory() as allowed_root,
+            tempfile.TemporaryDirectory() as outside_root,
+        ):
             inside_path = str(Path(allowed_root) / "inside.aprx")
-            outside_path = r"C:\outside\project.aprx"
+            outside_path = str(Path(outside_root) / "project.aprx")
             outside_project = SimpleNamespace(filePath=outside_path)
             inside_project = SimpleNamespace(filePath=inside_path)
 

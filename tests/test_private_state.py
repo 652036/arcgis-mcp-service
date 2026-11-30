@@ -84,8 +84,7 @@ def _apply_windows_sddl(path: Path, sddl: str) -> None:
 
 class PrivateStateTests(unittest.TestCase):
     def test_private_state_round_trip_and_identity_bound_removal(self) -> None:
-        workspace = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory(dir=workspace) as root:
+        with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "private" / "state.json"
             payload = {"session_id": "session-a", "token": "secret", "port": 17865}
             write_private_json(path, payload, temp_tag="session-a")
@@ -98,16 +97,14 @@ class PrivateStateTests(unittest.TestCase):
             self.assertFalse(path.exists())
 
     def test_untrusted_and_oversized_files_fail_closed(self) -> None:
-        workspace = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory(dir=workspace) as root:
+        with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "state.json"
             path.write_bytes(b"x" * (MAX_PRIVATE_STATE_BYTES + 1))
             self.assertEqual(read_private_json(path), {})
 
     @unittest.skipUnless(os.name == "nt", "Windows DACL ACE verification is Windows-only")
     def test_windows_dacl_ace_validation_rejects_broad_trustees(self) -> None:
-        workspace = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory(dir=workspace) as root:
+        with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "private" / "state.json"
             payload = {"session_id": "session-acl", "token": "secret"}
             write_private_json(path, payload, temp_tag="session-acl")
@@ -137,8 +134,7 @@ class PrivateStateTests(unittest.TestCase):
             _apply_windows_sddl(path, f"D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)")
 
     def test_read_private_json_rejects_toctou_inode_swap(self) -> None:
-        workspace = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory(dir=workspace) as root:
+        with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "private" / "state.json"
             write_private_json(path, {"session_id": "s1"}, temp_tag="s1")
             real_fstat = os.fstat
@@ -155,8 +151,7 @@ class PrivateStateTests(unittest.TestCase):
                 self.assertEqual(read_private_json(path), {})
 
     def test_write_private_json_tolerates_stale_tmp_and_retries_windows_replace(self) -> None:
-        workspace = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory(dir=workspace) as root:
+        with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "private" / "state.json"
             path.parent.mkdir(parents=True, exist_ok=True)
             stale = path.with_name(f".{path.name}.sessiona.tmp")

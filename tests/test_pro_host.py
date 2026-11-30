@@ -218,8 +218,12 @@ class ProHostTests(unittest.TestCase):
 
         manager = SimpleNamespace(get_tool=lambda name: SimpleNamespace(fn=tool_fn))
         fake_mcp = SimpleNamespace(_tool_manager=manager)
-        with tempfile.TemporaryDirectory() as allowed_root, patch.object(server, "mcp", fake_mcp):
-            outside = r"C:\outside\project.aprx"
+        with (
+            tempfile.TemporaryDirectory() as allowed_root,
+            tempfile.TemporaryDirectory() as outside_root,
+            patch.object(server, "mcp", fake_mcp),
+        ):
+            outside = str(Path(outside_root) / "project.aprx")
             with self.assertRaisesRegex(RuntimeError, "ARCGIS_PRO_MCP_PROJECT_ROOTS"):
                 pro_host._invoke_tool(
                     "demo",

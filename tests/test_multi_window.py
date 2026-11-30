@@ -645,9 +645,13 @@ class MultiWindowTests(unittest.TestCase):
             trap_thread.join(timeout=2)
 
     def test_current_host_call_enforces_explicit_project_roots_and_opt_out(self):
-        a = self.host(101, r"C:\GIS\outside.aprx")
-        pro_attach.select_window(process_id=101)
-        with tempfile.TemporaryDirectory() as allowed_root:
+        with (
+            tempfile.TemporaryDirectory() as allowed_root,
+            tempfile.TemporaryDirectory() as outside_root,
+        ):
+            outside_project = str(Path(outside_root) / "outside.aprx")
+            a = self.host(101, outside_project)
+            pro_attach.select_window(process_id=101)
             with patch.dict(
                 os.environ,
                 {"ARCGIS_PRO_MCP_PROJECT_ROOTS": allowed_root},

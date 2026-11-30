@@ -288,8 +288,7 @@ class SdkBridgeClientTests(unittest.TestCase):
         request.assert_not_called()
 
     def test_discovery_enforces_private_acl_and_rejects_reparse_points(self) -> None:
-        workspace = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory(dir=workspace) as local_app_data:
+        with tempfile.TemporaryDirectory() as local_app_data:
             bridge_dir = Path(local_app_data) / "ArcGISProMcp" / "sdk-bridge"
             trusted_path = bridge_dir / "bridge-42.json"
             document = {
@@ -312,7 +311,7 @@ class SdkBridgeClientTests(unittest.TestCase):
                     self.assertEqual(sdk_bridge._discoveries(), [])
 
         # Plain temp directory/file without private ACL must fail closed.
-        with tempfile.TemporaryDirectory(dir=workspace) as untrusted_root:
+        with tempfile.TemporaryDirectory() as untrusted_root:
             untrusted_dir = Path(untrusted_root) / "ArcGISProMcp" / "sdk-bridge"
             untrusted_dir.mkdir(parents=True, exist_ok=True)
             untrusted_file = untrusted_dir / "bridge-99.json"
@@ -467,8 +466,7 @@ class SdkBridgeClientTests(unittest.TestCase):
     def test_bridge_status_skips_dead_pids_fast_without_unlinking_files(self) -> None:
         import time
 
-        workspace = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory(dir=workspace) as local_app_data:
+        with tempfile.TemporaryDirectory() as local_app_data:
             bridge_dir = Path(local_app_data) / "ArcGISProMcp" / "sdk-bridge"
             created_files: list[Path] = []
             for idx in range(20):
