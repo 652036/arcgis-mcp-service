@@ -175,7 +175,7 @@ mcp = FastMCP(
         "aprx_path=CURRENT 使用 Pro 内 Python v4 宿主，arcgis_pro_sdk_* 使用可选原生 Add-In。"
         "先调用 environment_info、server_capabilities 和 tool_info；写入、破坏性操作、"
         "CIM、企业维护、发布及 SDK 编辑分别受独立门禁控制。输入、工程、导出和 GP 输出"
-        "必须遵守各自路径根；GP 优先使用原生工具通用入口，默认开启且无需工具白名单；"
+        "必须遵守各自路径根；GP 优先使用原生工具通用入口，默认开启、无需部署白名单但仅限内置审核清单；"
         "仍须遵守新输出与操作类型限制。实时宿主、租约、generation"
         "或目标变化时失败关闭，不得自动切换模式或盲目重试未知结果。真实执行须在 Windows"
         "上使用能导入 arcpy 的 ArcGIS Pro Python。"

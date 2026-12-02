@@ -35,6 +35,8 @@ def arcgis_pro_environment_info() -> str:
     info["generic_gp_enabled"] = _srv.gp_generic.generic_gp_enabled()
     info["generic_gp_allowlist"] = _srv.gp_generic.generic_gp_allowlist()
     info["generic_gp_allowlist_required"] = False
+    info["generic_gp_manifest_required"] = True
+    info["generic_gp_approved_tools"] = _srv.gp_generic.generic_gp_approved_tools()
     info["preferred_gp_execution"] = "native_generic"
     info["tool_profile"] = _srv._ACTIVE_TOOL_PROFILE
     info["available_tool_profiles"] = list(_srv._AVAILABLE_TOOL_PROFILES)
@@ -655,6 +657,8 @@ def arcgis_pro_server_capabilities(
         },
         "generic_gp_allowlist": _srv.gp_generic.generic_gp_allowlist(),
         "generic_gp_allowlist_required": False,
+        "generic_gp_manifest_required": True,
+        "generic_gp_approved_tools": _srv.gp_generic.generic_gp_approved_tools(),
         "generic_gp_parameter_adapters": {
             "WeightedOverlay_sa.in_weighted_overlay_table": {
                 "format": "JSON object with rasters and evaluation_scale",

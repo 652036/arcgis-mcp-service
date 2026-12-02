@@ -73,7 +73,9 @@ Out of scope:
   `ARCGIS_PRO_MCP_EXPORT_ROOT`, and `ARCGIS_PRO_MCP_GP_OUTPUT_ROOT` to the
   smallest practical directories. Do not use a drive root as a convenience.
 - Generic GP is enabled by default without a deployment tool allowlist. It
-  resolves names from the live ArcPy GP catalog and requires the base write gate,
+  accepts only the repository's immutable reviewed manifest of exact Esri
+  built-ins and fixed parameter contracts; live ArcPy catalog entries do not
+  authorize execution. It requires the base write gate,
   a configured GP output root, and at least one complete output
   path. Container/name output pairs, in-place or no-output operations,
   destructive/code-executing tools, and existing targets are rejected;

@@ -6,6 +6,8 @@ import math
 import os
 import re
 from contextlib import contextmanager
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 from arcgis_pro_mcp import session_refs, weighted_overlay
@@ -21,6 +23,134 @@ from arcgis_pro_mcp.redaction import redact_text
 
 _TOOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]+$")
 _GENERIC_GP_ENABLE_ENV = "ARCGIS_PRO_MCP_ENABLE_GENERIC_GP"
+
+
+@dataclass(frozen=True)
+class _TrustedParameter:
+    """Security-relevant ArcPy parameter metadata fixed by repository review."""
+
+    name: str
+    parameterType: str
+    direction: str
+    datatype: str | tuple[str, ...] = ""
+
+
+@dataclass(frozen=True)
+class _TrustedTool:
+    """Exact built-in callable and parameter contract approved for generic GP."""
+
+    registered_name: str
+    callable_path: tuple[str, str]
+    parameters: tuple[_TrustedParameter, ...]
+    result_output: str | None = None
+
+
+def _parameter(
+    name: str,
+    parameter_type: str,
+    direction: str,
+    datatype: str | tuple[str, ...] = "",
+) -> _TrustedParameter:
+    return _TrustedParameter(name, parameter_type, direction, datatype)
+
+
+# This immutable manifest is the trust boundary for the public generic runner.
+# Each parameter tuple is a reviewable structural contract fingerprint containing
+# every caller-supplied parameter and field consumed by path/output validation.
+# Additions require source review; live ArcPy catalog names and metadata are
+# deliberately not authority for execution.
+_TRUSTED_TOOL_MANIFEST = MappingProxyType(
+    {
+        spec.registered_name.casefold(): spec
+        for spec in (
+            _TrustedTool(
+                "CopyFeatures_management",
+                ("management", "CopyFeatures"),
+                (
+                    _parameter("in_features", "Required", "Input", "Feature Layer"),
+                    _parameter("out_feature_class", "Required", "Output", "Feature Class"),
+                    _parameter("config_keyword", "Optional", "Input", "String"),
+                    _parameter("spatial_grid_1", "Optional", "Input", "Double"),
+                    _parameter("spatial_grid_2", "Optional", "Input", "Double"),
+                    _parameter("spatial_grid_3", "Optional", "Input", "Double"),
+                ),
+            ),
+            _TrustedTool(
+                "Buffer_analysis",
+                ("analysis", "Buffer"),
+                (
+                    _parameter("in_features", "Required", "Input", "Feature Layer"),
+                    _parameter("out_feature_class", "Required", "Output", "Feature Class"),
+                    _parameter("buffer_distance_or_field", "Required", "Input", "Linear Unit"),
+                    _parameter("line_side", "Optional", "Input", "String"),
+                    _parameter("line_end_type", "Optional", "Input", "String"),
+                    _parameter("dissolve_option", "Optional", "Input", "String"),
+                    _parameter("dissolve_field", "Optional", "Input", "Field"),
+                    _parameter("method", "Optional", "Input", "String"),
+                ),
+            ),
+            _TrustedTool(
+                "Clip_analysis",
+                ("analysis", "Clip"),
+                (
+                    _parameter("in_features", "Required", "Input", "Feature Layer"),
+                    _parameter("clip_features", "Required", "Input", "Feature Layer"),
+                    _parameter("out_feature_class", "Required", "Output", "Feature Class"),
+                    _parameter("cluster_tolerance", "Optional", "Input", "Linear Unit"),
+                ),
+            ),
+            _TrustedTool(
+                "Intersect_analysis",
+                ("analysis", "Intersect"),
+                (
+                    _parameter("in_features", "Required", "Input", "Value Table"),
+                    _parameter("out_feature_class", "Required", "Output", "Feature Class"),
+                    _parameter("join_attributes", "Optional", "Input", "String"),
+                    _parameter("cluster_tolerance", "Optional", "Input", "Linear Unit"),
+                    _parameter("output_type", "Optional", "Input", "String"),
+                ),
+            ),
+            _TrustedTool(
+                "Abs_sa",
+                ("sa", "Abs"),
+                (
+                    _parameter(
+                        "in_raster_or_constant",
+                        "Required",
+                        "Input",
+                        "Composite Geodataset",
+                    ),
+                    _parameter("out_raster", "Required", "Output", "Raster Dataset"),
+                ),
+                result_output="out_raster",
+            ),
+            _TrustedTool(
+                "WeightedOverlay_sa",
+                ("sa", "WeightedOverlay"),
+                (
+                    _parameter(
+                        "in_weighted_overlay_table",
+                        "Required",
+                        "Input",
+                        "Weighted Overlay Table",
+                    ),
+                    _parameter("out_raster", "Required", "Output", "Raster Dataset"),
+                ),
+                result_output="out_raster",
+            ),
+            _TrustedTool(
+                "GASetModelParameter_ga",
+                ("ga", "GASetModelParameter"),
+                (
+                    _parameter("in_ga_model_source", "Required", "Input", "File"),
+                    _parameter("model_param_xpath", "Required", "Input", "String"),
+                    _parameter("in_param_value", "Required", "Input", "String"),
+                    _parameter("out_ga_model", "Required", "Output", "File"),
+                ),
+            ),
+        )
+    }
+)
 
 # The generic endpoint must not become a destructive or Python/script execution
 # surface. Match the operation rather than an exact qualified spelling so modern names
@@ -272,6 +402,11 @@ def generic_gp_allowlist() -> list[str]:
     return []
 
 
+def generic_gp_approved_tools() -> list[str]:
+    """Return exact built-in GP names in the repository-reviewed manifest."""
+    return sorted(spec.registered_name for spec in _TRUSTED_TOOL_MANIFEST.values())
+
+
 def _operation_name(tool_name: str) -> str:
     """Return a toolbox-independent operation name for safety classification."""
     leaf = tool_name.rsplit(".", 1)[-1]
@@ -297,7 +432,7 @@ def _ensure_generic_tool_allowed(tool_name: str) -> None:
 
 
 def _resolve_registered_tool(arcpy: Any, tool_name: str) -> tuple[Any, list[Any]]:
-    """Resolve a GP catalog entry, never an arbitrary attribute of arcpy."""
+    """Resolve only an immutable manifest entry to its canonical ArcPy module."""
     parts = tool_name.split(".")
     if len(parts) == 2:
         candidate = f"{parts[1]}_{parts[0]}"
@@ -305,29 +440,28 @@ def _resolve_registered_tool(arcpy: Any, tool_name: str) -> tuple[Any, list[Any]
         candidate = parts[0]
     else:
         raise RuntimeError("tool_name 格式须为 'module.Tool' 或 'Tool_toolbox'")
-    list_tools = getattr(arcpy, "ListTools", None)
-    if not callable(list_tools):
-        raise RuntimeError("当前 ArcPy 缺少 ListTools，无法确认原生 GP 工具")
-    registered = next((name for name in list_tools() or [] if name.casefold() == candidate.casefold()), None)
-    if registered is None:
-        raise RuntimeError(f"未找到已注册的原生 GP 工具: {tool_name}")
-    describe_parameters = getattr(arcpy, "GetParameterInfo", None)
-    if not callable(describe_parameters):
-        raise RuntimeError("当前 ArcPy 缺少 GetParameterInfo，无法确认原生 GP 参数")
-    parameters = [p for p in describe_parameters(registered) if p.parameterType != "Derived"]
-    func = getattr(arcpy, registered, None)
-    if callable(func):
-        return func, parameters
-    # Spatial/Image Analyst GP entries often have no top-level Python alias.
-    # arcpy.gp exposes their native positional contract, including output paths;
-    # arcpy.sa/ia functions instead return Raster objects and have other signatures.
-    native = getattr(getattr(arcpy, "gp", None), registered, None)
+    spec = _TRUSTED_TOOL_MANIFEST.get(candidate.casefold())
+    if spec is None:
+        raise RuntimeError(
+            f"工具 {tool_name!r} 不在通用 GP 的内置审核清单中；"
+            "请使用已审核工具或专用语义 MCP 工具。"
+        )
+    toolbox = getattr(arcpy, spec.callable_path[0], None)
+    native = getattr(toolbox, spec.callable_path[1], None)
     if not callable(native):
-        raise RuntimeError(f"已注册的 GP 工具不可调用: {registered}")
+        raise RuntimeError(f"内置 GP 工具不可调用: {spec.registered_name}")
+    parameters = list(spec.parameters)
+    if spec.result_output is None:
+        return native, parameters
 
     def invoke_native(**values: Any) -> Any:
-        last = max((i for i, p in enumerate(parameters) if p.name in values), default=-1)
-        return native(*(values.get(p.name, "#") for p in parameters[:last + 1]))
+        output = values.pop(spec.result_output, None)
+        result = native(**values)
+        save = getattr(result, "save", None)
+        if not callable(save):
+            raise RuntimeError(f"内置 GP 工具未返回可保存结果: {spec.registered_name}")
+        save(output)
+        return result
 
     return invoke_native, parameters
 
