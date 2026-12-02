@@ -34,7 +34,7 @@ class NativeGenericGPTests(unittest.TestCase):
             finally:
                 arcpy.management.ClearWorkspaceCache()
 
-    def test_default_native_dispatch_without_deployment_allowlist(self) -> None:
+    def test_default_approved_native_dispatch_without_deployment_allowlist(self) -> None:
         import arcpy
 
         with tempfile.TemporaryDirectory(prefix="native_gp_") as temporary, patch.dict(os.environ, {

@@ -601,7 +601,7 @@ def arcgis_pro_gp_feature_class_to_shapefile(
     name="arcgis_pro_gp_run_tool",
     description=(
         "优先通过原生 GP 工具名（如 analysis.Buffer 或 Buffer_analysis）与原生命名参数执行地理处理。"
-        "默认开启，无需部署工具白名单；工具必须存在于 ArcPy ListTools。"
+        "默认开启，无需部署工具白名单；工具必须位于服务内置的审核清单，并使用固定参数契约。"
         "需要写入权限和 GP 输出根内的完整新输出路径，禁止覆盖、原地修改和代码执行。"
         "WeightedOverlay 的 in_weighted_overlay_table 使用含 evaluation_scale 和 rasters 的 JSON 对象；"
         "每行包含 raster、influence、field、remap（整数值对），所有 influence 之和须为 100。"

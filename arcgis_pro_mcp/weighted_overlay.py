@@ -17,7 +17,7 @@ def native_table(arcpy: Any, value: Any) -> Any:
     """Build a native value-remap table without accepting encoded path strings.
 
     The native GP function still performs raster/license/field checks. Validation
-    here covers the JSON contract and every embedded path before serialization.
+    here covers the JSON contract and every embedded path before construction.
     This intentionally supports numeric RemapValue only, not arbitrary objects.
     """
     if not isinstance(value, dict) or set(value) != {"rasters", "evaluation_scale"}:
@@ -68,10 +68,7 @@ def native_table(arcpy: Any, value: Any) -> Any:
         validated.append([raster, influence, field, pairs])
     if sum(row[1] for row in validated) != 100:
         raise RuntimeError("influence weights must sum to 100")
-    # Construct native objects only after all records, weights and paths pass.
-    # arcpy.gp is the native dispatcher, not the generated Python wrapper that
-    # runs gp_fixargs. Explicit serialization is required for compound objects.
-    return str(arcpy.sa.WOTable(
+    return arcpy.sa.WOTable(
         [[path, weight, field, arcpy.sa.RemapValue(remap)] for path, weight, field, remap in validated],
         [low, high, step],
-    ))
+    )

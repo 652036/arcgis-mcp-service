@@ -6,6 +6,9 @@ Chinese version: [`CHANGELOG.zh-CN.md`](./CHANGELOG.zh-CN.md)
 
 ## [Unreleased]
 
+### Security
+- Generic GP now authorizes only an immutable reviewed manifest of exact Esri built-ins and fixed parameter contracts. Approved names dispatch through canonical ArcPy system-toolbox modules; live `ListTools` entries, `GetParameterInfo` metadata, and generated top-level aliases can no longer introduce project, user, script, model, imported, or third-party implementations. Capability responses expose the exact manifest through `generic_gp_approved_tools`.
+
 ## [3.0.0] - 2026-11-30
 
 ### Multiple ArcGIS Pro windows

@@ -684,6 +684,9 @@ class ServerToolTests(unittest.TestCase):
             self.assertTrue(payload["generic_gp_enabled"])
             self.assertFalse(payload["generic_gp_allowlist_required"])
             self.assertEqual(payload["generic_gp_allowlist"], [])
+            self.assertTrue(payload["generic_gp_manifest_required"])
+            self.assertIn("Buffer_analysis", payload["generic_gp_approved_tools"])
+            self.assertIn("CopyFeatures_management", payload["generic_gp_approved_tools"])
             self.assertEqual(payload["preferred_gp_execution"], "native_generic")
 
     def test_open_map_view_can_focus_it_after_closing_views(self) -> None:
