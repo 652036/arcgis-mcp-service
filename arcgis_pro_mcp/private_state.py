@@ -342,7 +342,7 @@ def _prepare_private_directory(directory: Path) -> None:
         directory.mkdir(parents=True, exist_ok=True)
     if _is_reparse_or_link(directory) or not directory.is_dir():
         raise RuntimeError('窗口宿主状态目录不是可信普通目录')
-    if not (existed and _permissions_are_private(directory, directory=True)):
+    if not (existed and hasattr(ctypes, 'WinDLL') and _permissions_are_private(directory, directory=True)):
         _set_private_permissions(directory, directory=True)
         if not _permissions_are_private(directory, directory=True):
             raise RuntimeError('无法验证窗口宿主状态目录的当前用户私有权限')

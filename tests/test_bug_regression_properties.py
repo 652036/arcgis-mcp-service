@@ -132,15 +132,16 @@ class HistoricalBugPropertyTests(unittest.TestCase):
                 if calls <= failures:
                     raise PermissionError("transient win32 acl lock")
 
+            src_path, dst_path = Path("a"), Path("b")
             with patch.object(private_state.os, "name", "nt"), patch.object(
                 private_state.os, "replace", side_effect=fake_replace
             ), patch.object(private_state.time, "sleep"):
                 if failures < attempts:
-                    private_state._replace_with_retry(Path("a"), Path("b"), attempts=attempts, base_delay=0.0)
+                    private_state._replace_with_retry(src_path, dst_path, attempts=attempts, base_delay=0.0)
                     self.assertEqual(calls, failures + 1)
                 else:
                     with self.assertRaises(PermissionError):
-                        private_state._replace_with_retry(Path("a"), Path("b"), attempts=attempts, base_delay=0.0)
+                        private_state._replace_with_retry(src_path, dst_path, attempts=attempts, base_delay=0.0)
                     self.assertEqual(calls, attempts)
 
         _forall(trials=100, seed=18086, gen=gen, prop=prop)
