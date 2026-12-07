@@ -170,10 +170,12 @@ class ToolProfileTests(unittest.TestCase):
             srv, prev = _fresh_import_server("core")
             try:
                 registered_count = len(srv.mcp._tool_manager._tools)
-                self.assertEqual(call_count, registered_count)
+                self.assertEqual(registered_count, len(CORE_PROFILE_TOOLS))
+                # Zero eager Pydantic Tool.from_function builds during fast registration
+                self.assertEqual(call_count, 0)
                 # Calling finalize_tool_registry again performs ZERO schema rebuilds
                 tool_protocol.finalize_tool_registry(srv.mcp)
-                self.assertEqual(call_count, registered_count)
+                self.assertEqual(call_count, 0)
             finally:
                 _restore_server(prev)
 
@@ -183,9 +185,9 @@ class ToolProfileTests(unittest.TestCase):
             try:
                 registered_count = len(srv.mcp._tool_manager._tools)
                 self.assertEqual(registered_count, 460)
-                self.assertEqual(call_count, 460)
+                self.assertEqual(call_count, 0)
                 tool_protocol.finalize_tool_registry(srv.mcp)
-                self.assertEqual(call_count, 460)
+                self.assertEqual(call_count, 0)
             finally:
                 _restore_server(prev)
 

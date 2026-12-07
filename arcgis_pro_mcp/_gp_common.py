@@ -3,161 +3,166 @@
 This module intentionally avoids importing ArcPy at module load time so callers
 can inject ArcPy or fakes for unit testing outside ArcGIS Pro.
 """
-
 from __future__ import annotations
 
 import os
+import urllib.error
+import urllib.request
 from collections.abc import Collection, Mapping
+from contextlib import suppress
 from typing import Any
 
 from arcgis_pro_mcp.redaction import redact_text
 
 
 def gp_messages(result_or_arcpy: Any) -> list[str]:
-    """Extract and redact geoprocessing messages from a GP Result or arcpy module."""
     if result_or_arcpy is None:
         return []
     messages: list[str] = []
-    try:
-        if hasattr(result_or_arcpy, "messageCount") and callable(
-            getattr(result_or_arcpy, "getMessage", None)
-        ):
+    with suppress(Exception):
+        if hasattr(result_or_arcpy, 'messageCount') and callable(getattr(result_or_arcpy, 'getMessage', None)):
             for index in range(int(result_or_arcpy.messageCount)):
                 messages.append(redact_text(result_or_arcpy.getMessage(index)))
             return messages
-    except Exception:  # noqa: BLE001
-        pass
     try:
-        get_count = getattr(result_or_arcpy, "GetMessageCount", None)
-        get_message = getattr(result_or_arcpy, "GetMessage", None)
+        get_count = getattr(result_or_arcpy, 'GetMessageCount', None)
+        get_message = getattr(result_or_arcpy, 'GetMessage', None)
         if callable(get_count) and callable(get_message):
             for index in range(int(get_count())):
                 messages.append(redact_text(get_message(index)))
             return messages
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
-    for attr in ("getMessages", "GetMessages"):
+    for attr in ('getMessages', 'GetMessages'):
         getter = getattr(result_or_arcpy, attr, None)
         if callable(getter):
             try:
                 combined = str(getter())
-            except Exception:  # noqa: BLE001
-                combined = ""
+            except Exception:
+                combined = ''
             if combined:
                 messages.append(redact_text(combined))
             break
     return messages
 
-
-def required_text(
-    value: Any,
-    field_name: str,
-    *,
-    max_length: int | None = None,
-    strict_str: bool = False,
-) -> str:
-    """Validate that a text parameter is non-empty after stripping whitespace."""
-    if strict_str and not isinstance(value, str):
-        raise RuntimeError(f"{field_name} 必须为字符串")
-    cleaned = (value if isinstance(value, str) else str(value or "")).strip()
+def required_text(value: Any, field_name: str, max_length: int | None=None, *, strict_str: bool=False) -> str:
+    if strict_str and (not isinstance(value, str)):
+        raise RuntimeError(f'{field_name} 必须为字符串')
+    cleaned = (value if isinstance(value, str) else str(value or '')).strip()
     if not cleaned:
-        raise RuntimeError(f"{field_name} 不能为空")
-    if "\x00" in cleaned or (max_length is not None and len(cleaned) > max_length):
-        raise RuntimeError(f"{field_name} 无效")
+        raise RuntimeError(f'{field_name} 不能为空')
+    if '\x00' in cleaned or (max_length is not None and len(cleaned) > max_length):
+        raise RuntimeError(f'{field_name} 无效')
     return cleaned
 
-
-def validated_enum(
-    value: Any,
-    allowed: Collection[str] | Mapping[str, str],
-    field_name: str,
-) -> str:
-    """Normalize and validate an enum parameter against an allowlist or canonical map."""
-    normalized = str(value or "").strip().upper()
+def validated_enum(value: Any, allowed: Collection[str] | Mapping[str, str], field_name: str) -> str:
+    normalized = str(value or '').strip().upper()
     if isinstance(allowed, Mapping):
         if normalized not in allowed:
-            raise RuntimeError(f"{field_name} 须为 {sorted(allowed)}")
+            raise RuntimeError(f'{field_name} 须为 {sorted(allowed)}')
         return allowed[normalized]
     if normalized not in allowed:
-        raise RuntimeError(f"{field_name} 须为 {sorted(allowed)}")
+        raise RuntimeError(f'{field_name} 须为 {sorted(allowed)}')
     return normalized
 
-
-def arcpy_exists(
-    arcpy_mod: Any,
-    path: Any,
-    *,
-    require_api: bool = False,
-    missing_api_message: str = "当前 ArcPy 不支持 Exists，无法核验数据集",
-    fallback_os_exists: bool = False,
-) -> bool:
-    """Check whether a dataset or file path exists via ``arcpy.Exists``."""
-    checker = getattr(arcpy_mod, "Exists", None)
+def arcpy_exists(arcpy_mod: Any, path: Any, *, require_api: bool=False, missing_api_message: str='当前 ArcPy 不支持 Exists，无法核验数据集', fallback_os_exists: bool=False) -> bool:
+    checker = getattr(arcpy_mod, 'Exists', None)
     if callable(checker):
         try:
             if bool(checker(path)):
                 return True
-        except Exception:  # noqa: BLE001
+        except Exception:
             if not fallback_os_exists:
                 raise
     elif require_api:
         raise RuntimeError(missing_api_message)
     return fallback_os_exists and isinstance(path, str) and os.path.exists(path)
 
-
-def require_exists(
-    arcpy_mod: Any,
-    path: Any,
-    label: str = "dataset_path",
-    *,
-    require_api: bool = True,
-    missing_api_message: str = "当前 ArcPy 不支持 Exists，无法核验数据集",
-    fallback_os_exists: bool = False,
-) -> None:
-    """Raise ``RuntimeError`` when the target dataset/path does not exist."""
-    checker = getattr(arcpy_mod, "Exists", None)
+def require_exists(arcpy_mod: Any, path: Any, label: str='dataset_path', *, require_api: bool=True, missing_api_message: str='当前 ArcPy 不支持 Exists，无法核验数据集', fallback_os_exists: bool=False) -> None:
+    checker = getattr(arcpy_mod, 'Exists', None)
     if not callable(checker):
         if fallback_os_exists:
             if isinstance(path, str) and os.path.exists(path):
                 return
-            raise RuntimeError(f"{label} 不存在：{path}")
+            raise RuntimeError(f'{label} 不存在：{path}')
         if require_api:
             raise RuntimeError(missing_api_message)
         return
-    if not arcpy_exists(
-        arcpy_mod,
-        path,
-        require_api=require_api,
-        missing_api_message=missing_api_message,
-        fallback_os_exists=fallback_os_exists,
-    ):
-        raise RuntimeError(f"{label} 不存在：{path}")
+    if not arcpy_exists(arcpy_mod, path, require_api=require_api, missing_api_message=missing_api_message, fallback_os_exists=fallback_os_exists):
+        raise RuntimeError(f'{label} 不存在：{path}')
 
-
-def require_schema_lock(
-    arcpy_mod: Any,
-    path: str,
-    *,
-    require_api: bool = True,
-) -> None:
-    """Raise ``RuntimeError`` when a schema lock cannot be acquired."""
-    tester = getattr(arcpy_mod, "TestSchemaLock", None)
+def require_schema_lock(arcpy_mod: Any, path: str, *, require_api: bool=True) -> None:
+    tester = getattr(arcpy_mod, 'TestSchemaLock', None)
     if not callable(tester):
         if require_api:
-            raise RuntimeError("当前 ArcPy 不支持 TestSchemaLock，拒绝方案变更")
+            raise RuntimeError('当前 ArcPy 不支持 TestSchemaLock，拒绝方案变更')
         return
     if not bool(tester(path)):
-        raise RuntimeError(f"无法获取方案锁：{path}")
+        raise RuntimeError(f'无法获取方案锁：{path}')
 
-
-def management_tool(
-    arcpy_mod: Any,
-    name: str,
-    *,
-    prefix: str = "当前 ArcPy 不支持",
-) -> Any:
-    """Return ``arcpy.management.<name>`` or fail closed with a clear message."""
-    tool = getattr(getattr(arcpy_mod, "management", None), name, None)
+def management_tool(arcpy_mod: Any, name: str, *, prefix: str='当前 ArcPy 不支持') -> Any:
+    tool = getattr(getattr(arcpy_mod, 'management', None), name, None)
     if not callable(tool):
-        raise RuntimeError(f"{prefix} arcpy.management.{name}")
+        raise RuntimeError(f'{prefix} arcpy.management.{name}')
     return tool
+
+def gp_io(in_path: Any, out_path: str, in_label: str='in_features', out_label: str='out_feature_class') -> tuple[Any, str]:
+    from arcgis_pro_mcp.paths import (
+        require_allow_write,
+        require_gp_output_root_mandatory,
+        validate_gp_output_path,
+        validate_input_path_optional,
+    )
+    require_allow_write()
+    require_gp_output_root_mandatory()
+    return (validate_input_path_optional(in_path, in_label), validate_gp_output_path(out_path, out_label))
+
+def sql_clause(where_clause: str, *, limit: int=8000) -> str | None:
+    s = (where_clause or '').strip()
+    if len(s) > limit:
+        raise RuntimeError('SQL/where 表达式过长')
+    return s or None
+
+def pid_is_alive(pid: int) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == 'nt':
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            handle = k32.OpenProcess(4096, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == 5
+            try:
+                code = wintypes.DWORD()
+                if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return True
+                return int(code.value) == 259
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.HTTPError(req.full_url, code, f"unexpected HTTP {code} redirect", headers, fp)
+
+
+def make_loopback_no_redirect_opener() -> Any:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler())
