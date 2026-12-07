@@ -23,10 +23,13 @@ class WeightedOverlayTests(unittest.TestCase):
         }, clear=True)
         env.start()
         self.addCleanup(env.stop)
-        self.sa = SimpleNamespace(RemapValue=MagicMock(side_effect=lambda v: v), WOTable=MagicMock())
         self.native = MagicMock()
+        self.legacy_dispatcher = MagicMock()
+        self.sa = SimpleNamespace(
+            RemapValue=MagicMock(side_effect=lambda v: v), WOTable=MagicMock(), WeightedOverlay=self.native,
+        )
         self.arcpy = SimpleNamespace(
-            sa=self.sa, gp=SimpleNamespace(WeightedOverlay_sa=self.native),
+            sa=self.sa, gp=SimpleNamespace(WeightedOverlay_sa=self.legacy_dispatcher),
             ListTools=lambda: ["WeightedOverlay_sa"],
             GetParameterInfo=lambda _: [
                 SimpleNamespace(name="in_weighted_overlay_table", direction="Input", parameterType="Required"),
@@ -46,7 +49,9 @@ class WeightedOverlayTests(unittest.TestCase):
                     "in_weighted_overlay_table": self.table,
                     "out_raster": str(self.root / "output.tif"),
                 })
-                self.native.assert_called_with(str(self.sa.WOTable.return_value), str(self.root / "output.tif"))
+                self.native.assert_called_with(in_weighted_overlay_table=self.sa.WOTable.return_value)
+                self.native.return_value.save.assert_called_with(str(self.root / "output.tif"))
+        self.legacy_dispatcher.assert_not_called()
         self.sa.WOTable.assert_called_with([
             [str(self.root / "landuse.tif"), 100, "Value", [[1, 5], [2, "NODATA"], [3, "RESTRICTED"]]],
         ], [1, 9, 1])

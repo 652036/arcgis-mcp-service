@@ -60,4 +60,4 @@ def native_table(arcpy: Any, value: Any) -> Any:
         validated.append([raster, influence, field, pairs])
     if sum(row[1] for row in validated) != 100:
         raise RuntimeError('influence weights must sum to 100')
-    return str(arcpy.sa.WOTable([[path, weight, field, arcpy.sa.RemapValue(remap)] for path, weight, field, remap in validated], [low, high, step]))
+    return arcpy.sa.WOTable([[path, weight, field, arcpy.sa.RemapValue(remap)] for path, weight, field, remap in validated], [low, high, step])
