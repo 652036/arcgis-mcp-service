@@ -6,18 +6,59 @@ Chinese version: [`CHANGELOG.zh-CN.md`](./CHANGELOG.zh-CN.md)
 
 ## [Unreleased]
 
-### GIS reliability
-- Add file-mode checked clipping with versioned snapshots, explicit geometry, independent full-domain QA and immutable run IDs.
-- Fix RasterCalculator binding/save, add strict unmapped-value checks, explicit environment states, and existence-only verification labels. See [scope and limitations](docs/GIS_RELIABILITY.md).
+### Security
+- Generic GP now authorizes only an immutable reviewed manifest of exact Esri built-ins and fixed parameter contracts. Approved names dispatch through canonical ArcPy system-toolbox modules; live `ListTools` entries, `GetParameterInfo` metadata, and generated top-level aliases can no longer introduce project, user, script, model, imported, or third-party implementations. Capability responses expose the exact manifest through `generic_gp_approved_tools`.
 
+## [3.0.0] - 2026-11-30
+
+### Multiple ArcGIS Pro windows
+- Python hosts now publish independent private process/session records and automatically allocate a free loopback port when the default port is occupied. Explicit port pins remain strict.
+- Add `arcgis_pro_list_windows` and `arcgis_pro_select_window`. Existing project tools accept `CURRENT:<process_id>` with call-local routing and independent target confirmation, including concurrent requests from one MCP connection.
+- Window status, job status/cancel, change polling and detach support explicit process targets. Ambiguous, disconnected, restarted or project-switched hosts fail closed without redirecting to another window.
+- Add authenticated two-window HTTP and concurrency regression tests; retain protocol-v4 session/project checks, private ACL validation and the existing single-window interface.
+
+### GIS reliability
+- Native Weighted Overlay now accepts a root-checked JSON WOTable with validated weights, scales and value remaps through generic GP.
+- Generic GP preserves the geostatistical model-parameter XPath as an XML selector while continuing to enforce roots on input/output model files.
+- Output path preparation no longer creates filesystem directories inside geodatabases or database connection files, where they can shadow catalog datasets.
+- Topology rule removal preserves native errors and never substitutes a fixed object-class ID. Supply the exact rule identifier for the current topology.
+- Add `arcgis_pro_analysis_asset_info`, `arcgis_pro_gp_clip_raster_checked`, and `arcgis_pro_analysis_result_status` for file-mode clipping with versioned snapshots, explicit geometry, independent full-domain QA and immutable run IDs.
+- Reclassify adds `remap_mode=RANGE|VALUE` and `missing_values=DATA|NODATA|ERROR`. `ERROR` scans supported GeoTIFF inputs before execution and requires `reclass_field=Value` (case-insensitive); raster attribute fields are rejected because pixel values cannot validate their mappings.
+- Clip and ExtractByMask add scoped `environment` settings with `UNSET`, `CLEAR`, and `VALUE` states. ZonalStatisticsAsTable exposes `ignore_nodata=DATA|NODATA`.
+- Existence verification is explicitly labeled `EXISTENCE_ONLY` / `NOT_CHECKED` and does not qualify outputs for downstream analysis.
+- Validate canonical run UUIDs, required asset fields, validity policies, rectangle bounds and stored report structure before trusting them. Capability metadata reads the current checker version and required checks from the implementation.
+- Add ordinary CI tests for checked-raster contracts, version invalidation, run reuse, remap validation, clipping geometry and NoData policies. These tests require neither ArcPy nor GDAL; native integration tests remain opt-in. See [scope and limitations](docs/GIS_RELIABILITY.md).
+
+### Breaking changes
+- `arcgis_pro_gp_raster_calculator` now requires explicit `input_rasters` bindings for raster expressions. Migrate an expression such as `Raster("C:/allowed/input.tif") * 2` or a quoted layer name to `expression="x * 2"` with `input_rasters={"x": "C:/allowed/input.tif"}` (use an absolute path under your configured roots).
+- Expressions use the restricted calculator grammar; arbitrary Python, embedded filesystem reads and automatic path guessing are rejected. The wrapper calls `arcpy.ia.RasterCalculator(rasters, input_names, expression)` and saves its returned raster without retrying another signature.
+- Explicitly supplied empty or malformed checked-clip `validity` policies are rejected. Omit `validity` to use the default raw value space, or provide `{"value_space": "RAW"}` / `{"value_space": "PHYSICAL"}` with any declared limits.
 
 ### Changed
+- Native file-based GP now defaults to `arcgis_pro_gp_run_tool`. Generic GP is enabled when `ARCGIS_PRO_MCP_ENABLE_GENERIC_GP` is unset and no longer requires a deployment tool allowlist; `ARCGIS_PRO_MCP_GENERIC_GP_ALLOWLIST` is ignored. Remove a previous explicit `0` or change it to `1` to enable existing client configurations. Native `module.Tool` and `Tool_toolbox` names resolve through the live ArcPy GP catalog. Base write permission, output roots, new-output checks and prohibited operation checks still apply; CURRENT/SDK and checked quality workflows retain their dedicated contracts. Capability responses expose `generic_gp_allowlist_required=false` and `preferred_gp_execution=native_generic`; the legacy `generic_gp_allowlist` field remains an empty list for compatibility.
 - Ordinary project, map, and data writes are now enabled when
   `ARCGIS_PRO_MCP_ALLOW_WRITE` is unset. Set it to `0`, `false`, `no`, or `off`
   for a read-only deployment. Destructive, CIM, enterprise, publishing, and SDK
   edit gates remain disabled by default.
+- Added `ARCGIS_PRO_MCP_TOOL_PROFILE` to control startup tool registration: defaults to `full` (460 tools, ~492 KB `tools/list`), supports `core` (60 high-leverage tools, ~52 KB) and comma-separated domain combinations/aliases (such as `core,editing,raster`), and fails closed on invalid tokens. `arcgis_pro_environment_info` and `arcgis_pro_server_capabilities` now report `tool_profile`, `available_tool_profiles`, and `registered_tool_count`.
+- Split `arcgis_pro_mcp/server.py` into 10 domain modules under `arcgis_pro_mcp/tools/` while keeping `server.py` as a backwards-compatible facade and registration orchestrator. Eliminated double Pydantic schema rebuilds at cold start, eliminated duplicate full-tree redaction and triple JSON serialization on MCP calls, extracted shared redacted helpers into `arcgis_pro_mcp/_gp_common.py`, and added thread-safe bounded LRU/TTL limits for `_PROJECT_CACHE`, `session_refs`, and SDK `_SESSIONS`.
+- Added Python 3.13 to the CI matrix and enabled Ruff linting for `*.pyt` files (`extend-include = ["*.pyt"]`).
+- Added `compact=True` (and `include_tool_list` / `include_tool_policy`) to `arcgis_pro_server_capabilities` for lightweight policy-and-count discovery, added `ARCGIS_PRO_MCP_HOST_STATE_DIR` for explicit private window-host state directories and `ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT` for opt-in `CURRENT` root-bypass when `ARCGIS_PRO_MCP_PROJECT_ROOTS` is set, and enabled controlled in-place `arcgis_pro_add_global_ids(confirm=True)` on local FileGDB datasets under `ARCGIS_PRO_MCP_GP_OUTPUT_ROOT`.
+
+### Security
+- Hardened `paths.py` to reject semicolons (`;`), ASCII control characters, NTFS alternate data streams, Windows device prefixes, unrooted UNC paths, and GP writes inside `.sde`/`.ags` containers; enforced `validate_output_name` and final target validation in `gp_convert.py`; expanded sensitive parameter keys and output container aliases in `gp_generic.py`.
+- Hardened `publishing.py` to inspect `.sddraft` XML and `.sd` archives (rejecting XXE/oversized manifests) and pass explicit override/sharing flags to `UploadServiceDefinition`, preventing prebuilt artifacts from bypassing public-sharing or overwrite gates; extended inline URL credential detection to scan free text.
+- Extended prefixed credential key redaction across `redaction.py` and C# `SecretRedactor.cs`; hardened Windows DACL ACE verification, `lstat`/`fstat` TOCTOU checks, randomized `.tmp` writes, and bounded `os.replace` retries in `private_state.py`, and enforced `private_state` ACL/reparse-point validation in `sdk_bridge.py`.
+- Additional security hardening across window routing, filesystem boundaries, GP/editing, and redaction: kept disconnected default window selections pinned fail-closed without silent fallback; replaced default HTTP openers with no-3xx-redirect openers for loopback bridges; added private TOCTOU-safe staging and strict ZIP/manifest validation for `.sd` archives in `publishing.py`; enforced post-`realpath` `.sde`/`.ags` checks, Win32 trailing-dot/space rejection, and canonical path returns in `paths.py`; tightened `gp_generic.py` Input/Output direction and container validation; hardened `editing.py` with OID-set locking and self-expiring confirmation tokens; added eviction cleanup in `session_refs.py`; and extended `redaction.py` / `SecretRedactor.cs` for escaped quotes, URL-encoded keys, and `cookie` headers.
 
 ### Fixed
+- Raster, layout, editing, and discovery reliability fixes: handle integer GeoTIFF `.tif.vat.dbf` attribute tables and checked-clip boundary-tie QA in `raster_checked.py` / `raster_runtime.py`; validate `create_layout` page-unit bounds and layer capability checks before mutation; add a fast metadata path for `raster_info` and fast read-only discovery for `sdk_bridge_status`; pre-validate project paths before importing `arcpy` in `_open_project`; upgrade the Arcade validator to a full lexical scanner; and add geometry preflight and truncation metadata in `da_read.py` / `live_analysis.py`.
+- Multi-window reliability and catalog sync: clear `_SELECTED_WINDOW` on host restart or detach so `host_status` recovers cleanly without deadlocking, enforce `ARCGIS_PRO_MCP_HOST_PORT` exact pinning across discovery/selection, bypass system/env HTTP proxies for loopback window traffic, prune dead-PID stale state files with concurrent probing, replace 100ms `/events` polling in `pro_host.py` with `threading.Condition`, align `arcgis_pro_server_capabilities` (`tools_require_allow_write` / `tools_require_window`) with `tool_protocol.py`, and add the 16 missing registered GP tools to `gp_allowlist.list_registered_gp_tools()`.
+- Runtime correctness and hot-path fixes: close `SearchCursor` via context manager before `da_write.delete_selected`, add single-use nonce replay protection and lock-safe `startOperation()` cleanup in `editing.py`, verify `RelationshipClass` `dataType` before deletion, fix 4 wrong ArcPy module names and truncate oversized cells/geometries in `live_analysis.py`, avoid duplicate `ListFields` queries in `da_read.py`, validate raster scale/offset before pixel scans in `gp_raster.py`, and explicitly configure GDAL/OSR exception mode in `raster_checked.py`.
+- The standalone MCP server now reserves separate UTF-8 protocol pipes and routes native stdout diagnostics to stderr. ArcPy's local-code-page messages, Win32 stdout writes, and scripts closing Python stdin no longer corrupt the JSON-RPC stream.
+- Native GP dispatch now resolves registered Spatial/Image Analyst tools through `arcpy.gp` when a top-level ArcPy alias is absent, using native parameter order and preserving optional gaps. Unknown keyword parameters are rejected before execution.
+- Generic GP now uses native parameter direction metadata for path validation and output discovery, allowing inputs such as `clip_features`, `erase_features`, `target_features`, and `near_features` without weakening configured roots.
+- Raw native RasterCalculator remains outside generic GP's code-execution boundary; use the dedicated calculator with explicit raster bindings and validated expressions.
 - The ArcGIS Pro toolbox bootstrap now discovers a checkout-local
   `.arcgis-pro-mcp-deps` FastMCP installation and reports a valid
   `python.exe -m pip --target` recovery command instead of the invalid
@@ -159,6 +200,9 @@ Chinese version: [`CHANGELOG.zh-CN.md`](./CHANGELOG.zh-CN.md)
   `arcgis_pro_gp_table_to_table`. It now routes through a dedicated
   `run_import_csv_to_table` that validates the input is a delimited text file
   (`.csv`/`.txt`/`.tab`) and uses the clearer `in_csv` parameter name.
+- Fixed `arcgis_pro_gp_eliminate` so its parameters now correctly reflect the underlying `EliminatePolygonPart` GP. The previous `selection_type=LENGTH/AREA` was incompatible with the tool and would fail at runtime.
+- Fixed `arcgis_pro_zoom_to_selection` to actually honor `layer_name`. It now sets the map frame extent to the specified layer's (selection) extent instead of zooming to all layers.
+- Replaced every remaining `Invalid arguments` placeholder in server-side validation sites (selection / placement / overlap / join enums and map frame / layout element / legend / text element lookups) with messages that include the offending value and a list of valid choices or available candidates.
 
 ### Changed
 - Clarified and aligned gate metadata so enterprise-write permission protects
@@ -180,11 +224,6 @@ Chinese version: [`CHANGELOG.zh-CN.md`](./CHANGELOG.zh-CN.md)
 - `arcgis_pro_gp_eliminate` parameters renamed: `selection_type` removed; new parameters are `condition` (`AREA`/`PERCENT`/`AREA_OR_PERCENT`), `part_area`, `part_area_percent`, `part_option`.
 - `arcgis_pro_da_update_features` no longer accepts the unused `field_name` argument; clients should drop it from existing calls.
 - `da_write.insert_features` no longer accepts the unused `include_geometry_wkt` argument; geometry insertion has always been driven by including `SHAPE@WKT` in `fields`.
-
-### Fixed
-- Fixed `arcgis_pro_gp_eliminate` so its parameters now correctly reflect the underlying `EliminatePolygonPart` GP. The previous `selection_type=LENGTH/AREA` was incompatible with the tool and would fail at runtime.
-- Fixed `arcgis_pro_zoom_to_selection` to actually honor `layer_name`. It now sets the map frame extent to the specified layer's (selection) extent instead of zooming to all layers.
-- Replaced every remaining `Invalid arguments` placeholder in server-side validation sites (selection / placement / overlap / join enums and map frame / layout element / legend / text element lookups) with messages that include the offending value and a list of valid choices or available candidates.
 
 ### Removed
 - Removed the dead server-side `_query_rows`, `_sanitize_order_by`, `_MAX_QUERY_WHERE`, and `_MAX_QUERY_CELL` helpers superseded in 1.0.1 by the shared `da_read.query_rows` implementation.

@@ -20,13 +20,13 @@ The tool result is structured JSON. Check explicit outcome, verification, counts
 
 ### Python CURRENT Host
 
-- Attach/status: `arcgis_pro_window_status`, `arcgis_pro_detach_window`
+- Attach/discovery/status: `arcgis_pro_list_windows`, `arcgis_pro_select_window`, `arcgis_pro_window_status`, `arcgis_pro_detach_window`
 - Active state: `arcgis_pro_active_view_info`
 - View focus: `arcgis_pro_open_map_view`, `arcgis_pro_open_layout_view`, `arcgis_pro_open_report_view`, `arcgis_pro_close_views`. The close tool rejects closing the currently active view category because doing so can terminate the foreground `CURRENT` host; focus a different view category first.
 - Camera/redraw: `arcgis_pro_set_active_view_extent`, `arcgis_pro_zoom_active_view_to_layer`, `arcgis_pro_zoom_active_view_to_all_layers`, `arcgis_pro_refresh_layer`
 - Bounded jobs/change wait: `arcgis_pro_window_job_submit`, `arcgis_pro_window_job_status`, `arcgis_pro_window_job_cancel`, `arcgis_pro_window_wait_for_change`
 
-Pass the exact token `aprx_path="CURRENT"`. Only tools with an `aprx_path` parameter can be forwarded.
+Pass the exact token `aprx_path="CURRENT"` for the confirmed default window, or `aprx_path="CURRENT:<process_id>"` for a separately confirmed Pro process. Only tools with an `aprx_path` parameter can be forwarded.
 
 ### Native SDK Bridge
 
@@ -100,9 +100,11 @@ Verify the required extension, every input, the GP output root, output nonexiste
 
 ## Spatial Analysis And Modeling
 
-Named vector/table GP covers overlay, proximity, dissolve/merge, spatial join, statistics/frequency, conversion, field calculation, geometry repair/checking, sampling and tessellation. Prefer these wrappers over generic GP.
+Vector/table GP covers overlay, proximity, dissolve/merge, spatial join, statistics/frequency, conversion, field calculation, geometry repair/checking, sampling and tessellation. Prefer native generic GP when its new-output contract applies; use dedicated wrappers when extra semantics or in-place operations require them.
 
-The standalone generic runner is creation-only: it requires WRITE, explicit generic-GP enablement, an exact allowlist entry, a configured GP output root, and at least one complete `out_*` path. It rejects workspace/name output pairs, existing targets, no-output/in-place operations, destructive tools, and code-execution tools, and enforces `overwriteOutput=False`. The `CURRENT` map-analysis entry has the same complete-new-output/root rule plus a closed tool list; it cannot be used to run Calculate Field, Calculate Geometry Attributes, or Repair Geometry.
+Prefer the standalone generic runner for supported native file-based GP. It is enabled by default with no deployment tool allowlist, but accepts only the immutable reviewed built-in manifest reported by `generic_gp_approved_tools`: Copy Features, Buffer, Clip, Intersect, Abs, Weighted Overlay, and GA Set Model Parameter. Pass a manifest native name (`analysis.Buffer` or `Buffer_analysis`) and native keyword parameters. Live catalog script/model entries do not extend this list. It is creation-only: WRITE, a configured GP output root, and at least one complete `out_*` path are required. It rejects workspace/name output pairs, existing targets, no-output/in-place operations, destructive tools, and code-execution tools, and enforces `overwriteOutput=False`. Set `ARCGIS_PRO_MCP_ENABLE_GENERIC_GP=0` to disable it. The `CURRENT` map-analysis entry has the same complete-new-output/root rule plus a closed tool list; it cannot be used to run Calculate Field, Calculate Geometry Attributes, or Repair Geometry. Use dedicated wrappers for these operations and for checked quality workflows or project/window context.
+
+The generic adapter uses immutable reviewed parameter direction/datatype contracts to validate inputs and discover outputs, including names such as `clip_features`. Approved Spatial Analyst functions return raster objects that are saved only to the already validated manifest output parameter. Arbitrary Python attributes, live catalog metadata, and generated toolbox aliases are not executable GP tools.
 
 Spatial statistics and models include hot spots, cluster/outlier, Global Moran, nearest neighbor, Ripley's K, center/directional distribution, OLS/GWR/forest models, plus:
 
@@ -178,4 +180,4 @@ No tool authorizes arbitrary Python/.NET execution, arbitrary Ribbon/dialog clic
 
 ## Checked raster clipping
 
-New file-mode tools: `arcgis_pro_analysis_asset_info`, `arcgis_pro_gp_clip_raster_checked`, and `arcgis_pro_analysis_result_status`. See [analysis-validation.md](analysis-validation.md) for roles, supported formats, run IDs and quality gates. Legacy calculator requires explicit raster bindings; reclassify supports missing_values=ERROR and remap_mode=VALUE.
+New file-mode tools: `arcgis_pro_analysis_asset_info`, `arcgis_pro_gp_clip_raster_checked`, and `arcgis_pro_analysis_result_status`. See [analysis-validation.md](analysis-validation.md) for roles, supported formats, run IDs and quality gates. Legacy calculator requires explicit raster bindings; reclassify supports missing_values=ERROR (Value field only) and remap_mode=VALUE.

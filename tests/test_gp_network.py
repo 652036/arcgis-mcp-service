@@ -19,19 +19,21 @@ class NetworkGeoprocessingTests(unittest.TestCase):
                 AddLocations=add_locations,
             )
         )
-        with tempfile.TemporaryDirectory() as root, patch.dict(
-            os.environ,
-            {
-                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
-                "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
-            },
-            clear=True,
-        ):
-            input_table = Path(root, "stops.shp")
-            input_table.touch()
-            gp_network.run_add_locations(
-                arcpy, "RouteLayer", "Stops", str(input_table)
-            )
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = os.path.realpath(raw_root)
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                    "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                },
+                clear=True,
+            ):
+                input_table = Path(root, "stops.shp")
+                input_table.touch()
+                gp_network.run_add_locations(
+                    arcpy, "RouteLayer", "Stops", str(input_table)
+                )
 
         add_locations.assert_called_once_with(
             "RouteLayer", "停靠点", os.path.normpath(str(input_table))

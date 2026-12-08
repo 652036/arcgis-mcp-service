@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import json
+import math
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from arcgis_pro_mcp import cartography
+from arcgis_pro_mcp import cartography, server, tool_protocol
 
 
 class FakeSpatialReference:
@@ -494,6 +497,330 @@ class CartographyTests(unittest.TestCase):
         changed = cartography.update_table_properties(table, new_name="Residents", definition_query="")
         self.assertEqual(changed["name"], "Residents")
         self.assertEqual(changed["definition_query"], "")
+
+
+class CreateLayoutAndLabelToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.env = patch.dict(
+            os.environ,
+            {"ARCGIS_PRO_MCP_ALLOW_WRITE": "1"},
+            clear=False,
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _make_layout_project(self):
+        captured: dict[str, object] = {}
+
+        class _FakeArcpy:
+            @staticmethod
+            def Point(x: float, y: float):
+                return (x, y)
+
+            @staticmethod
+            def Array(points):
+                return list(points)
+
+            @staticmethod
+            def Polygon(array):
+                return list(array)
+
+        class _CreatedLayout:
+            def __init__(self, width: float, height: float, units: str) -> None:
+                self.name = ""
+                self.URI = "layout://created"
+                self.width = width
+                self.height = height
+                self.units = units
+
+            def createMapFrame(self, polygon, target_map, frame_name):
+                captured["polygon"] = polygon
+                captured["target_map"] = target_map
+                captured["frame_name"] = frame_name
+                return SimpleNamespace(name=frame_name)
+
+        class _Project:
+            def __init__(self) -> None:
+                self._layouts = []
+                self._maps = [SimpleNamespace(name="Map", URI="map://1")]
+
+            def createLayout(self, width: float, height: float, units: str):
+                captured["create_layout_args"] = (width, height, units)
+                lyt = _CreatedLayout(width, height, units)
+                self._layouts.append(lyt)
+                return lyt
+
+            def listLayouts(self):
+                return list(self._layouts)
+
+            def listMaps(self):
+                return list(self._maps)
+
+            def deleteItem(self, item):
+                if item in self._layouts:
+                    self._layouts.remove(item)
+
+        return _FakeArcpy(), _Project(), captured
+
+    def test_create_layout_a4_millimeter_not_clamped_and_uses_mm_margin(self) -> None:
+        arcpy_stub, project, captured = self._make_layout_project()
+        with patch.object(server, "_open_project", return_value=(arcpy_stub, project, "demo.aprx")):
+            raw = server.arcgis_pro_create_layout(
+                "demo.aprx",
+                "A4 Landscape",
+                page_width=297.0,
+                page_height=210.0,
+                page_units="millimeter",
+            )
+        payload = json.loads(raw)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["page_width"], 297.0)
+        self.assertEqual(payload["page_height"], 210.0)
+        self.assertEqual(payload["page_units"], "MILLIMETER")
+        self.assertAlmostEqual(payload["mapframe_margin"], 12.7)
+        self.assertEqual(captured["create_layout_args"], (297.0, 210.0, "MILLIMETER"))
+        polygon = captured["polygon"]
+        assert isinstance(polygon, list)
+        self.assertAlmostEqual(polygon[0][0], 12.7)
+        self.assertAlmostEqual(polygon[1][0], 297.0 - 12.7)
+        self.assertAlmostEqual(polygon[2][1], 210.0 - 12.7)
+
+    def test_create_layout_unit_physical_maximums_and_rejections(self) -> None:
+        unit_specs = [
+            ("INCH", 200.0, 0.5),
+            ("CENTIMETER", 508.0, 1.27),
+            ("MILLIMETER", 5080.0, 12.7),
+            ("POINT", 14400.0, 36.0),
+        ]
+        for unit, max_dim, expected_margin in unit_specs:
+            arcpy_stub, project, _ = self._make_layout_project()
+            with patch.object(server, "_open_project", return_value=(arcpy_stub, project, "demo.aprx")):
+                payload = json.loads(
+                    server.arcgis_pro_create_layout(
+                        "demo.aprx",
+                        f"Max-{unit}",
+                        page_width=max_dim,
+                        page_height=max_dim,
+                        page_units=unit.lower(),
+                    )
+                )
+            self.assertEqual(payload["page_width"], max_dim)
+            self.assertEqual(payload["page_units"], unit)
+            self.assertAlmostEqual(payload["mapframe_margin"], expected_margin)
+
+            with self.assertRaisesRegex(RuntimeError, "超出单位"):
+                server.arcgis_pro_create_layout(
+                    "demo.aprx",
+                    f"Over-{unit}",
+                    page_width=max_dim + 0.1,
+                    page_height=10.0,
+                    page_units=unit,
+                )
+
+    def test_create_layout_rejects_invalid_units_and_non_finite_or_non_positive_dims(self) -> None:
+        for bad_unit in ("PIXEL", "", "   "):
+            with self.assertRaisesRegex(RuntimeError, "page_units"):
+                server.arcgis_pro_create_layout("demo.aprx", "L", 11.0, 8.5, bad_unit)
+        for bad_dim in (0.0, -5.0, float("nan"), float("inf"), float("-inf"), True):
+            with self.assertRaises(RuntimeError):
+                server.arcgis_pro_create_layout("demo.aprx", "L", bad_dim, 8.5, "INCH")
+            with self.assertRaises(RuntimeError):
+                server.arcgis_pro_create_layout("demo.aprx", "L", 11.0, bad_dim, "INCH")
+
+    def test_create_layout_caps_margin_for_small_pages_keeping_positive_drawable_area(self) -> None:
+        arcpy_stub, project, captured = self._make_layout_project()
+        with patch.object(server, "_open_project", return_value=(arcpy_stub, project, "demo.aprx")):
+            payload = json.loads(
+                server.arcgis_pro_create_layout(
+                    "demo.aprx",
+                    "TinyMM",
+                    page_width=10.0,
+                    page_height=8.0,
+                    page_units="MILLIMETER",
+                )
+            )
+        margin = payload["mapframe_margin"]
+        self.assertAlmostEqual(margin, 0.8)
+        self.assertGreater(payload["page_width"] - 2 * margin, 0.0)
+        self.assertGreater(payload["page_height"] - 2 * margin, 0.0)
+        polygon = captured["polygon"]
+        assert isinstance(polygon, list)
+        self.assertGreater(polygon[1][0], polygon[0][0])
+        self.assertGreater(polygon[2][1], polygon[0][1])
+
+    def test_schema_hints_document_page_units_and_element_type_enums(self) -> None:
+        layout_info = tool_protocol.registered_tool_info(server.mcp, "arcgis_pro_create_layout")["tools"][0]
+        unit_desc = layout_info["input_schema"]["properties"]["page_units"]["description"]
+        for unit in ("INCH", "CENTIMETER", "MILLIMETER", "POINT"):
+            self.assertIn(unit, unit_desc)
+
+        upsert_info = tool_protocol.registered_tool_info(
+            server.mcp, "arcgis_pro_layout_upsert_element"
+        )["tools"][0]
+        elem_desc = upsert_info["input_schema"]["properties"]["element_type"]["description"]
+        for kind in ("TEXT", "PICTURE", "MAP_FRAME", "LEGEND", "NORTH_ARROW", "SCALE_BAR", "TABLE_FRAME"):
+            self.assertIn(kind, elem_desc)
+
+    def test_list_label_classes_handles_group_raster_broken_and_empty_arcpy_errors(self) -> None:
+        class _Layer:
+            def __init__(
+                self,
+                name: str,
+                *,
+                is_group: bool = False,
+                is_raster: bool = False,
+                is_feature: bool = False,
+                is_broken: bool = False,
+                supports_labels: bool = True,
+                classes=None,
+                raise_exc: Exception | None = None,
+            ) -> None:
+                self.name = name
+                self.longName = name
+                self.URI = f"layer://{name}"
+                self.isGroupLayer = is_group
+                self.isRasterLayer = is_raster
+                self.isFeatureLayer = is_feature
+                self.isBroken = is_broken
+                self._supports_labels = supports_labels
+                self._classes = list(classes or [])
+                self._raise_exc = raise_exc
+
+            def supports(self, cap: str) -> bool:
+                if cap == "SHOWLABELS":
+                    return self._supports_labels
+                raise ValueError(f"Invalid value for layer_property: {cap!r}")
+
+            def listLabelClasses(self):
+                if self._raise_exc is not None:
+                    raise self._raise_exc
+                return list(self._classes)
+
+        group_lyr = _Layer("资料组", is_group=True, supports_labels=False, raise_exc=RuntimeError(""))
+        raster_lyr = _Layer("示例栅格", is_raster=True, supports_labels=False, raise_exc=RuntimeError(""))
+        feature_lyr = _Layer(
+            "道路",
+            is_feature=True,
+            supports_labels=True,
+            classes=[FakeLabelClass("Default", "$feature.NAME")],
+        )
+        empty_feature_lyr = _Layer("空标注要素", is_feature=True, supports_labels=True, classes=[])
+        broken_lyr = _Layer("损坏要素", is_feature=True, is_broken=True, raise_exc=RuntimeError(""))
+        err_lyr = _Layer("异常要素", is_feature=True, is_broken=False, raise_exc=RuntimeError(""))
+
+        fake_map = SimpleNamespace(
+            name="Map",
+            URI="map://1",
+            listLayers=lambda: [group_lyr, raster_lyr, feature_lyr, empty_feature_lyr, broken_lyr, err_lyr],
+        )
+        fake_project = SimpleNamespace(listMaps=lambda: [fake_map])
+
+        with patch.object(server, "_open_project", return_value=(None, fake_project, "demo.aprx")):
+            grp = json.loads(server.arcgis_pro_list_label_classes("demo.aprx", "Map", "资料组"))
+            self.assertFalse(grp["supported"])
+            self.assertEqual(grp["status"], "unsupported")
+            self.assertEqual(grp["label_classes"], [])
+            self.assertIn("组图层", grp["reason"])
+
+            rst = json.loads(server.arcgis_pro_list_label_classes("demo.aprx", "Map", "示例栅格"))
+            self.assertFalse(rst["supported"])
+            self.assertEqual(rst["status"], "unsupported")
+            self.assertEqual(rst["label_classes"], [])
+            self.assertIn("栅格图层", rst["reason"])
+
+            feat = json.loads(server.arcgis_pro_list_label_classes("demo.aprx", "Map", "道路"))
+            self.assertTrue(feat["supported"])
+            self.assertEqual(feat["status"], "ok")
+            self.assertEqual(feat["count"], 1)
+
+            empty = json.loads(server.arcgis_pro_list_label_classes("demo.aprx", "Map", "空标注要素"))
+            self.assertTrue(empty["supported"])
+            self.assertEqual(empty["status"], "empty")
+            self.assertEqual(empty["label_classes"], [])
+
+            broken = json.loads(server.arcgis_pro_list_label_classes("demo.aprx", "Map", "损坏要素"))
+            self.assertFalse(broken["ok"])
+            self.assertEqual(broken["status"], "broken_source")
+            self.assertIn("RuntimeError", broken["reason"])
+
+            err = json.loads(server.arcgis_pro_list_label_classes("demo.aprx", "Map", "异常要素"))
+            self.assertFalse(err["ok"])
+            self.assertEqual(err["status"], "inspection_error")
+            self.assertIn("RuntimeError", err["reason"])
+            self.assertTrue(math.isfinite(err["count"]))
+
+    def test_list_label_classes_arcpy36_showlabels_and_labelclasses_valueerror(self) -> None:
+        """ArcGIS Pro 3.6 Layer.supports('LABELCLASSES') raises ValueError while 'SHOWLABELS' is valid."""
+
+        class _ArcPy36Layer:
+            def __init__(
+                self,
+                name: str,
+                *,
+                is_raster: bool = False,
+                is_feature: bool = False,
+                showlabels: bool = False,
+                classes=None,
+            ) -> None:
+                self.name = name
+                self.longName = name
+                self.URI = f"layer://{name}"
+                self.isGroupLayer = False
+                self.isRasterLayer = is_raster
+                self.isFeatureLayer = is_feature
+                self.isBroken = False
+                self._showlabels = showlabels
+                self._classes = list(classes or [])
+
+            def supports(self, cap: str) -> bool:
+                if cap == "SHOWLABELS":
+                    return self._showlabels
+                if cap == "LABELCLASSES":
+                    raise ValueError(
+                        "Invalid value for layer_property: 'LABELCLASSES' (choices are: ['SHOWLABELS', 'SYMBOLOGY'])"
+                    )
+                raise ValueError(f"Invalid value for layer_property: {cap!r}")
+
+            def listLabelClasses(self):
+                if not self._showlabels:
+                    raise RuntimeError("")
+                return list(self._classes)
+
+        raster_lyr = _ArcPy36Layer("示例栅格", is_raster=True, showlabels=False)
+        non_raster_unsupported = _ArcPy36Layer("底图图层", is_raster=False, showlabels=False)
+        feature_lyr = _ArcPy36Layer(
+            "道路",
+            is_feature=True,
+            showlabels=True,
+            classes=[FakeLabelClass("Default", "$feature.NAME")],
+        )
+
+        fake_map = SimpleNamespace(
+            name="地图",
+            URI="map://1",
+            listLayers=lambda: [raster_lyr, non_raster_unsupported, feature_lyr],
+        )
+        fake_project = SimpleNamespace(listMaps=lambda: [fake_map])
+
+        with patch.object(server, "_open_project", return_value=(None, fake_project, "demo.aprx")):
+            rst = json.loads(server.arcgis_pro_list_label_classes("demo.aprx", "地图", "示例栅格"))
+            self.assertTrue(rst["ok"])
+            self.assertFalse(rst["supported"])
+            self.assertEqual(rst["status"], "unsupported")
+            self.assertEqual(rst["label_classes"], [])
+            self.assertIn("栅格图层", rst["reason"])
+
+            other = json.loads(server.arcgis_pro_list_label_classes("demo.aprx", "地图", "底图图层"))
+            self.assertTrue(other["ok"])
+            self.assertFalse(other["supported"])
+            self.assertEqual(other["status"], "unsupported")
+            self.assertEqual(other["label_classes"], [])
+
+            feat = json.loads(server.arcgis_pro_list_label_classes("demo.aprx", "地图", "道路"))
+            self.assertTrue(feat["ok"])
+            self.assertTrue(feat["supported"])
+            self.assertEqual(feat["status"], "ok")
+            self.assertEqual(feat["count"], 1)
 
 
 if __name__ == "__main__":

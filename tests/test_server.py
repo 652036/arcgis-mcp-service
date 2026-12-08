@@ -58,7 +58,7 @@ class ServerToolTests(unittest.TestCase):
         self.assertIs(first[1], opened_project)
         self.assertIs(second[1], opened_project)
         self.assertEqual(first[2], second[2])
-        arcgis_project.assert_called_once_with(os.path.normpath(str(project_path)))
+        arcgis_project.assert_called_once_with(os.path.realpath(str(project_path)))
 
     def test_open_project_current_is_not_cached(self) -> None:
         first_project = SimpleNamespace(filePath=r"C:\work\a.aprx")
@@ -632,6 +632,62 @@ class ServerToolTests(unittest.TestCase):
         self.assertIn("arcgis_pro_active_view_info", payload["tools_read_only"])
         self.assertIn("arcgis_pro_set_active_view_extent", payload["tools_require_allow_write"])
         self.assertIn("arcgis_pro_refresh_layer", payload["tools_require_window"])
+        self.assertIn("arcgis_pro_select_window", payload["tools_require_window"])
+        self.assertIn("arcgis_pro_detach_window", payload["tools_require_window"])
+        self.assertNotIn("arcgis_pro_window_status", payload["tools_require_window"])
+        self.assertNotIn("arcgis_pro_list_windows", payload["tools_require_window"])
+
+        no_write_gate_tools = (
+            "arcgis_pro_select_window",
+            "arcgis_pro_sdk_acquire_project_lease",
+            "arcgis_pro_sdk_renew_project_lease",
+            "arcgis_pro_sdk_release_project_lease",
+            "arcgis_pro_window_job_submit",
+            "arcgis_pro_window_job_cancel",
+            "arcgis_pro_export_attribute_rules",
+            "arcgis_pro_export_contingent_values",
+        )
+        for name in no_write_gate_tools:
+            self.assertNotIn(name, payload["tools_require_allow_write"])
+
+        policy_catalog = payload["tool_policy"]
+        expected_write = {
+            name
+            for name, policy in policy_catalog.items()
+            if "ARCGIS_PRO_MCP_ALLOW_WRITE"
+            in (set(policy["gates"]) | {item["gate"] for item in policy.get("conditional_gates", [])})
+        }
+        expected_window = {
+            name
+            for name, policy in policy_catalog.items()
+            if policy["requires_current"]
+        }
+        self.assertEqual(set(payload["tools_require_allow_write"]), expected_write)
+        self.assertEqual(set(payload["tools_require_window"]), expected_window)
+
+    def test_capabilities_follow_checker_version_and_required_checks(self) -> None:
+        with patch.object(server, "_window_status_fields", return_value={}), patch.object(
+            server.analysis_quality, "CHECKER_VERSION", "test-version"
+        ), patch.object(server.raster_checked, "_REQUIRED", {"new-check", "existing-check"}):
+            payload = json.loads(server.arcgis_pro_server_capabilities())
+        quality = payload["analysis_quality"]
+        self.assertEqual(quality["checker_version"], "test-version")
+        self.assertEqual(quality["required_checks"], ["existing-check", "new-check"])
+
+    def test_capabilities_prefer_native_gp_without_deployment_allowlist(self) -> None:
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            server, "_window_status_fields", return_value={}
+        ), patch.object(server, "_arcpy", return_value=SimpleNamespace()):
+            capabilities = json.loads(server.arcgis_pro_server_capabilities())
+            environment = json.loads(server.arcgis_pro_environment_info())
+        for payload in (capabilities, environment):
+            self.assertTrue(payload["generic_gp_enabled"])
+            self.assertFalse(payload["generic_gp_allowlist_required"])
+            self.assertEqual(payload["generic_gp_allowlist"], [])
+            self.assertTrue(payload["generic_gp_manifest_required"])
+            self.assertIn("Buffer_analysis", payload["generic_gp_approved_tools"])
+            self.assertIn("CopyFeatures_management", payload["generic_gp_approved_tools"])
+            self.assertEqual(payload["preferred_gp_execution"], "native_generic")
 
     def test_open_map_view_can_focus_it_after_closing_views(self) -> None:
         target_map = SimpleNamespace(name="Target", openView=MagicMock())
@@ -891,3 +947,193 @@ class ServerToolTests(unittest.TestCase):
                 )
             self.assertEqual(existing.read_bytes(), b"keep")
         fake_arcpy.management.CreateDatabaseConnection.assert_not_called()
+
+    def test_da_delete_selected_closes_search_cursor_before_update_cursor(self) -> None:
+        events: list[str] = []
+
+        class TrackingCursor:
+            def __enter__(self):
+                events.append("search_enter")
+                return iter([(1,), (2,)])
+
+            def __exit__(self, *args: object) -> bool:
+                events.append("search_exit")
+                return False
+
+        def fake_delete_selected(arcpy_mod, dataset_path, where_clause, max_rows_deleted):
+            del arcpy_mod, dataset_path, where_clause, max_rows_deleted
+            events.append("delete_selected")
+            return 2, False
+
+        fake_arcpy = SimpleNamespace(
+            da=SimpleNamespace(SearchCursor=MagicMock(return_value=TrackingCursor()))
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                "ARCGIS_PRO_MCP_ALLOW_DESTRUCTIVE": "1",
+            },
+            clear=True,
+        ), patch.object(server, "_arcpy", return_value=fake_arcpy), patch.object(
+            server,
+            "validate_input_path_optional",
+            return_value=r"C:\data\roads.gdb\roads",
+        ), patch.object(server.da_write, "delete_selected", side_effect=fake_delete_selected):
+            payload = json.loads(
+                server.arcgis_pro_da_delete_selected(
+                    r"C:\data\roads.gdb\roads",
+                    "OBJECTID > 0",
+                    max_rows_deleted=10,
+                    expected_count=2,
+                )
+            )
+
+        self.assertEqual(events, ["search_enter", "search_exit", "delete_selected"])
+        self.assertEqual(payload["rows_deleted"], 2)
+
+    def test_open_project_validates_path_before_importing_arcpy(self) -> None:
+        with tempfile.TemporaryDirectory() as allowed_root, patch.dict(
+            os.environ,
+            {"ARCGIS_PRO_MCP_PROJECT_ROOTS": allowed_root},
+            clear=True,
+        ), patch.object(server, "_arcpy") as mock_arcpy:
+            for bad_path in (
+                r"C:\outside\forbidden.aprx",
+                r"\\server\share\demo.aprx",
+                "relative.aprx",
+            ):
+                with self.subTest(bad_path=bad_path):
+                    with self.assertRaises(RuntimeError):
+                        server._open_project(bad_path)
+            mock_arcpy.assert_not_called()
+
+    def test_open_project_current_enforces_explicit_project_roots_and_opt_out(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as allowed_root,
+            tempfile.TemporaryDirectory() as outside_root,
+        ):
+            inside_path = str(Path(allowed_root) / "inside.aprx")
+            outside_path = str(Path(outside_root) / "project.aprx")
+            outside_project = SimpleNamespace(filePath=outside_path)
+            inside_project = SimpleNamespace(filePath=inside_path)
+
+            # Default (PROJECT_ROOTS unset): CURRENT works unchanged
+            fake_arcpy = SimpleNamespace(
+                mp=SimpleNamespace(ArcGISProject=MagicMock(return_value=outside_project))
+            )
+            with patch.dict(os.environ, {}, clear=True), patch.object(
+                server, "_arcpy", return_value=fake_arcpy
+            ):
+                _, proj, resolved = server._open_project("CURRENT")
+            self.assertIs(proj, outside_project)
+            self.assertEqual(resolved, outside_path)
+
+            # Explicit PROJECT_ROOTS configured: outside CURRENT is rejected
+            with patch.dict(
+                os.environ,
+                {"ARCGIS_PRO_MCP_PROJECT_ROOTS": allowed_root},
+                clear=True,
+            ), patch.object(server, "_arcpy", return_value=fake_arcpy):
+                with self.assertRaisesRegex(RuntimeError, "ARCGIS_PRO_MCP_PROJECT_ROOTS"):
+                    server._open_project("CURRENT")
+
+            # Explicit opt-out allows unrooted CURRENT
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_PROJECT_ROOTS": allowed_root,
+                    "ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT": "1",
+                },
+                clear=True,
+            ), patch.object(server, "_arcpy", return_value=fake_arcpy):
+                _, proj, resolved = server._open_project("CURRENT")
+            self.assertIs(proj, outside_project)
+
+            # Inside PROJECT_ROOTS succeeds without opt-out
+            fake_arcpy_in = SimpleNamespace(
+                mp=SimpleNamespace(ArcGISProject=MagicMock(return_value=inside_project))
+            )
+            with patch.dict(
+                os.environ,
+                {"ARCGIS_PRO_MCP_PROJECT_ROOTS": allowed_root},
+                clear=True,
+            ), patch.object(server, "_arcpy", return_value=fake_arcpy_in):
+                _, proj, resolved = server._open_project("CURRENT")
+            self.assertIs(proj, inside_project)
+            self.assertEqual(resolved, inside_path)
+
+    def test_server_capabilities_compact_and_selective_flags(self) -> None:
+        with patch.object(server, "_window_status_fields", return_value={}):
+            full_raw = server.arcgis_pro_server_capabilities()
+            compact_raw = server.arcgis_pro_server_capabilities(compact=True)
+            no_policy_raw = server.arcgis_pro_server_capabilities(include_tool_policy=False)
+            no_list_raw = server.arcgis_pro_server_capabilities(include_tool_list=False)
+
+        full = json.loads(full_raw)
+        compact = json.loads(compact_raw)
+        no_policy = json.loads(no_policy_raw)
+        no_list = json.loads(no_list_raw)
+
+        # Default preserves 100% backwards-compatible full payload
+        self.assertIn("registered_tools", full)
+        self.assertIn("tools_read_only", full)
+        self.assertIn("tool_policy", full)
+        self.assertFalse(full["compact"])
+
+        # Compact mode skips large sections and stays small (~3 KB)
+        self.assertTrue(compact["compact"])
+        self.assertFalse(compact["include_tool_list"])
+        self.assertFalse(compact["include_tool_policy"])
+        self.assertNotIn("registered_tools", compact)
+        self.assertNotIn("tools_read_only", compact)
+        self.assertNotIn("tool_policy", compact)
+        self.assertEqual(compact["registered_tool_count"], full["registered_tool_count"])
+        self.assertEqual(
+            compact["tool_category_counts"]["read_only"],
+            len(full["tools_read_only"]),
+        )
+        self.assertIn("arcgis_pro_tool_info", compact["tool_inspection_hint"])
+        self.assertLess(len(compact_raw.encode("utf-8")), 8_000)
+
+        # Selective flags
+        self.assertIn("registered_tools", no_policy)
+        self.assertNotIn("tool_policy", no_policy)
+        self.assertNotIn("registered_tools", no_list)
+        self.assertIn("tool_policy", no_list)
+
+    def test_window_job_submit_enforces_active_profile_and_argument_schema(self) -> None:
+        from arcgis_pro_mcp import pro_attach
+
+        with patch.object(pro_attach, "submit_host_job") as submit:
+            # Tool not registered on active mcp tool manager (simulating core profile)
+            with patch.object(server.mcp._tool_manager, "get_tool", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "未在当前工具配置"):
+                    server.arcgis_pro_window_job_submit(
+                        "arcgis_pro_create_version",
+                        {"aprx_path": "CURRENT"},
+                    )
+            # Registered tool without aprx_path parameter
+            with self.assertRaisesRegex(RuntimeError, "没有 aprx_path 参数"):
+                server.arcgis_pro_window_job_submit(
+                    "arcgis_pro_list_windows",
+                    {"aprx_path": "CURRENT"},
+                )
+            # Invalid argument type for registered tool
+            with self.assertRaisesRegex(RuntimeError, "参数校验失败"):
+                server.arcgis_pro_window_job_submit(
+                    "arcgis_pro_set_layer_visible",
+                    {
+                        "aprx_path": "CURRENT",
+                        "map_name": "Map",
+                        "layer_name": "Roads",
+                        "visible": {"not": "a bool"},
+                    },
+                )
+            # Unknown extra parameter rejected
+            with self.assertRaisesRegex(RuntimeError, "未知参数"):
+                server.arcgis_pro_window_job_submit(
+                    "arcgis_pro_list_maps",
+                    {"aprx_path": "CURRENT", "bogus": 1},
+                )
+            submit.assert_not_called()

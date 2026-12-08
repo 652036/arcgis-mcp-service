@@ -1,5 +1,7 @@
 # ArcGIS Pro MCP Runtime Notes
 
+The standalone stdio entry point reserves dedicated UTF-8 protocol streams before loading tool execution. Native ArcPy stdout diagnostics are routed to stderr, including Win32 standard-handle output. Preserve this separation when changing startup; a successfully completed native tool can otherwise break the client connection by printing local-code-page bytes into JSON-RPC.
+
 Use runtime discovery over this reference when they disagree. Real behavior also depends on the installed ArcGIS Pro version, licenses, data source, active UI state, and schema locks.
 
 ## Mode Selection
@@ -16,6 +18,15 @@ Use runtime discovery over this reference when they disagree. Real behavior also
 | Concurrent human interaction | Not applicable | No; foreground, exclusive bridge | Better fit, still guarded by one project lease |
 
 Do not change modes to work around a rejected gate or path. A deliberate mode change requires a new target check.
+
+## Tool Profiles
+
+`ARCGIS_PRO_MCP_TOOL_PROFILE` controls which MCP tools are registered at startup:
+
+- `full` (default when unset): registers all 460 tools (~492 KB `tools/list` payload).
+- `core`: registers 60 high-leverage tools (~52 KB `tools/list` payload, faster startup) covering discovery/capabilities, live window control, project/map/layer inspection and core manipulation, data/schema inspection, generic GP execution/discovery, checked raster QA, and basic symbology/export.
+- Domain combinations: comma-separated canonical domain names such as `core,editing,raster`. Canonical domains are `window`, `project`, `data`, `gp`, `analysis`, `raster`, `stats_network`, `editing`, `cartography`, and `enterprise`. Module names (`core_window`, `project_map`, `data_access`, `gp_core`, `gp_analysis`, `gp_raster`, `gp_stats_network`, `editing_schema`, `cartography_publishing`, `enterprise_utility_sdk`) and shorthand aliases (`stats`, `network`, `schema`, `publishing`, `utility`, `sdk`) are also accepted.
+- Invalid or empty tokens fail closed with `ValueError`. Inspect `tool_profile`, `available_tool_profiles`, and `registered_tool_count` via `arcgis_pro_environment_info()` or `arcgis_pro_server_capabilities()`. Pass `compact=True` (or `include_tool_list=False` / `include_tool_policy=False`) to `arcgis_pro_server_capabilities()` to omit large per-tool lists and policies while retaining policy flags and category counts.
 
 ## File Mode
 
@@ -34,7 +45,7 @@ Do not change modes to work around a rejected gate or path. A deliberate mode ch
 
 The bootstrap automatically activates a compatible FastMCP installed under the checkout's `.arcgis-pro-mcp-deps`. If `mcp.server.fastmcp` is missing, run the ArcGIS Pro environment's `python.exe -m pip install --target <checkout>\\.arcgis-pro-mcp-deps "mcp>=1.20,<2"`; `ArcGISPro.exe -m pip` is not a valid installer command.
 
-The host is authenticated, loopback-only, bounded, and serialized. It creates one `ArcGISProject("CURRENT")` reference for target verification and execution of each request. On Windows its discovery state is atomically published under `%LOCALAPPDATA%\ArcGISProMcp\window-host` with a protected current-user ACL; the reader rejects symlinks/reparse points and invalid owner/DACL/type/size. Treat the state file as a local capability secret. The stdio client forwards only an allowlisted set of policy variables; the host does not enable permissions itself.
+The host is authenticated, loopback-only, bounded, and serialized. It creates one `ArcGISProject("CURRENT")` reference for target verification and execution of each request. On Windows its discovery state is atomically published under `%LOCALAPPDATA%\ArcGISProMcp\window-host` (or an explicit `ARCGIS_PRO_MCP_HOST_STATE_DIR` override) with a protected current-user ACL; the reader rejects symlinks/reparse points, untrusted ancestors, and invalid owner/DACL/type/size. Treat the state file as a local capability secret. The stdio client forwards only an allowlisted set of policy variables; the host does not enable permissions itself. When `ARCGIS_PRO_MCP_PROJECT_ROOTS` is configured, `CURRENT` project paths are also checked against those roots unless `ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT=1` is explicitly enabled.
 
 `CURRENT` fails closed on a missing/not-ready host, protocol mismatch, new host session, project switch, or stale target confirmation. Call `arcgis_pro_window_status` again after any host restart or project switch. Never automatically substitute the on-disk project path.
 
@@ -42,7 +53,7 @@ Use `arcgis_pro_window_job_submit` only for a tool that explicitly accepts `aprx
 
 Stop the old host before updating its code. Wait until Pro reports that the window host stopped, refresh/re-add the toolbox if necessary, restart the separate MCP client after tool/protocol changes, then reconfirm the target. The package-external bootstrap purges the complete cached `arcgis_pro_mcp.*` generation before importing the replacement. This prevents a stale `pro_attach` from causing errors such as a missing `FORWARDED_ENV_KEYS`; do not reload pieces of the package while a host is active.
 
-Multiple Pro instances require a distinct `ARCGIS_PRO_MCP_HOST_PORT` for each matching host/client pair.
+Multiple Pro instances can run the same launcher without manual port configuration: the first host uses 17865 and later hosts obtain free loopback ports. Each host has a private process/session discovery record. `arcgis_pro_list_windows` lists live hosts; `arcgis_pro_select_window(process_id=..., expected_project=...)` selects and confirms the default `CURRENT` target. For parallel calls, confirm each with `arcgis_pro_window_status(process_id=...)`, then use `aprx_path="CURRENT:<process_id>"`. Per-call selectors do not change the default selection. Missing selected hosts never fall back to another window. An explicitly configured `ARCGIS_PRO_MCP_HOST_PORT` remains an exact pin and fails if occupied. Async job status/cancel, event wait and detach also accept `process_id`.
 
 ## Native SDK Bridge
 
@@ -69,11 +80,15 @@ The SDK bridge is loopback-only. It does not provide a remote transport, Portal 
 
 ## Data And Selection Semantics
 
+- `ga.GASetModelParameter` accepts `model_param_xpath` as the native XML selector, not as a filesystem path. Input/output model paths still use the configured roots.
+- Geodatabase members and feature datasets are catalog paths, not filesystem directories. Output validation creates only directories outside database containers; create databases and feature datasets through native ArcGIS tools.
+- Remove topology rules using the exact native rule identifier, including the participating object-class IDs. A failed friendly rule name is not retried with a guessed or fixed ID.
 - Discover layers by URI or exact `long_name`. Grouped layers can share short display names.
 - ArcPy selection tools compare GP-derived counts with `Layer.getSelectionSet()` and report `selection_verified`. A mismatch is an unknown write result; re-read rather than replay.
 - DA inserts accept geometry through supported JSON/WKT tokens, not live Python geometry objects. Do not update OID/system fields.
 - Temporary feature layers/table views use opaque session references. Release them when no longer needed and do not treat an in-process reference as a durable dataset.
 - In-place cursor/schema changes can leave Pro holding locks or displaying cached state. Re-read schema/selection and request an appropriate refresh rather than assuming the screen has updated.
+- `arcgis_pro_add_global_ids` supports both approved enterprise `.sde` targets and controlled local FileGDB datasets under `ARCGIS_PRO_MCP_GP_OUTPUT_ROOT` (requiring `confirm=True` and write permission; feature dataset members are validated within the same workspace).
 
 ## ArcPy And Extension Constraints
 
@@ -85,3 +100,7 @@ The SDK bridge is loopback-only. It does not provide a remote transport, Portal 
 - The enterprise-write gate covers version management, maintenance, and Utility Network administration, not ordinary feature/row edits. Those use WRITE, destructive permission when applicable, and the SDK-feature gate for native SDK feature edits.
 - Output creation generally rejects an existing target. Generic GP and CURRENT map analysis require a complete path under the configured GP output root, reject in-place/destructive/code-execution work and existing targets, and force `overwriteOutput=False`. Local exports and publishing artifacts also require new paths; only an explicitly exposed external service-overwrite workflow can use its separate overwrite gate and exact confirmation.
 - Calculate Field uses only the constrained pure-Arcade subset; labels are Arcade-only. Repair Geometry always uses `KEEP_NULL` and therefore does not delete null-geometry rows.
+
+## GeoAnalytics Desktop Java startup
+
+If a local GeoAnalytics tool fails before analysis with `UnixDomainSockets.connect0`, `Invalid argument: connect`, and `Unable to establish loopback connection`, inspect the bundled Java temporary socket directory. A process-scoped `JAVA_TOOL_OPTIONS=-Djdk.net.unixdomain.tmpdir=<existing-test-temp-directory>` can select an accessible directory; verify with an actual GeoAnalytics call. Keep this in the MCP client environment, use a narrow directory, preserve existing Java options, and do not change the system Java installation. This fixes the local Java transport prerequisite, not tool-specific data or parameter errors. See [Oracle networking properties](https://docs.oracle.com/en/java/javase/16/core/networking-properties.html).

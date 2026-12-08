@@ -89,7 +89,20 @@ class _Arcpy:
         self.tracking_enabled = False
         self.tracking_fields = ("", "", "", "")
         self.global_ids: dict[str, str] = {}
+        self.feature_dataset_members: dict[str, list[str]] = {}
+        self.data_types: dict[str, str] = {}
         self.management = _Management(self)
+        self.da = SimpleNamespace(Walk=self._walk)
+
+    def _walk(self, fd_path: str) -> list[tuple[str, list[str], list[str]]]:
+        members = self.feature_dataset_members.get(fd_path, [])
+        if not members:
+            return []
+        grouped: dict[str, list[str]] = {}
+        for item in members:
+            parent = os.path.dirname(item)
+            grouped.setdefault(parent, []).append(os.path.basename(item))
+        return [(dirpath, [], names) for dirpath, names in grouped.items()]
 
     def Exists(self, _path: str) -> bool:
         return True
@@ -107,8 +120,11 @@ class _Arcpy:
         return list(self.indexes)
 
     def Describe(self, path: str) -> SimpleNamespace:
+        if path.casefold().endswith(".gdb"):
+            return SimpleNamespace(workspaceType="LocalDatabase", dataType="Workspace")
         creator, created, editor, edited = self.tracking_fields
         return SimpleNamespace(
+            dataType=self.data_types.get(path, "FeatureClass"),
             isVersioned=True,
             editorTrackingEnabled=self.tracking_enabled,
             creatorFieldName=creator,
@@ -124,17 +140,27 @@ class SchemaMaintenanceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
-        self.workspace = str(Path(self.temp_dir.name) / "owner.sde")
+        self.root = os.path.realpath(self.temp_dir.name)
+        self.workspace = str(Path(self.root) / "owner.sde")
         self.dataset = str(Path(self.workspace) / "OWNER.Roads")
         self.other_dataset = str(Path(self.workspace) / "OWNER.Bridges")
+        self.gdb = str(Path(self.root) / "work.gdb")
+        self.gdb_fc = str(Path(self.gdb) / "Roads")
+        self.gdb_fd = str(Path(self.gdb) / "TopoFD")
+        self.gdb_fd_fc1 = str(Path(self.gdb_fd) / "Parcels")
+        self.gdb_fd_fc2 = str(Path(self.gdb_fd) / "Buildings")
         self.write_env = {
             "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
             "ARCGIS_PRO_MCP_ALLOW_ENTERPRISE_WRITE": "1",
-            "ARCGIS_PRO_MCP_INPUT_ROOTS": self.temp_dir.name,
+            "ARCGIS_PRO_MCP_INPUT_ROOTS": self.root,
         }
         self.destructive_env = {
             **self.write_env,
             "ARCGIS_PRO_MCP_ALLOW_DESTRUCTIVE": "1",
+        }
+        self.local_gdb_env = {
+            "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+            "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": self.root,
         }
 
     def test_info_reports_index_tracking_global_id_and_version_state(self) -> None:
@@ -155,7 +181,7 @@ class SchemaMaintenanceTests(unittest.TestCase):
             os.environ,
             {
                 "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
-                "ARCGIS_PRO_MCP_INPUT_ROOTS": self.temp_dir.name,
+                "ARCGIS_PRO_MCP_INPUT_ROOTS": self.root,
             },
             clear=True,
         ):
@@ -272,12 +298,112 @@ class SchemaMaintenanceTests(unittest.TestCase):
                 arcpy,
                 [self.dataset, self.other_dataset],
             )
+        self.assertEqual(result["storage_scope"], "enterprise_sde")
         self.assertEqual(result["updated_count"], 1)
         self.assertEqual(result["already_present_count"], 1)
         self.assertFalse(repeated["changed"])
         add_calls = [call for call in arcpy.management.calls if call[0] == "AddGlobalIDs"]
         self.assertEqual(len(add_calls), 1)
         self.assertEqual(add_calls[0][1], (self.dataset,))
+
+    def test_add_global_ids_local_file_gdb_enforces_root_confirm_and_idempotency(self) -> None:
+        arcpy = _Arcpy()
+        # 1. Requires ARCGIS_PRO_MCP_ALLOW_WRITE=1
+        with patch.dict(
+            os.environ,
+            {"ARCGIS_PRO_MCP_ALLOW_WRITE": "0", "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": self.root},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "写入类操作已禁用"):
+                schema_maintenance.add_global_ids(arcpy, [self.gdb_fc], confirm=True)
+
+        # 2. Requires ARCGIS_PRO_MCP_GP_OUTPUT_ROOT
+        with patch.dict(os.environ, {"ARCGIS_PRO_MCP_ALLOW_WRITE": "1"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT"):
+                schema_maintenance.add_global_ids(arcpy, [self.gdb_fc], confirm=True)
+
+        # 3. Requires confirm=True and rejects mismatched confirm_dataset_paths
+        with patch.dict(os.environ, self.local_gdb_env, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "confirm=true"):
+                schema_maintenance.add_global_ids(arcpy, [self.gdb_fc])
+            with self.assertRaisesRegex(RuntimeError, "confirm_dataset_paths"):
+                schema_maintenance.add_global_ids(
+                    arcpy,
+                    [self.gdb_fc],
+                    confirm=True,
+                    confirm_dataset_paths=[self.gdb_fd_fc1],
+                )
+            # Rejects non-.gdb datasets and bare .gdb root
+            with self.assertRaisesRegex(RuntimeError, r"\.gdb"):
+                schema_maintenance.add_global_ids(
+                    arcpy, [str(Path(self.root) / "roads.shp")], confirm=True
+                )
+            with self.assertRaisesRegex(RuntimeError, "具体数据集"):
+                schema_maintenance.add_global_ids(arcpy, [self.gdb], confirm=True)
+            # Rejects mixing .sde and .gdb
+            with self.assertRaisesRegex(RuntimeError, "混用"):
+                schema_maintenance.add_global_ids(
+                    arcpy, [self.dataset, self.gdb_fc], confirm=True
+                )
+            # Rejects .gdb outside GP_OUTPUT_ROOT
+            with tempfile.TemporaryDirectory() as outside_dir:
+                outside_fc = str(Path(os.path.realpath(outside_dir)) / "other.gdb" / "Roads")
+                with self.assertRaisesRegex(RuntimeError, "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT"):
+                    schema_maintenance.add_global_ids(arcpy, [outside_fc], confirm=True)
+
+            # Succeeds on controlled local FileGDB without ENTERPRISE_WRITE
+            result = schema_maintenance.add_global_ids(
+                arcpy,
+                [self.gdb_fc],
+                confirm=True,
+                confirm_dataset_paths=[self.gdb_fc],
+            )
+            repeated = schema_maintenance.add_global_ids(arcpy, [self.gdb_fc], confirm=True)
+
+        self.assertEqual(result["storage_scope"], "local_file_gdb")
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["updated_count"], 1)
+        self.assertEqual(result["already_present_count"], 0)
+        self.assertFalse(repeated["changed"])
+        self.assertEqual(repeated["already_present_count"], 1)
+        add_calls = [call for call in arcpy.management.calls if call[0] == "AddGlobalIDs"]
+        self.assertEqual(len(add_calls), 1)
+        self.assertEqual(add_calls[0][1], (self.gdb_fc,))
+
+    def test_add_global_ids_local_file_gdb_validates_all_feature_dataset_members(self) -> None:
+        arcpy = _Arcpy()
+        arcpy.feature_dataset_members[self.gdb_fd] = [self.gdb_fd_fc1, self.gdb_fd_fc2]
+        arcpy.global_ids[self.gdb_fd_fc2] = "GLOBALID"
+        with patch.dict(os.environ, self.local_gdb_env, clear=True):
+            result = schema_maintenance.add_global_ids(arcpy, [self.gdb_fd_fc1], confirm=True)
+        self.assertEqual(result["storage_scope"], "local_file_gdb")
+        self.assertEqual(result["updated_count"], 1)
+        self.assertEqual(result["already_present_count"], 1)
+        self.assertEqual(result["expanded_dataset_paths"], [self.gdb_fd_fc1, self.gdb_fd_fc2])
+        self.assertEqual(len(result["global_id_fields"]), 2)
+
+        # Cross-GDB member inside feature dataset must be rejected BEFORE calling AddGlobalIDs.
+        other_gdb_fc = str(Path(self.root) / "other.gdb" / "Rogue")
+        bad_arcpy = _Arcpy()
+        bad_arcpy.feature_dataset_members[self.gdb_fd] = [self.gdb_fd_fc1, other_gdb_fc]
+        with patch.dict(os.environ, self.local_gdb_env, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "跨工作空间成员"):
+                schema_maintenance.add_global_ids(bad_arcpy, [self.gdb_fd_fc1], confirm=True)
+        self.assertEqual(bad_arcpy.management.calls, [])
+
+    def test_sde_add_global_ids_still_requires_enterprise_write_gate(self) -> None:
+        arcpy = _Arcpy()
+        with patch.dict(
+            os.environ,
+            {
+                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                "ARCGIS_PRO_MCP_INPUT_ROOTS": self.root,
+                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": self.root,
+            },
+            clear=True,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "企业级"):
+                schema_maintenance.add_global_ids(arcpy, [self.dataset], confirm=True)
 
 
 if __name__ == "__main__":

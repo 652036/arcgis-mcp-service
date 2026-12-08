@@ -58,14 +58,15 @@ class FieldCalculationSecurityTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.table = str(Path(self.temp.name) / "data.gdb" / "features")
+        root = os.path.realpath(self.temp.name)
+        self.table = str(Path(root) / "data.gdb" / "features")
         self.arcpy = _Arcpy()
         self.env = patch.dict(
             os.environ,
             {
                 "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
                 "ARCGIS_PRO_MCP_ALLOW_DESTRUCTIVE": "1",
-                "ARCGIS_PRO_MCP_INPUT_ROOTS": self.temp.name,
+                "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
             },
             clear=True,
         )

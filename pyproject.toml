@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "arcgis-pro-mcp"
-version = "2.0.0"
+version = "3.0.0"
 description = "Policy-constrained MCP control for ArcGIS Pro files and live windows"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,6 +21,7 @@ classifiers = [
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Scientific/Engineering :: GIS",
   "Topic :: Software Development :: Libraries :: Python Modules",
 ]
@@ -46,6 +47,7 @@ arcgis-pro-mcp = "arcgis_pro_mcp.__main__:main"
 packages = ["arcgis_pro_mcp"]
 
 [tool.ruff]
+extend-include = ["*.pyt"]
 line-length = 120
 target-version = "py310"
 

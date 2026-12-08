@@ -223,6 +223,71 @@ class NativeCheckedClipTests(unittest.TestCase):
         ds = None
         self.assertFalse(rc.result_status(r["run_id"])["eligible_for_downstream"])
 
+    def test_native_integer_vat_sidecars_and_boundary_clips(self):
+        import time
+
+        from arcgis_pro_mcp import raster_runtime
+
+        # 1) Integer GeoTIFF with real ArcGIS .tif.vat.dbf attribute table
+        int_path = str(self.root / "int_vat.tif")
+        ds = self.gdal.GetDriverByName("GTiff").Create(int_path, 10, 10, 1, self.gdal.GDT_Int16)
+        ds.SetGeoTransform((500000, 1, 0, 1000, 0, -1))
+        ds.SetProjection(self.wkt)
+        band = ds.GetRasterBand(1)
+        band.SetNoDataValue(-9999)
+        band.WriteArray((self.np.arange(100, dtype="int16") % 5 + 1).reshape(10, 10))
+        ds.FlushCache()
+        ds = None
+        self.arcpy.management.BuildRasterAttributeTable(int_path, "Overwrite")
+        self.assertTrue(Path(int_path + ".vat.dbf").is_file())
+        int_asset = rc.asset_info(int_path, "CATEGORICAL", "integer raster with Esri VAT")
+        self.assertIn(".vat.dbf", [item["component"] for item in int_asset["files"]])
+
+        # 2) RECTANGLE clip with non-grid-aligned partial boundary cell passes QA
+        rect_result = rc.run_clip_checked(
+            self.arcpy,
+            str(uuid.uuid4()),
+            int_asset,
+            self.grid,
+            "RECTANGLE",
+            1.0,
+            rectangle=[500001.2, 991.2, 500008.8, 998.8],
+            rectangle_crs=self.wkt,
+        )
+        self.assertEqual(rect_result["execution_status"], "SUCCEEDED", rect_result)
+        self.assertTrue(rect_result["eligible_for_downstream"], rect_result)
+
+        # 3) POLYGON_MASK clip with diagonal polygon boundary passes QA
+        diag_poly = self.boundary(
+            "diagonal",
+            "POLYGON ((500001.2 991.3,500008.7 992.4,500007.9 998.6,500002.1 997.8,500001.2 991.3))",
+        )
+        poly_result = rc.run_clip_checked(
+            self.arcpy,
+            str(uuid.uuid4()),
+            int_asset,
+            self.grid,
+            "POLYGON_MASK",
+            1.0,
+            boundary_asset=diag_poly,
+        )
+        self.assertEqual(poly_result["execution_status"], "SUCCEEDED", poly_result)
+        self.assertTrue(poly_result["eligible_for_downstream"], poly_result)
+
+        # 4) raster_info fast path on uncached GeoTIFF stays <0.5s and does not create .aux.xml
+        raw_tif = self.raster("fast_info", self.np.arange(100, dtype="float32").reshape(10, 10))
+        aux_path = Path(raw_tif + ".aux.xml")
+        self.assertFalse(aux_path.exists())
+        t0 = time.perf_counter()
+        info = raster_runtime.raster_info(self.arcpy, raw_tif)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.5)
+        self.assertFalse(aux_path.exists())
+        self.assertEqual(info["properties"]["valuetype"], "9")
+        self.assertEqual(info["properties"]["bandcount"], "1")
+        self.assertEqual(info["properties"]["cellsizex"], "1")
+        self.assertEqual(info["properties"]["cellsizey"], "1")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

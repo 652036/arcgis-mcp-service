@@ -36,7 +36,8 @@ class _Arcpy:
 
 class DeleteFieldSecurityTests(unittest.TestCase):
     def test_delete_field_requires_destructive_gate_and_exact_echoes(self) -> None:
-        with tempfile.TemporaryDirectory() as root:
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = os.path.realpath(raw_root)
             table = str(Path(root) / "data.gdb" / "assets")
             base_env = {
                 "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",

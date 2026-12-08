@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +10,82 @@ from unittest.mock import patch
 from arcgis_pro_mcp import paths
 
 
+def _create_dir_alias(alias: Path, target: Path) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(alias), str(target)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        os.symlink(target, alias, target_is_directory=True)
+
+
+def _remove_dir_alias(alias: Path) -> None:
+    if not os.path.lexists(alias):
+        return
+    if os.name == "nt":
+        os.rmdir(alias)
+    else:
+        os.unlink(alias)
+
+
 class ProjectPathValidationTests(unittest.TestCase):
+    def test_gp_output_does_not_create_catalog_directories_inside_gdb(self) -> None:
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            os.environ, {"ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root}, clear=True,
+        ):
+            geodatabase = Path(root) / "data.GDB"
+            geodatabase.mkdir()
+            output = geodatabase / "FeatureDataset" / "roads"
+            self.assertEqual(
+                paths.validate_gp_output_path(str(output), "output"),
+                os.path.realpath(str(output)),
+            )
+            self.assertFalse((geodatabase / "FeatureDataset").exists())
+
+    def test_gp_output_does_not_create_members_below_database_files(self) -> None:
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            os.environ, {"ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root}, clear=True,
+        ):
+            for suffix in (".geodatabase", ".gpkg", ".sqlite", ".mdb"):
+                with self.subTest(suffix=suffix):
+                    database = Path(root) / ("data" + suffix)
+                    database.touch()
+                    output = database / "roads"
+                    self.assertEqual(
+                        paths.validate_gp_output_path(str(output), "output"),
+                        os.path.realpath(str(output)),
+                    )
+                    self.assertTrue(database.is_file())
+
+    def test_gp_output_blocks_external_connection_members_but_allows_sde_file_itself(self) -> None:
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            os.environ, {"ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root}, clear=True,
+        ):
+            sde_file = Path(root) / "prod.sde"
+            self.assertEqual(
+                paths.validate_gp_output_path(str(sde_file), "output"),
+                os.path.realpath(str(sde_file)),
+            )
+            for blocked in (
+                sde_file / "dbo.HackTable",
+                sde_file / "FeatureDataset" / "dbo.HackFC",
+                Path(root) / "PUB.SDE" / "roads",
+                Path(root) / "server.ags" / "MapService",
+            ):
+                with self.subTest(blocked=str(blocked)):
+                    with self.assertRaisesRegex(RuntimeError, r"\.sde/\.ags"):
+                        paths.validate_gp_output_path(str(blocked), "output")
+
+    def test_gp_output_still_creates_ordinary_parent_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            os.environ, {"ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root}, clear=True,
+        ):
+            output = Path(root) / "rasters" / "new" / "result.tif"
+            paths.validate_gp_output_path(str(output), "output")
+            self.assertTrue(output.parent.is_dir())
+
     def test_write_gate_is_enabled_by_default_and_can_be_disabled(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
             self.assertTrue(paths.writes_allowed())
@@ -44,7 +120,7 @@ class ProjectPathValidationTests(unittest.TestCase):
             ):
                 self.assertEqual(
                     paths.validate_project_path(str(project_path)),
-                    os.path.normpath(str(project_path)),
+                    os.path.realpath(str(project_path)),
                 )
 
     def test_validate_project_path_falls_back_to_input_roots(self) -> None:
@@ -58,7 +134,7 @@ class ProjectPathValidationTests(unittest.TestCase):
             ):
                 self.assertEqual(
                     paths.validate_project_path(str(project_path)),
-                    os.path.normpath(str(project_path)),
+                    os.path.realpath(str(project_path)),
                 )
 
     def test_validate_project_path_requires_absolute_path(self) -> None:
@@ -106,3 +182,229 @@ class ProjectPathValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "需要配置绝对路径"):
                 paths.validate_output_in_export_root(str(output), "output_path")
 
+    def test_semicolon_multivalue_and_control_chars_are_rejected_everywhere(self) -> None:
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            os.environ,
+            {
+                "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+                "ARCGIS_PRO_MCP_EXPORT_ROOT": root,
+                "ARCGIS_PRO_MCP_PROJECT_ROOTS": root,
+            },
+            clear=True,
+        ):
+            good = Path(root) / "a.shp"
+            bad_inputs = [
+                rf"{good};C:\Windows\System32\secret.shp",
+                f"{good}\x00.shp",
+                f"{good}\r\nC:\\evil.shp",
+                f"{good}\t.shp",
+                f"{good}\x7f.shp",
+            ]
+            for payload in bad_inputs:
+                with self.subTest(payload=payload):
+                    self.assertFalse(paths.path_under_root(payload, root))
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_input_path_optional(payload, "in_features")
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_gp_output_path(payload, "out_features", create_parent=False)
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_output_in_export_root(payload, "export_path")
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_project_path(payload)
+
+            for bad_name in ("a.dbf;b.dbf", "a\x00.dbf", "a\n.dbf", "a\r.dbf", "a\x7f.dbf"):
+                with self.subTest(bad_name=bad_name):
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_output_name(bad_name, "out_name")
+
+            self.assertEqual(paths.validate_project_path("CURRENT:1234"), "CURRENT")
+            for bad_current in (r"CURRENT;C:\evil.aprx", "CURRENT\n", "CURRENT:1234;evil", "CURRENT:1234\r"):
+                with self.subTest(bad_current=bad_current):
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_project_path(bad_current)
+
+    def test_ntfs_ads_and_device_paths_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            os.environ,
+            {
+                "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+                "ARCGIS_PRO_MCP_EXPORT_ROOT": root,
+                "ARCGIS_PRO_MCP_PROJECT_ROOTS": root,
+            },
+            clear=True,
+        ):
+            ads_targets = [
+                f"{Path(root) / 'file.tif'}:hidden",
+                f"{Path(root) / 'file.tif'}::$DATA",
+                f"{Path(root) / 'dir:stream' / 'file.shp'}",
+                rf"\\?\{Path(root) / 'file.tif'}",
+                rf"\\.\{Path(root) / 'file.tif'}",
+            ]
+            for target in ads_targets:
+                with self.subTest(target=target):
+                    self.assertFalse(paths.path_under_root(target, root))
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_input_path_optional(target, "in_path")
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_gp_output_path(target, "out_path", create_parent=False)
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_output_in_export_root(target, "export_path")
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_project_path(target)
+
+    def test_unc_paths_rejected_without_explicit_roots_and_restricted_with_roots(self) -> None:
+        unc_targets = [
+            r"\\attacker\share\evil.shp",
+            "//attacker/share/evil.shp",
+        ]
+        with patch.dict(os.environ, {}, clear=True):
+            for unc in unc_targets:
+                with self.subTest(unc=unc):
+                    with self.assertRaisesRegex(RuntimeError, "UNC"):
+                        paths.validate_input_path_optional(unc, "in_path")
+                    with self.assertRaisesRegex(RuntimeError, "UNC"):
+                        paths.validate_gp_output_path(unc, "out_path", create_parent=False)
+                    with self.assertRaisesRegex(RuntimeError, "UNC"):
+                        paths.validate_project_path(unc)
+
+        with patch.dict(
+            os.environ,
+            {"ARCGIS_PRO_MCP_INPUT_ROOTS": r"\\fileserver\gis_share"},
+            clear=True,
+        ):
+            # Different UNC share must be rejected immediately without network resolution.
+            with self.assertRaisesRegex(RuntimeError, "ARCGIS_PRO_MCP_INPUT_ROOTS"):
+                paths.validate_input_path_optional(r"\\attacker\share\evil.shp", "in_path")
+            with patch("arcgis_pro_mcp.paths.os.path.realpath", side_effect=os.path.normpath):
+                allowed = paths.validate_input_path_optional(
+                    r"\\fileserver\gis_share\roads.shp", "in_path"
+                )
+            self.assertEqual(allowed, os.path.normpath(r"\\fileserver\gis_share\roads.shp"))
+
+    def test_gp_output_blocks_junction_or_symlink_alias_into_sde_and_ags(self) -> None:
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            os.environ, {"ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root}, clear=True,
+        ):
+            for conn_name in ("prod.sde", "server.ags"):
+                conn_dir = Path(root) / conn_name
+                conn_dir.mkdir()
+                alias_dir = Path(root) / f"alias_{conn_name.replace('.', '_')}"
+                _create_dir_alias(alias_dir, conn_dir)
+                try:
+                    with self.subTest(conn_name=conn_name):
+                        with self.assertRaisesRegex(RuntimeError, r"\.sde/\.ags"):
+                            paths.validate_gp_output_path(
+                                str(alias_dir / "dbo.HackTable"),
+                                "output",
+                                create_parent=False,
+                            )
+                finally:
+                    _remove_dir_alias(alias_dir)
+
+    def test_ambiguous_win32_trailing_dot_and_space_components_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            os.environ,
+            {
+                "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+                "ARCGIS_PRO_MCP_EXPORT_ROOT": root,
+                "ARCGIS_PRO_MCP_PROJECT_ROOTS": root,
+            },
+            clear=True,
+        ):
+            bad_targets = [
+                str(Path(root) / "foo.sde." / "dbo.Table"),
+                str(Path(root) / "foo.sde."),
+                str(Path(root) / "folder " / "roads.shp"),
+                str(Path(root) / "folder "),
+                f'"{Path(root) / "folder "}"',
+                str(Path(root) / "table."),
+                str(Path(root) / "..." / "roads.shp"),
+            ]
+            for target in bad_targets:
+                with self.subTest(target=target):
+                    self.assertFalse(paths.path_under_root(target, root))
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_input_path_optional(target, "in_path")
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_gp_output_path(target, "out_path", create_parent=False)
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_output_in_export_root(target, "export_path")
+                    with self.assertRaises(RuntimeError):
+                        paths.validate_project_path(target)
+
+            with self.assertRaises(RuntimeError):
+                paths.validate_output_name("folder ", "name")
+
+            # Legitimate dot segments and hidden dot-prefixed folders remain valid.
+            hidden_target = Path(root) / ".hidden" / "sub" / ".." / "roads.shp"
+            expected = os.path.realpath(str(Path(root) / ".hidden" / "roads.shp"))
+            self.assertEqual(
+                paths.validate_input_path_optional(str(hidden_target), "in_path"),
+                expected,
+            )
+
+    def test_validators_return_canonical_realpath_across_aliases_and_posix_unc(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            real_dir = Path(root) / "real_dir"
+            real_dir.mkdir()
+            alias_dir = Path(root) / "alias_dir"
+            _create_dir_alias(alias_dir, real_dir)
+            try:
+                with patch.dict(
+                    os.environ,
+                    {
+                        "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                        "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+                        "ARCGIS_PRO_MCP_EXPORT_ROOT": root,
+                        "ARCGIS_PRO_MCP_PROJECT_ROOTS": root,
+                    },
+                    clear=True,
+                ):
+                    alias_file = alias_dir / "item.shp"
+                    expected_file = os.path.realpath(str(real_dir / "item.shp"))
+                    self.assertEqual(
+                        paths.validate_input_path_optional(str(alias_file), "in_path"),
+                        expected_file,
+                    )
+                    self.assertEqual(
+                        paths.validate_gp_output_path(str(alias_file), "out_path", create_parent=False),
+                        expected_file,
+                    )
+                    self.assertEqual(
+                        paths.validate_output_in_export_root(str(alias_file), "export_path"),
+                        expected_file,
+                    )
+                    self.assertEqual(
+                        paths.validate_new_output_in_export_root(str(alias_file), "export_path"),
+                        expected_file,
+                    )
+                    alias_aprx = alias_dir / "demo.aprx"
+                    expected_aprx = os.path.realpath(str(real_dir / "demo.aprx"))
+                    self.assertEqual(paths.validate_project_path(str(alias_aprx)), expected_aprx)
+                    self.assertEqual(paths.validate_project_path("CURRENT"), "CURRENT")
+                    self.assertEqual(paths.validate_project_path("CURRENT:4242"), "CURRENT")
+            finally:
+                _remove_dir_alias(alias_dir)
+
+        # POSIX/Linux CI UNC compatibility (no os.path.realpath call on UNC when os.name != "nt").
+        with patch.dict(
+            os.environ,
+            {
+                "ARCGIS_PRO_MCP_INPUT_ROOTS": r"\\fileserver\gis_share",
+                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": r"\\fileserver\gis_share",
+            },
+            clear=True,
+        ), patch.object(paths.os, "name", "posix"):
+            allowed = paths.validate_input_path_optional(
+                r"\\fileserver\gis_share\sub\..\roads.shp", "in_path"
+            )
+            self.assertEqual(allowed, r"\\fileserver\gis_share\roads.shp")
+            with self.assertRaisesRegex(RuntimeError, r"\.sde/\.ags"):
+                paths.validate_gp_output_path(
+                    r"\\fileserver\gis_share\prod.sde\dbo.HackTable",
+                    "out_path",
+                    create_parent=False,
+                )

@@ -287,7 +287,9 @@ def _roots(
     allow_destructive: bool = False,
     export_root: bool = True,
 ) -> Iterator[tuple[str, str]]:
-    with tempfile.TemporaryDirectory() as input_root, tempfile.TemporaryDirectory() as output_root:
+    with tempfile.TemporaryDirectory() as raw_input_root, tempfile.TemporaryDirectory() as raw_output_root:
+        input_root = os.path.realpath(raw_input_root)
+        output_root = os.path.realpath(raw_output_root)
         environment = {
             "ARCGIS_PRO_MCP_INPUT_ROOTS": input_root,
             "ARCGIS_PRO_MCP_ALLOW_WRITE": "1" if allow_write else "0",
