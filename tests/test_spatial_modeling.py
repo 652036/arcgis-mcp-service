@@ -107,7 +107,9 @@ class _Arcpy:
 
 @contextmanager
 def _policy_roots(*, write: bool = True) -> Iterator[tuple[str, str]]:
-    with tempfile.TemporaryDirectory() as input_root, tempfile.TemporaryDirectory() as output_root:
+    with tempfile.TemporaryDirectory() as raw_input_root, tempfile.TemporaryDirectory() as raw_output_root:
+        input_root = os.path.realpath(raw_input_root)
+        output_root = os.path.realpath(raw_output_root)
         environment = {
             # Forecast cubes produced under the GP root are valid inputs to the
             # evaluation stage, so both controlled roots are explicitly readable.

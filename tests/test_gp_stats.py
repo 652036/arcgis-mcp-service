@@ -12,7 +12,8 @@ from arcgis_pro_mcp import gp_stats
 
 class GenerateTessellationTests(unittest.TestCase):
     def test_uses_positional_spatial_reference_for_arcpy_36(self) -> None:
-        with tempfile.TemporaryDirectory() as root:
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = os.path.realpath(raw_root)
             output = Path(root, "grid.gdb", "Cells")
             generate = MagicMock()
             spatial_reference = object()

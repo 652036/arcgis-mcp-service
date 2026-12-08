@@ -142,12 +142,12 @@ class RasterRuntimeTests(unittest.TestCase):
             {"ARCGIS_PRO_MCP_INPUT_ROOTS": root},
             clear=True,
         ):
-            snap = str(Path(root) / "snap.tif")
+            snap = str(Path(root).resolve() / "snap.tif")
             with raster_runtime.scoped_environment(
                 arcpy,
                 {"snap_raster": snap, "cell_size": 10, "parallel_processing_factor": "50%"},
             ) as effective:
-                self.assertEqual(effective["snapRaster"], os.path.normpath(snap))
+                self.assertEqual(effective["snapRaster"], os.path.realpath(snap))
                 self.assertEqual(effective["cellSize"], 10.0)
         self.assertEqual(arcpy.env_events[0][0], "enter")
         self.assertEqual(arcpy.env_events[-1][0], "exit")
@@ -179,6 +179,70 @@ class RasterRuntimeTests(unittest.TestCase):
         self.assertEqual(result["extent"]["xmax"], 100.0)
         self.assertEqual(result["spatial_reference"]["factory_code"], 32650)
         self.assertEqual(result["properties"]["minimum"], "1")
+        self.assertEqual(result["properties"]["valuetype"], "9")
+        self.assertEqual(result["properties"]["bandcount"], "1")
+        self.assertEqual(result["properties"]["cellsizex"], "10")
+        self.assertEqual(result["properties"]["cellsizey"], "10")
+
+    def test_raster_info_fast_path_reads_raster_attributes_without_gp_calls(self) -> None:
+        gp_calls: list[str] = []
+
+        class _FastArcpy(_Arcpy):
+            def __init__(self, pixel_type: str, stats: dict[str, float | None]) -> None:
+                super().__init__()
+                self._pixel_type = pixel_type
+                self._stats = stats
+
+            def Raster(self, _path: str) -> SimpleNamespace:
+                return SimpleNamespace(
+                    pixelType=self._pixel_type,
+                    bandCount=3,
+                    meanCellWidth=30.0,
+                    meanCellHeight=30.0,
+                    minimum=self._stats.get("minimum"),
+                    maximum=self._stats.get("maximum"),
+                    mean=self._stats.get("mean"),
+                    standardDeviation=self._stats.get("std"),
+                )
+
+            def _get_raster_property(self, _path: str, property_name: str) -> _Result:
+                gp_calls.append(property_name)
+                return _Result("999")
+
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            os.environ,
+            {"ARCGIS_PRO_MCP_INPUT_ROOTS": root},
+            clear=True,
+        ):
+            path = str(Path(root) / "dem.tif")
+            # 1) Cached stats present: zero GetRasterProperties calls.
+            cached = raster_runtime.raster_info(
+                _FastArcpy("S16", {"minimum": 10.0, "maximum": 250.0, "mean": 120.5, "std": 42.25}),
+                path,
+            )
+            self.assertEqual(gp_calls, [])
+            self.assertEqual(
+                cached["properties"],
+                {
+                    "minimum": "10",
+                    "maximum": "250",
+                    "mean": "120.5",
+                    "std": "42.25",
+                    "valuetype": "6",
+                    "bandcount": "3",
+                    "cellsizex": "30",
+                    "cellsizey": "30",
+                },
+            )
+            # 2) Uncached stats (None): still zero GetRasterProperties calls so stats aren't computed.
+            uncached = raster_runtime.raster_info(_FastArcpy("U8", {}), path)
+            self.assertEqual(gp_calls, [])
+            self.assertNotIn("minimum", uncached["properties"])
+            self.assertEqual(uncached["properties"]["valuetype"], "3")
+            # 3) Unknown pixel type falls back ONLY for VALUETYPE.
+            unknown = raster_runtime.raster_info(_FastArcpy("UNKNOWN", {}), path)
+            self.assertEqual(gp_calls, ["VALUETYPE"])
+            self.assertEqual(unknown["properties"]["valuetype"], "999")
 
     def test_hydrology_minimum_chain_uses_scoped_license_env_and_output_root(self) -> None:
         arcpy = _Arcpy()

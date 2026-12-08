@@ -45,6 +45,8 @@ class LiveAnalysisSecurityTests(unittest.TestCase):
         )
         self.assertEqual(result["selection_count"], 0)
         self.assertEqual(result["rows"], [])
+        self.assertFalse(result["has_truncated_cells"])
+        self.assertFalse(result["wkt_truncated"])
 
     def test_calculate_field_is_not_allowlisted_and_is_explicitly_denied(self) -> None:
         self.assertNotIn("management.CalculateField", live_analysis.CURRENT_NAMED_GP_TOOLS)
@@ -108,34 +110,280 @@ class LiveAnalysisSecurityTests(unittest.TestCase):
 
         arcpy = Arcpy()
         map_obj = Map()
-        with tempfile.TemporaryDirectory() as root, patch.dict(
-            os.environ,
-            {
-                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
-                "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
-            },
-            clear=True,
-        ):
-            output = os.path.normpath(str(Path(root) / "buffer.shp"))
-            result = live_analysis.run_current_analysis(
-                arcpy,
-                map_obj,
-                "analysis.Buffer",
-                {"in_features": {"layer": "Roads"}, "out_feature_class": output},
-            )
-            self.assertEqual(result["outputs"][0]["value"], output)
-            self.assertEqual(arcpy.env_calls, [{"overwriteOutput": False}])
-            arcpy.existing.add(os.path.normpath(str(Path(root) / "existing.shp")))
-            with self.assertRaisesRegex(RuntimeError, "拒绝覆盖已有输出"):
-                live_analysis.run_current_analysis(
+        with tempfile.TemporaryDirectory() as tmp_root:
+            root = os.path.realpath(tmp_root)
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                    "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+                },
+                clear=True,
+            ):
+                output = os.path.normpath(str(Path(root) / "buffer.shp"))
+                result = live_analysis.run_current_analysis(
                     arcpy,
                     map_obj,
                     "analysis.Buffer",
-                    {
-                        "in_features": {"layer": "Roads"},
-                        "out_feature_class": str(Path(root) / "existing.shp"),
-                    },
+                    {"in_features": {"layer": "Roads"}, "out_feature_class": output},
                 )
+                self.assertEqual(result["outputs"][0]["value"], output)
+                self.assertEqual(result["added_to_map"], [output])
+                self.assertEqual(arcpy.env_calls, [{"overwriteOutput": False}])
+                arcpy.existing.add(os.path.normpath(str(Path(root) / "existing.shp")))
+                with self.assertRaisesRegex(RuntimeError, "拒绝覆盖已有输出"):
+                    live_analysis.run_current_analysis(
+                        arcpy,
+                        map_obj,
+                        "analysis.Buffer",
+                        {
+                            "in_features": {"layer": "Roads"},
+                            "out_feature_class": str(Path(root) / "existing.shp"),
+                        },
+                    )
+
+    def test_contract_validation_rejects_unknown_path_keys_and_destination_refs(self) -> None:
+        class _CountingMap:
+            name = "Current"
+
+            def __init__(self) -> None:
+                self.list_layers_calls = 0
+                self.added: list[str] = []
+
+            def listLayers(self) -> list[SimpleNamespace]:
+                self.list_layers_calls += 1
+                return [SimpleNamespace(name="Roads", longName="Roads", URI="layer://roads")]
+
+            @staticmethod
+            def listTables() -> list[SimpleNamespace]:
+                return [SimpleNamespace(name="Stats", URI="table://stats")]
+
+            def addDataFromPath(self, path: str) -> None:
+                self.added.append(path)
+
+        class _Arcpy:
+            def __init__(self) -> None:
+                self.analysis = SimpleNamespace(
+                    Buffer=lambda **_kw: SimpleNamespace(messageCount=0, outputCount=0),
+                    SpatialJoin=lambda **_kw: SimpleNamespace(messageCount=0, outputCount=0),
+                )
+                self.conversion = SimpleNamespace(
+                    JSONToFeatures=lambda **_kw: SimpleNamespace(messageCount=0, outputCount=0),
+                )
+
+            def Exists(self, _path: object) -> bool:
+                return False
+
+            @contextmanager
+            def EnvManager(self, **_kwargs: object):
+                yield
+
+        with tempfile.TemporaryDirectory() as tmp_root, tempfile.TemporaryDirectory() as tmp_outside:
+            root = os.path.realpath(tmp_root)
+            outside = os.path.realpath(tmp_outside)
+            out_fc = str(Path(root) / "out.shp")
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                    "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+                    "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                },
+                clear=True,
+            ):
+                # 1. Layer ref in output slot rejected BEFORE calling map_obj.listLayers()!
+                map_obj = _CountingMap()
+                with self.assertRaisesRegex(RuntimeError, "输出参数.*禁止传入图层/表引用"):
+                    live_analysis.run_current_analysis(
+                        _Arcpy(),
+                        map_obj,
+                        "analysis.Buffer",
+                        {"out_feature_class": {"layer": "Roads"}, "in_features": {"layer": "Roads"}},
+                    )
+                self.assertEqual(map_obj.list_layers_calls, 0)
+
+                # 2. Unknown key carrying path-like value rejected!
+                with self.assertRaisesRegex(RuntimeError, "未知参数.*路径值"):
+                    live_analysis.run_current_analysis(
+                        _Arcpy(),
+                        map_obj,
+                        "analysis.Buffer",
+                        {
+                            "in_features": {"layer": "Roads"},
+                            "out_feature_class": out_fc,
+                            "sneaky_target": str(Path(outside) / "evil.shp"),
+                        },
+                    )
+
+                # 3. Layer ref rejected in path-only slot (JSONToFeatures.in_json_file) before lookup!
+                map_obj2 = _CountingMap()
+                with self.assertRaisesRegex(RuntimeError, "不允许使用 layer 引用"):
+                    live_analysis.run_current_analysis(
+                        _Arcpy(),
+                        map_obj2,
+                        "conversion.JSONToFeatures",
+                        {
+                            "in_json_file": {"layer": "Roads"},
+                            "out_features": out_fc,
+                        },
+                    )
+                self.assertEqual(map_obj2.list_layers_calls, 0)
+
+                # 4. SpatialJoin.target_features must enforce INPUT_ROOTS containment!
+                with self.assertRaisesRegex(RuntimeError, "ARCGIS_PRO_MCP_INPUT_ROOTS"):
+                    live_analysis.run_current_analysis(
+                        _Arcpy(),
+                        map_obj2,
+                        "analysis.SpatialJoin",
+                        {
+                            "target_features": str(Path(outside) / "outside.shp"),
+                            "join_features": {"layer": "Roads"},
+                            "out_feature_class": out_fc,
+                        },
+                    )
+
+    def test_derived_outputs_outside_controlled_targets_are_never_added_to_map(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_root, tempfile.TemporaryDirectory() as tmp_outside:
+            root = os.path.realpath(tmp_root)
+            outside = os.path.realpath(tmp_outside)
+            expected_out = os.path.normpath(str(Path(root) / "buf.shp"))
+            uncontrolled_out = os.path.normpath(str(Path(outside) / "surprise.shp"))
+
+            class _Result:
+                messageCount = 0
+                outputCount = 2
+
+                @staticmethod
+                def getOutput(index: int) -> str:
+                    return [expected_out, uncontrolled_out][index]
+
+            class _Arcpy:
+                def __init__(self) -> None:
+                    self.ran = False
+                    self.analysis = SimpleNamespace(Buffer=self._run)
+                    self.management = SimpleNamespace(
+                        GetCount=lambda _p: SimpleNamespace(getOutput=lambda _i: "3")
+                    )
+
+                def _run(self, **_kwargs: object) -> _Result:
+                    self.ran = True
+                    return _Result()
+
+                def Exists(self, path: object) -> bool:
+                    return self.ran and str(path) in {expected_out, uncontrolled_out}
+
+                @contextmanager
+                def EnvManager(self, **_kwargs: object):
+                    yield
+
+            class _Map:
+                name = "Current"
+
+                def __init__(self) -> None:
+                    self.added: list[str] = []
+
+                @staticmethod
+                def listLayers() -> list[SimpleNamespace]:
+                    return [SimpleNamespace(name="Roads", longName="Roads", URI="layer://roads")]
+
+                @staticmethod
+                def listTables() -> list[object]:
+                    return []
+
+                def addDataFromPath(self, path: str) -> None:
+                    self.added.append(path)
+
+            map_obj = _Map()
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                    "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+                },
+                clear=True,
+            ):
+                res = live_analysis.run_current_analysis(
+                    _Arcpy(),
+                    map_obj,
+                    "analysis.Buffer",
+                    {"in_features": {"layer": "Roads"}, "out_feature_class": expected_out},
+                )
+            self.assertEqual(map_obj.added, [expected_out])
+            self.assertEqual(res["added_to_map"], [expected_out])
+            by_val = {item["value"]: item for item in res["outputs"]}
+            self.assertTrue(by_val[expected_out]["controlled"])
+            self.assertFalse(by_val[uncontrolled_out]["controlled"])
+
+    def test_allowlist_uses_verified_arcpy_module_names(self) -> None:
+        self.assertEqual(
+            set(live_analysis.TOOL_PARAMETER_CONTRACTS),
+            set(live_analysis.CURRENT_NAMED_GP_TOOLS),
+        )
+        for valid_name in (
+            "management.Dissolve",
+            "cartography.AggregatePolygons",
+            "analysis.GenerateNearTable",
+            "analysis.Statistics",
+        ):
+            self.assertIn(valid_name, live_analysis.CURRENT_NAMED_GP_TOOLS)
+        for wrong_name in (
+            "analysis.Dissolve",
+            "management.AggregatePolygons",
+            "management.GenerateNearTable",
+            "management.Statistics",
+        ):
+            self.assertNotIn(wrong_name, live_analysis.CURRENT_NAMED_GP_TOOLS)
+
+    def test_query_current_layer_truncates_large_shape_and_cell_values(self) -> None:
+        huge_wkt = "POLYGON ((" + "0 0, " * 1000 + "0 0))"
+        huge_json = '{"rings":[' + "[0,0]," * 1000 + "]}"
+        huge_wkb = b"\x01\x02" * 2000
+        huge_text = "X" * 5000
+
+        class _Cursor:
+            def __enter__(self):
+                return iter(
+                    [(1, huge_wkt, huge_json, huge_wkb, (10.5, 20.5), huge_text)]
+                )
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+        layer = SimpleNamespace(
+            name="Parcels",
+            longName="Parcels",
+            URI="layer://parcels",
+            dataSource="C:/data/parcels.shp",
+            getSelectionSet=lambda: [1],
+        )
+        map_obj = SimpleNamespace(name="Current", listLayers=lambda: [layer])
+        arcpy = SimpleNamespace(
+            ListFields=lambda _layer: [
+                SimpleNamespace(name="OBJECTID"),
+                SimpleNamespace(name="NAME"),
+            ],
+            da=SimpleNamespace(SearchCursor=lambda *_args, **_kwargs: _Cursor()),
+        )
+
+        result = live_analysis.query_current_layer(
+            arcpy,
+            map_obj,
+            "Parcels",
+            ["OBJECTID", "SHAPE@WKT", "SHAPE@JSON", "SHAPE@WKB", "SHAPE@XY", "NAME"],
+            selected_only=True,
+        )
+        self.assertTrue(result["cell_truncated"])
+        self.assertTrue(result["has_truncated_cells"])
+        self.assertTrue(result["wkt_truncated"])
+        self.assertTrue(result["geometry_truncated"])
+        row = result["rows"][0]
+        self.assertEqual(row["OBJECTID"], 1)
+        self.assertEqual(row["SHAPE@XY"], (10.5, 20.5))
+        self.assertEqual(row["truncated_fields"], ["SHAPE@WKT", "SHAPE@JSON", "SHAPE@WKB", "NAME"])
+        for field in ("SHAPE@WKT", "SHAPE@JSON", "SHAPE@WKB", "NAME"):
+            self.assertIsInstance(row[field], str)
+            self.assertEqual(len(row[field]), live_analysis._MAX_CELL + 1)
+            self.assertTrue(row[field].endswith("…"))
 
 
 if __name__ == "__main__":

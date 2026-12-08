@@ -1,6 +1,6 @@
 # ArcGIS Pro MCP Security And Paths
 
-Call `arcgis_pro_server_capabilities` and `arcgis_pro_tool_info(name="...")` in the running server. This reference explains the gates; it does not replace per-tool policy metadata.
+Call `arcgis_pro_server_capabilities` (use `compact=True` for a lightweight policy/count summary) and `arcgis_pro_tool_info(name="...")` in the running server. This reference explains the gates; it does not replace per-tool policy metadata.
 
 ## Policy Environment
 
@@ -20,13 +20,15 @@ Ordinary reads and writes are enabled by default. Set `ARCGIS_PRO_MCP_ALLOW_WRIT
 | `ARCGIS_PRO_MCP_DB_USERNAME` / `ARCGIS_PRO_MCP_DB_PASSWORD` | Dedicated server-side credentials for new database connections. A caller cannot select another environment-variable name. Credentials are not stored in the connection file by default. |
 | `ARCGIS_PRO_MCP_INPUT_ROOTS` | Optional path-list restriction for input projects, datasets, locators, network datasets, connection files, imports, and other path inputs. |
 | `ARCGIS_PRO_MCP_PROJECT_ROOTS` | Optional project-path restriction and project discovery roots. Falls back to input roots when unset. |
+| `ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT` | Optional opt-in bypass (`1`/`true`/`yes`/`on`) permitting `CURRENT` window calls when `ARCGIS_PRO_MCP_PROJECT_ROOTS` is set and the open `.aprx` is outside configured roots. Fails closed when unset. |
 | `ARCGIS_PRO_MCP_EXPORT_ROOT` | Required absolute root for exports, project copies, layer/map documents, charts, reports, sharing artifacts, and other artifact outputs. |
 | `ARCGIS_PRO_MCP_GP_OUTPUT_ROOT` | Restricts durable GP/data outputs. Many write wrappers require a configured absolute root rather than treating it as optional. |
-| `ARCGIS_PRO_MCP_ENABLE_GENERIC_GP` | Enables the standalone generic GP entry point; disabled by default. |
-| `ARCGIS_PRO_MCP_GENERIC_GP_ALLOWLIST` | Exact standalone generic GP names. An allowlist entry does not bypass typed path validation. |
+| `ARCGIS_PRO_MCP_ENABLE_GENERIC_GP` | Standalone generic GP is enabled when unset for its built-in reviewed manifest; set `0`, `false`, `no`, or `off` to disable it. |
+| `ARCGIS_PRO_MCP_GENERIC_GP_ALLOWLIST` | Deprecated and ignored. No deployment tool allowlist is required for standalone generic GP. |
 | `ARCGIS_PRO_MCP_PORTAL_ALLOWLIST` | Exact canonical HTTPS Portal targets for publishing. |
 | `ARCGIS_PRO_MCP_SERVER_ALLOWLIST` | Exact canonical HTTPS server/FeatureServer targets or exact approved `.ags` connection paths, depending on the tool. |
-| `ARCGIS_PRO_MCP_HOST_PORT` | Matches one Python CURRENT host to one MCP client. Use a distinct explicit port for each concurrent Pro instance. |
+| `ARCGIS_PRO_MCP_HOST_PORT` | Optional exact Python-host port pin. When unset, concurrent Pro hosts allocate free loopback ports and publish independent private discovery records. Explicit window selection or `CURRENT:<process_id>` identifies the target. |
+| `ARCGIS_PRO_MCP_HOST_STATE_DIR` | Optional explicit private state directory override for Python window-host discovery files. Must be a local absolute non-symlink directory with private user permissions and trusted ancestors. |
 | `ARCGIS_PRO_MCP_SDK_GP_ALLOWLIST` | Exact SDK GP tools; a tool must also have a built-in reviewed typed contract. |
 | `ARCGIS_PRO_MCP_SDK_GP_ENV_ALLOWLIST` | Allowed SDK GP environment names. Only environments implemented by the bridge contract are usable. |
 | `ARCGIS_PRO_MCP_SDK_ALLOW_EDIT_COMMANDS` | Additional gate for native undo/redo/save/discard commands. |
@@ -61,7 +63,7 @@ Obtain these values from a fresh read/preflight and echo them unchanged. Never i
 
 ## Generic And SDK GP
 
-Prefer named Python wrappers. `arcgis_pro_gp_run_tool` requires the base write gate, generic-GP enablement, an exact allowlist match, input validation, a configured GP output root, and at least one complete durable output path. It rejects output workspace/name pairs because they do not prove the final target, as well as no-output/in-place operations, existing targets, destructive tools, and code-execution tools. It runs under `overwriteOutput=False`; an allowlist entry cannot relax any of these rules.
+Prefer `arcgis_pro_gp_run_tool` for supported native file-based GP. It is enabled by default and no longer reads a deployment tool allowlist. Names must match the immutable reviewed built-in manifest reported by `generic_gp_approved_tools`; the manifest owns the security-relevant parameter contract and maps each entry to a canonical ArcPy system-toolbox callable. Live catalog entries and generated top-level aliases are not authorization or dispatch sources, so project, user, script, model, imported, and third-party tools remain discovery-only. Base write permission, input validation, a configured GP output root, and at least one complete durable output path remain required. It rejects output workspace/name pairs because they do not prove the final target, as well as no-output/in-place operations, existing targets, destructive tools, and code-execution tools. It runs under `overwriteOutput=False`. Dedicated wrappers remain necessary for operations outside this contract, checked quality workflows and project/window context.
 
 `arcgis_pro_current_map_run_analysis` follows the same new-output/root boundary while additionally accepting typed references to layers or tables in the attached map. It has a closed code allowlist and explicitly denies Calculate Field, Calculate Geometry Attributes, and Repair Geometry. Use their reviewed semantic wrappers where available.
 
@@ -86,7 +88,7 @@ Calculate Field is available only through its dedicated wrapper and accepts the 
 - Creating a new `.sde` additionally requires an exact `PLATFORM|instance` database allowlist entry. Prefer a pre-created controlled connection file. The creation tool reads only its two fixed credential variables, defaults to `DO_NOT_SAVE_USERNAME`, and requires explicit confirmation before saving credentials.
 - Utility Network validation/update operations use an exact network identity. Updating all subnetworks in a tier has an additional destructive confirmation; trace/read/export behavior must be taken from that tool's policy.
 - Attribute-rule, field-group, and contingent-value mutations are schema changes. They require a schema lock, destructive permission, exact dataset echo, and the fixed confirmation string required by the schema tool. Attribute-rule import additionally confirms the expected rule-name set; contingent-value import parses the official CSV manifest and verifies the resulting inventory.
-- Domain, subtype, attachment, topology, relationship-class, index, editor-tracking, and GlobalID operations vary in destructiveness. Inspect each exact tool instead of treating the category as one blanket permission.
+- Domain, subtype, attachment, topology, relationship-class, index, editor-tracking, and GlobalID operations vary in destructiveness. Inspect each exact tool instead of treating the category as one blanket permission. For controlled local FileGDB datasets under `ARCGIS_PRO_MCP_GP_OUTPUT_ROOT`, `arcgis_pro_add_global_ids` runs in-place with base write permission and explicit `confirm=True` (validating that feature-dataset members stay inside the same `.gdb`); enterprise `.sde` targets still require the enterprise-write gate.
 
 Use disposable or backed-up data for first-run validation. Production privileges, ownership, schema locks, version type, server version, and active edit sessions can change behavior even when local checks pass.
 
