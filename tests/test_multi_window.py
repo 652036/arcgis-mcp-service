@@ -672,6 +672,133 @@ class MultiWindowTests(unittest.TestCase):
                 self.assertEqual(result["pid"], 101)
                 self.assertEqual(len(a.calls), 1)
 
+    def test_sequential_current_proxy_calls_reuse_confirmed_snapshot_without_scan_or_probe(self):
+        a, b = self.two_hosts()
+        pro_attach.select_window(process_id=101)
+        pro_attach.host_status(process_id=202, confirm_target=True)
+        proxy = self.proxy()
+
+        with (
+            patch.object(pro_attach, "_scan_state_endpoints", wraps=pro_attach._scan_state_endpoints) as scan,
+            patch.object(pro_attach, "_probe_endpoint", wraps=pro_attach._probe_endpoint) as probe,
+        ):
+            for _ in range(10):
+                result = json.loads(proxy(aprx_path="CURRENT"))
+                self.assertEqual(result["pid"], 101)
+            explicit = json.loads(proxy(aprx_path="CURRENT:202"))
+            self.assertEqual(explicit["pid"], 202)
+            self.assertEqual(scan.call_count, 0)
+            self.assertEqual(probe.call_count, 0)
+        self.assertEqual(len(a.calls), 10)
+        self.assertEqual(len(b.calls), 1)
+
+    def test_cached_snapshot_failover_invalidates_on_project_switch_restart_env_port_and_close(self):
+        # 1. Project switch (HTTP 409 from host)
+        a, b = self.two_hosts()
+        pro_attach.select_window(process_id=101)
+        self.assertIsNotNone(pro_attach._cached_confirmed_snapshot())
+        a.state["project"] = r"C:\GIS\switched.aprx"
+        with self.assertRaisesRegex(RuntimeError, "会话或工程已变化"):
+            self.proxy()(aprx_path="CURRENT")
+        self.assertEqual(a.calls, [])
+        self.assertIsNone(pro_attach._cached_confirmed_snapshot())
+
+        # Reconfirm 101 with switched project, then test HTTP 200 host-reported project mismatch
+        pro_attach.host_status(process_id=101, confirm_target=True)
+        self.assertIsNotNone(pro_attach._cached_confirmed_snapshot())
+        expected_switched = a.state["project"]
+        a.state["project"] = r"C:\GIS\switched2.aprx"
+
+        class ProjectMismatchResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def read(self):
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "protocol_version": pro_attach.PROTOCOL_VERSION,
+                        "session_id": a.state["session_id"],
+                        "request_id": captured_req_id[0],
+                        "error": f"ArcGIS Pro 当前工程在排队期间已切换；期望 {expected_switched}，实际 {a.state['project']}。请重新读取窗口状态后再调用",
+                    }
+                ).encode("utf-8")
+
+        captured_req_id: list[str] = []
+        real_urlopen = pro_attach._urlopen_loopback
+
+        def intercept_call(req, *, timeout):
+            if req.full_url.endswith("/call"):
+                body = json.loads(req.data.decode("utf-8"))
+                captured_req_id.append(body["request_id"])
+                return ProjectMismatchResponse()
+            return real_urlopen(req, timeout=timeout)
+
+        with patch.object(pro_attach, "_urlopen_loopback", side_effect=intercept_call):
+            with self.assertRaisesRegex(RuntimeError, "会话或工程已变化"):
+                self.proxy()(aprx_path="CURRENT")
+        self.assertEqual(a.calls, [])
+        self.assertIsNone(pro_attach._cached_confirmed_snapshot())
+
+        # 2. ENV_PORT change bypasses cached snapshot and fails closed without executing
+        pro_attach.select_window(process_id=101)
+        self.assertIsNotNone(pro_attach._cached_confirmed_snapshot())
+        with patch.dict(os.environ, {pro_attach.ENV_PORT: str(b.state["port"])}, clear=False):
+            self.assertIsNone(pro_attach._cached_confirmed_snapshot())
+            with self.assertRaisesRegex(RuntimeError, "未连接|不唯一|不会自动改连"):
+                self.proxy()(aprx_path="CURRENT")
+        self.assertEqual(a.calls, [])
+        self.assertEqual(b.calls, [])
+
+        # 3. Session restart invalidates cached snapshot and fails closed
+        pro_attach.host_status(process_id=101, confirm_target=True)
+        a.state["session_id"] = secrets.token_hex(16)
+        with self.assertRaisesRegex(RuntimeError, "未连接|不唯一"):
+            self.proxy()(aprx_path="CURRENT:101")
+        self.assertEqual(a.calls, [])
+        with pro_attach.window_scope(process_id=101):
+            self.assertIsNone(pro_attach._cached_confirmed_snapshot())
+
+        # 4. Closed window invalidates cached snapshot and never switches to remaining window
+        pro_attach.select_window(process_id=202)
+        self.assertIsNotNone(pro_attach._cached_confirmed_snapshot())
+        b.httpd.shutdown()
+        b.httpd.server_close()
+        b.thread.join(timeout=2)
+        b.stopped = True
+        with self.assertRaisesRegex(RuntimeError, "不会自动改连"):
+            self.proxy()(aprx_path="CURRENT")
+        self.assertEqual(a.calls, [])
+        self.assertEqual(b.calls, [])
+        self.assertIsNone(pro_attach._cached_confirmed_snapshot())
+
+    def test_host_status_evicts_cached_snapshot_when_target_unready_or_disconnected(self):
+        a = self.host(101, r"C:\GIS\a.aprx")
+        pro_attach.select_window(process_id=101)
+        self.assertIsNotNone(pro_attach._cached_confirmed_snapshot())
+
+        a.state["ready"] = False
+        status = pro_attach.host_status(confirm_target=False)
+        self.assertTrue(status["window_attached"])
+        self.assertFalse(status["host_ready"])
+        self.assertIsNone(pro_attach._cached_confirmed_snapshot())
+
+    def test_cached_snapshot_timeout_never_reprobes_or_retries(self):
+        a = self.host(101, r"C:\GIS\a.aprx")
+        pro_attach.select_window(process_id=101)
+        with (
+            patch.object(pro_attach, "_urlopen_loopback", side_effect=TimeoutError("timed out")) as urlopen,
+            patch.object(pro_attach, "host_health") as health,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "超时"):
+                self.proxy()(aprx_path="CURRENT")
+            self.assertEqual(urlopen.call_count, 1)
+            health.assert_not_called()
+        self.assertEqual(a.calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
