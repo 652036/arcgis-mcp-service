@@ -125,13 +125,20 @@ internal sealed class LiveWindowService
         RefreshViewRequest request,
         CancellationToken cancellationToken)
     {
+        var afterDrawGeneration = await StartRefreshAsync(request).ConfigureAwait(false);
+        return await CompleteRefreshAsync(request, afterDrawGeneration, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    internal async Task<long> StartRefreshAsync(RefreshViewRequest request)
+    {
         ValidateViewRequest(request);
         if (request.WaitMilliseconds is < 1 or > 30_000)
         {
             throw new ApiException(400, "invalid_draw_wait", "waitMilliseconds must be between 1 and 30000.");
         }
 
-        var afterDrawGeneration = await QueuedTask.Run(() =>
+        return await QueuedTask.Run(() =>
         {
             var view = RequireActiveMap(request);
             RequireGeneration(request.ExpectedContextGeneration!.Value);
@@ -139,7 +146,13 @@ internal sealed class LiveWindowService
             view.Redraw(request.ClearCache);
             return generation;
         }).ConfigureAwait(false);
+    }
 
+    internal async Task<ViewMutationSnapshot> CompleteRefreshAsync(
+        RefreshViewRequest request,
+        long afterDrawGeneration,
+        CancellationToken cancellationToken)
+    {
         var drawCompleted = await _events.WaitForDrawAsync(
                 request.ExpectedMapUri,
                 afterDrawGeneration,
