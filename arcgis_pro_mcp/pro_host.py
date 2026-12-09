@@ -438,6 +438,9 @@ def _run_host_main() -> None:
     except BaseException:
         _restore_env_value(ENV_IN_HOST, previous_in_host)
         raise
+    last_context_refresh = time.monotonic()
+    event_waiters = 0
+    refresh_requested = False
     jobs: queue.Queue[_Job] = queue.Queue(maxsize=MAX_QUEUE_SIZE)
     job_registry: dict[str, _Job] = {}
     idempotency_registry: dict[str, tuple[str, str]] = {}
@@ -532,11 +535,15 @@ def _run_host_main() -> None:
             return False
 
         def do_GET(self) -> None:
+            nonlocal event_waiters, refresh_requested
             if not self._authorized():
                 return
             parsed = urlparse(self.path)
             route = parsed.path
             if route == '/health':
+                with _LIVE_COND:
+                    if not _LIVE.get('busy') and time.monotonic() - last_context_refresh >= 1.0:
+                        refresh_requested = True
                 status = _public_status(jobs)
                 with job_registry_lock:
                     status['retained_job_count'] = len(job_registry)
@@ -563,15 +570,22 @@ def _run_host_main() -> None:
                     return
                 deadline = time.monotonic() + timeout_ms / 1000
                 with _LIVE_COND:
-                    while True:
-                        revision = int(_LIVE.get('context_revision', 0))
-                        if revision > after_revision or stop.is_set():
-                            break
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        _LIVE_COND.wait(timeout=remaining)
-                    snapshot = dict(_LIVE)
+                    waiting = timeout_ms > 0
+                    if waiting:
+                        event_waiters += 1
+                    try:
+                        while True:
+                            revision = int(_LIVE.get('context_revision', 0))
+                            if revision > after_revision or stop.is_set():
+                                break
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            _LIVE_COND.wait(timeout=remaining)
+                        snapshot = dict(_LIVE)
+                    finally:
+                        if waiting:
+                            event_waiters = max(0, event_waiters - 1)
                 self._send(200, {'ok': True, 'protocol_version': PROTOCOL_VERSION, 'session_id': session_id, 'changed': revision > after_revision, 'revision': revision, 'event_source': snapshot.get('event_source', 'python_poll'), 'draw_complete_supported': snapshot.get('draw_complete_supported', False), 'project': snapshot.get('project'), 'active_view': snapshot.get('active_view'), 'last_context_change_at': snapshot.get('last_context_change_at')})
                 return
             self._send(404, {'ok': False, 'error': 'not found'})
@@ -744,18 +758,34 @@ def _run_host_main() -> None:
             return bool(getattr(arcpy.env, 'isCancelled', False))
         except Exception:
             return False
-    last_context_refresh = 0.0
+    context_dirty = False
     active_job: _Job | None = None
     active_job_accounted = True
     try:
         while not stop.is_set() and (not _gp_cancelled()):
-            now = time.monotonic()
-            if now - last_context_refresh >= 1.0:
-                _refresh_live_context()
-                last_context_refresh = now
+            with _LIVE_COND:
+                wait_timeout = 0.01 if (context_dirty or refresh_requested) else 0.25
             try:
-                job = jobs.get(timeout=0.25)
+                job = jobs.get(timeout=wait_timeout)
             except queue.Empty:
+                if stop.is_set() or _gp_cancelled():
+                    break
+                now = time.monotonic()
+                queue_empty = jobs.empty()
+                with _LIVE_COND:
+                    should_refresh = (
+                        (context_dirty and queue_empty)
+                        or (refresh_requested and queue_empty)
+                        or (event_waiters > 0 and queue_empty and now - last_context_refresh >= 1.0)
+                    )
+                if should_refresh:
+                    try:
+                        _refresh_live_context()
+                    finally:
+                        context_dirty = False
+                        with _LIVE_COND:
+                            refresh_requested = False
+                            last_context_refresh = time.monotonic()
                 continue
             active_job = job
             active_job_accounted = False
@@ -805,12 +835,12 @@ def _run_host_main() -> None:
                     result = _invoke_tool(tool, arguments, job.payload.get('environment'), current_project, current_path)
                 finally:
                     del current_project
-                _refresh_live_context()
                 with _LIVE_LOCK:
                     _LIVE['completed_calls'] = int(_LIVE['completed_calls']) + 1
                     _LIVE['last_error'] = None
                 job.finish('SUCCEEDED', result=result)
                 job.reply.put({'ok': True, 'protocol_version': PROTOCOL_VERSION, 'session_id': session_id, 'request_id': job.request_id, 'result': result})
+                context_dirty = True
             except BaseException as exc:
                 fatal = not isinstance(exc, Exception)
                 detail = safe_error(str(exc).strip(), 4000)
