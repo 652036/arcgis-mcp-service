@@ -298,13 +298,14 @@ class CheckedRasterContractTests(unittest.TestCase):
         raster.write_bytes(b"race raster")
         fp, files = checked._file_version(raster)
         asset = {"path": str(raster), "fingerprint": fp, "files": files}
-        real_copy2 = checked.shutil.copy2
+        real_copy_and_hash = checked._copy_and_hash
 
-        def inject_sidecar(src: Path, dst: Path) -> None:
-            real_copy2(src, dst)
+        def inject_sidecar(src: Path, dst: Path) -> str:
+            digest = real_copy_and_hash(src, dst)
             Path(str(raster) + ".vat.dbf").write_bytes(b"appeared-mid-snapshot")
+            return digest
 
-        with patch.object(checked.shutil, "copy2", side_effect=inject_sidecar):
+        with patch.object(checked, "_copy_and_hash", side_effect=inject_sidecar):
             with self.assertRaisesRegex(RuntimeError, "INPUT_CHANGED_BEFORE_EXECUTION"):
                 checked._snapshot(asset, self.root / "snap_race")
 
@@ -350,7 +351,7 @@ class CheckedRasterBackendTests(unittest.TestCase):
 
 
 class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
-    """Tests for per-run hash cache, streaming snapshot, and historical report index."""
+    """Tests for fresh verification, streaming snapshots, and the report index."""
 
     def setUp(self) -> None:
         self.contexts = ExitStack()
@@ -382,6 +383,7 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
     def _run_synthetic_clip(
         self,
         *,
+        run_id: str | None = None,
         source_asset: dict | None = None,
         grid_asset: dict | None = None,
         out_bytes: bytes = b"clip-output-bytes",
@@ -418,7 +420,7 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
             grd = grid_asset or checked.asset_info(str(self.grid), "GRID_REFERENCE", "synthetic grid")
             return checked.run_clip_checked(
                 arcpy,
-                run_id=str(uuid.uuid4()),
+                run_id=run_id or str(uuid.uuid4()),
                 source_asset=src,
                 grid_asset=grd,
                 clip_mode="RECTANGLE",
@@ -483,7 +485,7 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "INELIGIBLE_UPSTREAM_ASSET"):
                 checked._verify_asset(diag_asset, {"CONTINUOUS"})
 
-            # After on-demand indexing, verifying an unrelated input does not rehash legacy historical files.
+            # Indexing report metadata does not replace reading current artifact bytes.
             unrelated = checked.asset_info(str(self.source), "CONTINUOUS", "unrelated input")
             real_hash = checked._hash
             hashed_paths: list[str] = []
@@ -494,26 +496,26 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
 
             with patch.object(checked, "_hash", side_effect=track_hash):
                 checked._require_known_output_eligible(unrelated)
-            self.assertEqual(hashed_paths, [])
+            self.assertIn(str(Path(failed_run["diagnostic_raster"])), hashed_paths)
 
-    def test_streaming_snapshot_detects_mid_copy_sidecar_injection(self) -> None:
-        raster = self.root / "stream_race.tif"
-        raster.write_bytes(b"stream race payload")
-        fp, files = checked._file_version(raster)
-        asset = {"path": str(raster), "fingerprint": fp, "files": files}
-        real_copy_and_hash = checked._copy_and_hash
+    def test_inspection_reads_current_bytes_before_and_after_backend(self) -> None:
+        real_hash = checked._hash
+        operations: list[str] = []
 
-        def inject_sidecar(src: Path, dst: Path) -> str:
-            digest = real_copy_and_hash(src, dst)
-            Path(str(raster) + ".vat.dbf").write_bytes(b"mid-stream-sidecar")
-            return digest
+        def hash_file(path: Path) -> str:
+            operations.append("hash")
+            return real_hash(path)
 
-        cache = checked._RunHashCache()
-        # Prime cache with original file stat to prove sidecar discovery still runs on cached source.
-        checked._file_version(raster, hash_cache=cache)
-        with patch.object(checked, "_copy_and_hash", side_effect=inject_sidecar):
-            with self.assertRaisesRegex(RuntimeError, "INPUT_CHANGED_BEFORE_EXECUTION"):
-                checked._snapshot(asset, self.root / "snap_stream_race", hash_cache=cache)
+        def inspect_raster(_path: str) -> tuple[None, dict]:
+            operations.append("inspect")
+            return (None, self.meta)
+
+        with patch.object(checked, "_hash", side_effect=hash_file), patch.object(
+            checked, "_raster", side_effect=inspect_raster
+        ):
+            asset = checked.asset_info(str(self.source), "CONTINUOUS", "synthetic source")
+        self.assertEqual(operations, ["hash", "inspect", "hash"])
+        self.assertEqual(asset["files"][0]["sha256"], real_hash(self.source))
 
     def test_standalone_result_status_is_always_uncached(self) -> None:
         ok_run = self._run_synthetic_clip(out_bytes=b"status-out-v1", diag_bytes=b"status-diag-v1")
@@ -531,7 +533,7 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
         self.assertFalse(status["eligible_for_downstream"])
         self.assertGreaterEqual(len(calls), 1)
 
-    def test_run_clip_checked_performs_zero_historical_hashes_and_at_most_four_total_at_r20(self) -> None:
+    def test_run_clip_checked_reuses_report_metadata_and_streamed_snapshot_digests(self) -> None:
         with patch.object(checked, "_raster", return_value=(None, self.meta)):
             source_asset = checked.asset_info(str(self.source), "CONTINUOUS", "bench source")
             grid_asset = checked.asset_info(str(self.grid), "GRID_REFERENCE", "bench grid")
@@ -545,14 +547,23 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
             )
             self.assertTrue(res["eligible_for_downstream"])
 
+        checked._require_known_output_eligible(source_asset)
         real_hash = checked._hash
+        real_read_report = checked.private_state.read_private_json
         hashed_paths: list[str] = []
+        read_reports: list[str] = []
 
         def track_hash(p: Path) -> str:
             hashed_paths.append(str(p.resolve()))
             return real_hash(p)
 
-        with patch.object(checked, "_hash", side_effect=track_hash):
+        def track_read_report(p: Path, **kwargs) -> dict:
+            read_reports.append(str(p.resolve()))
+            return real_read_report(p, **kwargs)
+
+        with patch.object(checked, "_hash", side_effect=track_hash), patch.object(
+            checked.private_state, "read_private_json", side_effect=track_read_report
+        ):
             final_res = self._run_synthetic_clip(
                 source_asset=source_asset,
                 grid_asset=grid_asset,
@@ -561,14 +572,12 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
             )
         self.assertTrue(final_res["eligible_for_downstream"])
 
-        current_run_dir = str((self.root / "_analysis_runs" / final_res["run_id"]).resolve())
-        historical_hashes = [
-            p for p in hashed_paths if "_analysis_runs" in p and not p.startswith(current_run_dir)
-        ]
-        self.assertEqual(historical_hashes, [])
-        self.assertLessEqual(len(hashed_paths), 4)
-
         report_path = self.root / "_analysis_runs" / final_res["run_id"] / "report.json"
+        self.assertTrue(read_reports)
+        self.assertTrue(all(p == str(report_path) for p in read_reports))
+        for directory, raster in (("source", self.source), ("grid", self.grid)):
+            self.assertNotIn(str(report_path.parent / directory / raster.name), hashed_paths)
+        self.assertGreaterEqual(hashed_paths.count(final_res["output_raster"]), 4)
         report = checked.private_state.read_private_json(report_path, max_bytes=1048576)
         self.assertEqual(report["output_main_sha256"], real_hash(Path(final_res["output_raster"])))
         self.assertEqual(report["diagnostic_main_sha256"], real_hash(Path(final_res["diagnostic_raster"])))
@@ -576,6 +585,32 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
         self.assertIn("st_mtime_ns", report["output_raster_stat"])
         self.assertIn("st_size", report["diagnostic_raster_stat"])
         self.assertIn("st_mtime_ns", report["diagnostic_raster_stat"])
+
+    def test_final_report_records_artifact_read_errors_and_withholds_qualification(self) -> None:
+        real_hash_with_stat = checked._hash_file_with_stat
+        for artifact, filename in (("output", "result.tif"), ("diagnostic", "missing_cells.tif")):
+            with self.subTest(artifact=artifact):
+                run_id = str(uuid.uuid4())
+
+                def hash_artifact(
+                    path: Path, run_folder: str = run_id, artifact_name: str = filename
+                ) -> tuple[str, dict[str, int]]:
+                    if path.parent.name == run_folder and path.name == artifact_name:
+                        raise OSError("synthetic artifact read failure")
+                    return real_hash_with_stat(path)
+
+                with patch.object(checked, "_hash_file_with_stat", side_effect=hash_artifact):
+                    result = self._run_synthetic_clip(run_id=run_id)
+                folder = self.root / "_analysis_runs" / result["run_id"]
+                report = checked.private_state.read_private_json(folder / "report.json")
+                self.assertEqual(report["execution_status"], "SUCCEEDED")
+                self.assertEqual(report["qa_status"], "FAILED")
+                self.assertFalse(result["eligible_for_downstream"])
+                self.assertIn("synthetic artifact read failure", report["error"])
+                self.assertIn("finished_at", report)
+                self.assertFalse((folder / "qualified_asset.json").exists())
+                checks = {check["name"]: check["status"] for check in report["checks"]}
+                self.assertEqual(checks[f"{artifact}_artifact_hash"], "FAILED")
 
 
 if __name__ == "__main__":
