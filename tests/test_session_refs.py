@@ -315,7 +315,8 @@ class GpCommonAndDaReadTests(unittest.TestCase):
                 SearchCursor=MagicMock(
                     side_effect=[
                         _Cursor([(1, "alpha")]),
-                        _Cursor([(1, "alpha"), (2, "beta")]),
+                        _Cursor([(1,), (2,)]),
+                        _Cursor([(2, "beta")]),
                         _Cursor([("alpha",), ("beta",), ("alpha",)]),
                     ]
                 )
@@ -400,6 +401,364 @@ class GpCommonAndDaReadTests(unittest.TestCase):
         self.assertTrue(queried[0]["geometry_truncated"])
         summary = da_read.truncation_summary(queried)
         self.assertEqual(summary["truncated_fields"], ["NAME", "SHAPE@JSON"])
+
+    def test_da_read_query_rows_sql_pushdown_remote_database(self) -> None:
+        fields = [
+            SimpleNamespace(name="OBJECTID", type="OID"),
+            SimpleNamespace(name="NAME", type="String"),
+        ]
+
+        class _Cursor:
+            def __init__(self, rows: list[tuple[object, ...]]) -> None:
+                self._rows = rows
+
+            def __enter__(self) -> _Cursor:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def __iter__(self):
+                return iter(self._rows)
+
+        def fake_describe(path: str) -> SimpleNamespace:
+            if path == "C:/conn.sde/fds/roads":
+                return SimpleNamespace(path="C:/conn.sde/fds", catalogPath=path)
+            if path == "C:/conn.sde/fds":
+                return SimpleNamespace(path="C:/conn.sde", catalogPath=path)
+            return SimpleNamespace(workspaceType="RemoteDatabase", catalogPath=path)
+
+        search_cursor = MagicMock(
+            side_effect=[
+                _Cursor([(21, "r21", "POINT (21 0)"), (22, "r22", "POINT (22 0)")]),
+                _Cursor([(21, "r21")]),
+            ]
+        )
+        arcpy = SimpleNamespace(
+            ListFields=lambda _path: fields,
+            Describe=fake_describe,
+            AddFieldDelimiters=lambda _ds, field: f'"{field}"',
+            da=SimpleNamespace(SearchCursor=search_cursor),
+        )
+
+        rows = da_read.query_rows(
+            arcpy,
+            "C:/conn.sde/fds/roads",
+            ["OBJECTID", "NAME"],
+            where_clause="OBJECTID > 0",
+            order_by="NAME DESC",
+            max_rows=5,
+            offset=20,
+            include_shape_wkt=True,
+        )
+        self.assertEqual(
+            rows,
+            [
+                {"OBJECTID": 21, "NAME": "r21", "SHAPE@WKT": "POINT (21 0)"},
+                {"OBJECTID": 22, "NAME": "r22", "SHAPE@WKT": "POINT (22 0)"},
+            ],
+        )
+        self.assertEqual(search_cursor.call_count, 1)
+        self.assertEqual(
+            search_cursor.call_args_list[0].kwargs["sql_clause"],
+            (None, "ORDER BY NAME DESC OFFSET 20 ROWS FETCH NEXT 5 ROWS ONLY"),
+        )
+
+        rows_default_order = da_read.query_rows(
+            arcpy,
+            "C:/conn.sde/fds/roads",
+            ["OBJECTID", "NAME"],
+            max_rows=5,
+            offset=20,
+        )
+        self.assertEqual(rows_default_order, [{"OBJECTID": 21, "NAME": "r21"}])
+        self.assertEqual(
+            search_cursor.call_args_list[1].kwargs["sql_clause"],
+            (None, 'ORDER BY "OBJECTID" OFFSET 20 ROWS FETCH NEXT 5 ROWS ONLY'),
+        )
+
+    def test_da_read_query_rows_sql_pushdown_sqlite_geodatabase(self) -> None:
+        fields = [
+            SimpleNamespace(name="OBJECTID", type="OID"),
+            SimpleNamespace(name="NAME", type="String"),
+        ]
+
+        class _Cursor:
+            def __init__(self, rows: list[tuple[object, ...]]) -> None:
+                self._rows = rows
+
+            def __enter__(self) -> _Cursor:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def __iter__(self):
+                return iter(self._rows)
+
+        def fake_describe(path: str) -> SimpleNamespace:
+            if path == "C:/mobile.geodatabase/roads":
+                return SimpleNamespace(path="C:/mobile.geodatabase", catalogPath=path)
+            return SimpleNamespace(
+                workspaceType="LocalDatabase",
+                workspaceFactoryProgID="esriDataSourcesGDB.SqliteWorkspaceFactory.1",
+                catalogPath=path,
+            )
+
+        search_cursor = MagicMock(
+            side_effect=[
+                _Cursor([(11, "a")]),
+                _Cursor([(12, "b")]),
+            ]
+        )
+        arcpy = SimpleNamespace(
+            ListFields=lambda _path: fields,
+            Describe=fake_describe,
+            da=SimpleNamespace(SearchCursor=search_cursor),
+        )
+
+        rows_ordered = da_read.query_rows(
+            arcpy,
+            "C:/mobile.geodatabase/roads",
+            ["OBJECTID", "NAME"],
+            order_by="NAME",
+            max_rows=5,
+            offset=10,
+        )
+        self.assertEqual(rows_ordered, [{"OBJECTID": 11, "NAME": "a"}])
+        self.assertEqual(
+            search_cursor.call_args_list[0].kwargs["sql_clause"],
+            (None, "ORDER BY NAME LIMIT 5 OFFSET 10"),
+        )
+
+        rows_unordered = da_read.query_rows(
+            arcpy,
+            "C:/mobile.geodatabase/roads",
+            ["OBJECTID", "NAME"],
+            max_rows=5,
+            offset=10,
+        )
+        self.assertEqual(rows_unordered, [{"OBJECTID": 12, "NAME": "b"}])
+        self.assertEqual(
+            search_cursor.call_args_list[1].kwargs["sql_clause"],
+            (None, "LIMIT 5 OFFSET 10"),
+        )
+
+    def test_da_read_query_rows_sql_pushdown_falls_back_to_two_pass_oid(self) -> None:
+        fields = [
+            SimpleNamespace(name="OBJECTID", type="OID"),
+            SimpleNamespace(name="NAME", type="String"),
+        ]
+
+        class _Cursor:
+            def __init__(self, rows: list[tuple[object, ...]]) -> None:
+                self._rows = rows
+
+            def __enter__(self) -> _Cursor:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def __iter__(self):
+                return iter(self._rows)
+
+        search_cursor = MagicMock(
+            side_effect=[
+                RuntimeError("ORA-00933: SQL command not properly ended"),
+                _Cursor([(10,), (20,), (30,)]),
+                _Cursor([(30, "third"), (20, "second")]),
+            ]
+        )
+        arcpy = SimpleNamespace(
+            ListFields=lambda _path: fields,
+            Describe=lambda _path: SimpleNamespace(workspaceType="RemoteDatabase"),
+            AddFieldDelimiters=lambda _ds, field: f"[{field}]",
+            da=SimpleNamespace(SearchCursor=search_cursor),
+        )
+
+        rows = da_read.query_rows(
+            arcpy,
+            "C:/conn.sde/roads",
+            ["OBJECTID", "NAME"],
+            order_by="NAME DESC",
+            max_rows=2,
+            offset=1,
+        )
+        self.assertEqual(
+            rows,
+            [{"OBJECTID": 20, "NAME": "second"}, {"OBJECTID": 30, "NAME": "third"}],
+        )
+        self.assertEqual(search_cursor.call_count, 3)
+        self.assertEqual(search_cursor.call_args_list[1].args[1], ["OBJECTID"])
+        self.assertEqual(search_cursor.call_args_list[2].args[1], ["OBJECTID", "NAME"])
+        self.assertEqual(search_cursor.call_args_list[2].args[2], "[OBJECTID] IN (20,30)")
+
+    def test_da_read_query_rows_two_pass_oid_reorders_chunks_and_skips_deleted(self) -> None:
+        fields = [
+            SimpleNamespace(name="OBJECTID", type="OID"),
+            SimpleNamespace(name="NAME", type="String"),
+        ]
+        long_wkt = "POLYGON ((" + "0 0, " * 600 + "0 0))"
+
+        class _Cursor:
+            def __init__(self, rows: list[tuple[object, ...]]) -> None:
+                self._rows = rows
+
+            def __enter__(self) -> _Cursor:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def __iter__(self):
+                return iter(self._rows)
+
+        def fake_describe(path: str) -> SimpleNamespace:
+            if path == "C:/data.gdb/fc":
+                return SimpleNamespace(path="C:/data.gdb", catalogPath=path)
+            return SimpleNamespace(
+                workspaceType="LocalDatabase",
+                workspaceFactoryProgID="esriDataSourcesGDB.FileGDBWorkspaceFactory.1",
+                catalogPath=path,
+            )
+
+        # Pass 1 returns 602 OIDs; offset=1, max_rows=600 -> 600 page OIDs (2..601),
+        # which splits into two Pass 2 chunks (500 + 100). OID 3 is deleted before Pass 2.
+        pass1_oids = [(i,) for i in range(602, 0, -1)]
+        chunk1_rows = [
+            (oid, f"n{oid}", long_wkt if oid == 600 else "POINT (0 0)")
+            for oid in range(102, 602)
+            if oid != 599
+        ]
+        chunk2_rows = [(oid, f"n{oid}", "POINT (0 0)") for oid in range(2, 102)]
+
+        search_cursor = MagicMock(
+            side_effect=[
+                _Cursor(pass1_oids),
+                _Cursor(chunk1_rows),
+                _Cursor(chunk2_rows),
+            ]
+        )
+        arcpy = SimpleNamespace(
+            ListFields=lambda _path: fields,
+            Describe=fake_describe,
+            AddFieldDelimiters=lambda _ds, field: f'"{field}"',
+            da=SimpleNamespace(SearchCursor=search_cursor),
+        )
+
+        rows = da_read.query_rows(
+            arcpy,
+            "C:/data.gdb/fc",
+            ["NAME"],
+            order_by="OBJECTID DESC",
+            max_rows=600,
+            offset=1,
+            include_shape_wkt=True,
+        )
+        # 600 requested minus 1 deleted (OID 599) = 599 rows, in Pass 1 descending order.
+        self.assertEqual(len(rows), 599)
+        self.assertEqual(rows[0]["NAME"], "n601")
+        self.assertEqual(rows[1]["NAME"], "n600")
+        self.assertEqual(rows[2]["NAME"], "n598")
+        self.assertEqual(rows[-1]["NAME"], "n2")
+        # OBJECTID was not requested and must not leak into returned dicts.
+        self.assertNotIn("OBJECTID", rows[0])
+        self.assertTrue(rows.has_truncated_cells)
+        self.assertTrue(rows.wkt_truncated)
+        self.assertEqual(rows.truncated_row_count, 1)
+        self.assertEqual(search_cursor.call_count, 3)
+        self.assertEqual(search_cursor.call_args_list[0].args[1], ["OBJECTID"])
+        self.assertEqual(search_cursor.call_args_list[1].args[1], ["OBJECTID", "NAME", "SHAPE@WKT"])
+        self.assertTrue(search_cursor.call_args_list[1].args[2].startswith('"OBJECTID" IN ('))
+        self.assertTrue(search_cursor.call_args_list[2].args[2].startswith('"OBJECTID" IN ('))
+
+    def test_da_read_query_rows_two_pass_oid_past_end_skips_second_pass(self) -> None:
+        fields = [
+            SimpleNamespace(name="OBJECTID", type="OID"),
+            SimpleNamespace(name="NAME", type="String"),
+        ]
+
+        class _Cursor:
+            def __init__(self, rows: list[tuple[object, ...]]) -> None:
+                self._rows = rows
+
+            def __enter__(self) -> _Cursor:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def __iter__(self):
+                return iter(self._rows)
+
+        search_cursor = MagicMock(side_effect=[_Cursor([(1,), (2,)])])
+        arcpy = SimpleNamespace(
+            ListFields=lambda _path: fields,
+            da=SimpleNamespace(SearchCursor=search_cursor),
+        )
+
+        rows = da_read.query_rows(arcpy, "C:/data.gdb/fc", ["OBJECTID", "NAME"], offset=5, max_rows=10)
+        self.assertEqual(rows, [])
+        self.assertFalse(rows.has_truncated_cells)
+        self.assertEqual(search_cursor.call_count, 1)
+        self.assertEqual(search_cursor.call_args_list[0].args[1], ["OBJECTID"])
+
+    def test_da_read_query_rows_single_pass_for_oid_only_non_oid_and_duplicate_oids(self) -> None:
+        class _Cursor:
+            def __init__(self, rows: list[tuple[object, ...]]) -> None:
+                self._rows = rows
+
+            def __enter__(self) -> _Cursor:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def __iter__(self):
+                return iter(self._rows)
+
+        # 1. OID-only query stays single-pass even when offset > 0.
+        oid_fields = [
+            SimpleNamespace(name="OBJECTID", type="OID"),
+            SimpleNamespace(name="NAME", type="String"),
+        ]
+        sc_oid_only = MagicMock(side_effect=[_Cursor([(1,), (2,), (3,)])])
+        arcpy_oid_only = SimpleNamespace(
+            ListFields=lambda _p: oid_fields,
+            da=SimpleNamespace(SearchCursor=sc_oid_only),
+        )
+        rows_oid_only = da_read.query_rows(arcpy_oid_only, "C:/data.gdb/fc", ["OBJECTID"], offset=1, max_rows=2)
+        self.assertEqual(rows_oid_only, [{"OBJECTID": 2}, {"OBJECTID": 3}])
+        self.assertEqual(sc_oid_only.call_count, 1)
+
+        # 2. Non-OID table stays single-pass.
+        no_oid_fields = [SimpleNamespace(name="NAME", type="String")]
+        sc_no_oid = MagicMock(side_effect=[_Cursor([("a",), ("b",), ("c",)])])
+        arcpy_no_oid = SimpleNamespace(
+            ListFields=lambda _p: no_oid_fields,
+            da=SimpleNamespace(SearchCursor=sc_no_oid),
+        )
+        rows_no_oid = da_read.query_rows(arcpy_no_oid, "C:/data/table.csv", ["NAME"], offset=1, max_rows=2)
+        self.assertEqual(rows_no_oid, [{"NAME": "b"}, {"NAME": "c"}])
+        self.assertEqual(sc_no_oid.call_count, 1)
+
+        # 3. Duplicate OIDs from joins fall back to single-pass without dropping rows.
+        sc_dup = MagicMock(
+            side_effect=[
+                _Cursor([(1,), (2,), (2,)]),
+                _Cursor([(1, "a"), (2, "b1"), (2, "b2")]),
+            ]
+        )
+        arcpy_dup = SimpleNamespace(
+            ListFields=lambda _p: oid_fields,
+            da=SimpleNamespace(SearchCursor=sc_dup),
+        )
+        rows_dup = da_read.query_rows(arcpy_dup, "C:/data.gdb/joined", ["OBJECTID", "NAME"], offset=1, max_rows=2)
+        self.assertEqual(rows_dup, [{"OBJECTID": 2, "NAME": "b1"}, {"OBJECTID": 2, "NAME": "b2"}])
+        self.assertEqual(sc_dup.call_count, 2)
+        self.assertEqual(sc_dup.call_args_list[0].args[1], ["OBJECTID"])
+        self.assertEqual(sc_dup.call_args_list[1].args[1], ["OBJECTID", "NAME"])
 
 
 if __name__ == "__main__":
