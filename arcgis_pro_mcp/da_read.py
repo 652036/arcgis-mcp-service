@@ -172,23 +172,10 @@ def _build_sql_pagination_clause(
     order_by: str,
     skip: int,
     cap: int,
-    *,
-    arcpy: Any,
-    dataset_path: str,
-    oid_field: str | None,
-) -> tuple[None, str] | None:
+) -> tuple[None, str]:
     if dialect == 'sqlite':
-        if order_by:
-            return (None, f'ORDER BY {order_by} LIMIT {cap} OFFSET {skip}')
-        return (None, f'LIMIT {cap} OFFSET {skip}')
-    if dialect == 'ansi':
-        effective_order = order_by
-        if not effective_order and oid_field:
-            effective_order = _delimit_field(arcpy, dataset_path, oid_field)
-        if not effective_order:
-            return None
-        return (None, f'ORDER BY {effective_order} OFFSET {skip} ROWS FETCH NEXT {cap} ROWS ONLY')
-    return None
+        return (None, f'ORDER BY {order_by} LIMIT {cap} OFFSET {skip}')
+    return (None, f'ORDER BY {order_by} OFFSET {skip} ROWS FETCH NEXT {cap} ROWS ONLY')
 
 def _collect_sampled_rows(cursor_fields: list[str], rows_iter: Iterable[Any], existing_fields: set[str]) -> SampledRows:
     rows_out: list[dict[str, Any]] = []
@@ -248,6 +235,8 @@ def _query_rows_two_pass_oid(
     for start in range(0, len(page_oids), _OID_IN_CHUNK_SIZE):
         chunk = page_oids[start:start + _OID_IN_CHUNK_SIZE]
         oid_where = _oid_where_clause(arcpy, dataset_path, oid_field, chunk)
+        if where_clause:
+            oid_where = f'({where_clause}) AND ({oid_where})'
         with arcpy.da.SearchCursor(dataset_path, fetch_fields, oid_where) as cur:
             for row in cur:
                 row_oid = row[oid_idx]
@@ -255,7 +244,9 @@ def _query_rows_two_pass_oid(
                     return None
                 fetched_by_oid[row_oid] = row if oid_in_cursor else row[1:]
 
-    ordered_rows = (fetched_by_oid[oid] for oid in page_oids if oid in fetched_by_oid)
+    if fetched_by_oid.keys() != set(page_oids):
+        return None
+    ordered_rows = (fetched_by_oid[oid] for oid in page_oids)
     return _collect_sampled_rows(cursor_fields, ordered_rows, existing_fields)
 
 def query_rows(arcpy: Any, dataset_path: str, fields: list[str], where_clause: str='', order_by: str='', max_rows: int=100, offset: int=0, include_shape_wkt: bool=False, include_shape_json: bool=False) -> SampledRows:
@@ -291,41 +282,29 @@ def query_rows(arcpy: Any, dataset_path: str, fields: list[str], where_clause: s
     existing_fields = set(cursor_fields)
     where_arg = w or None
     sql_clause = (None, f'ORDER BY {ob}') if ob else None
-    oid_field = _find_oid_field(types)
-
-    if skip > 0:
+    # Changing the SELECT or SQL suffix can change a cursor's implicit order.
+    if skip > 0 and ob:
         dialect = _detect_sql_pagination_dialect(arcpy, dataset_path)
         if dialect is not None:
-            paged_clause = _build_sql_pagination_clause(
-                dialect,
-                ob,
-                skip,
-                cap,
-                arcpy=arcpy,
-                dataset_path=dataset_path,
-                oid_field=oid_field,
-            )
-            if paged_clause is not None:
-                try:
-                    with arcpy.da.SearchCursor(dataset_path, cursor_fields, where_arg, sql_clause=paged_clause) as cur:
-                        return _collect_sampled_rows(cursor_fields, itertools.islice(cur, cap), existing_fields)
-                except Exception:
-                    pass
+            paged_clause = _build_sql_pagination_clause(dialect, ob, skip, cap)
+            try:
+                with arcpy.da.SearchCursor(dataset_path, cursor_fields, where_arg, sql_clause=paged_clause) as cur:
+                    return _collect_sampled_rows(cursor_fields, itertools.islice(cur, cap), existing_fields)
+            except Exception:
+                pass
 
+        oid_field = _find_oid_field(types)
         if oid_field is not None and any(f != oid_field for f in cursor_fields):
-            two_pass_rows = _query_rows_two_pass_oid(
-                arcpy,
-                dataset_path,
-                cursor_fields,
-                oid_field,
-                where_arg,
-                sql_clause,
-                skip,
-                cap,
-                existing_fields,
-            )
-            if two_pass_rows is not None:
-                return two_pass_rows
+            try:
+                two_pass_rows = _query_rows_two_pass_oid(
+                    arcpy, dataset_path, cursor_fields, oid_field, where_arg, sql_clause, skip, cap, existing_fields,
+                )
+            except Exception:
+                # Some sources reject OID-only ordering or a synthesized IN predicate.
+                pass
+            else:
+                if two_pass_rows is not None:
+                    return two_pass_rows
 
     return _query_rows_single_pass(arcpy, dataset_path, cursor_fields, where_arg, sql_clause, skip, cap, existing_fields)
 

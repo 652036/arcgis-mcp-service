@@ -315,8 +315,7 @@ class GpCommonAndDaReadTests(unittest.TestCase):
                 SearchCursor=MagicMock(
                     side_effect=[
                         _Cursor([(1, "alpha")]),
-                        _Cursor([(1,), (2,)]),
-                        _Cursor([(2, "beta")]),
+                        _Cursor([(1, "alpha"), (2, "beta")]),
                         _Cursor([("alpha",), ("beta",), ("alpha",)]),
                     ]
                 )
@@ -431,7 +430,7 @@ class GpCommonAndDaReadTests(unittest.TestCase):
         search_cursor = MagicMock(
             side_effect=[
                 _Cursor([(21, "r21", "POINT (21 0)"), (22, "r22", "POINT (22 0)")]),
-                _Cursor([(21, "r21")]),
+                _Cursor([(22, "native first"), (21, "native second")]),
             ]
         )
         arcpy = SimpleNamespace(
@@ -469,13 +468,10 @@ class GpCommonAndDaReadTests(unittest.TestCase):
             "C:/conn.sde/fds/roads",
             ["OBJECTID", "NAME"],
             max_rows=5,
-            offset=20,
+            offset=1,
         )
-        self.assertEqual(rows_default_order, [{"OBJECTID": 21, "NAME": "r21"}])
-        self.assertEqual(
-            search_cursor.call_args_list[1].kwargs["sql_clause"],
-            (None, 'ORDER BY "OBJECTID" OFFSET 20 ROWS FETCH NEXT 5 ROWS ONLY'),
-        )
+        self.assertEqual(rows_default_order, [{"OBJECTID": 21, "NAME": "native second"}])
+        self.assertIsNone(search_cursor.call_args_list[1].kwargs["sql_clause"])
 
     def test_da_read_query_rows_sql_pushdown_sqlite_geodatabase(self) -> None:
         fields = [
@@ -508,7 +504,7 @@ class GpCommonAndDaReadTests(unittest.TestCase):
         search_cursor = MagicMock(
             side_effect=[
                 _Cursor([(11, "a")]),
-                _Cursor([(12, "b")]),
+                _Cursor([(13, "native first"), (12, "native second")]),
             ]
         )
         arcpy = SimpleNamespace(
@@ -536,13 +532,10 @@ class GpCommonAndDaReadTests(unittest.TestCase):
             "C:/mobile.geodatabase/roads",
             ["OBJECTID", "NAME"],
             max_rows=5,
-            offset=10,
+            offset=1,
         )
-        self.assertEqual(rows_unordered, [{"OBJECTID": 12, "NAME": "b"}])
-        self.assertEqual(
-            search_cursor.call_args_list[1].kwargs["sql_clause"],
-            (None, "LIMIT 5 OFFSET 10"),
-        )
+        self.assertEqual(rows_unordered, [{"OBJECTID": 12, "NAME": "native second"}])
+        self.assertIsNone(search_cursor.call_args_list[1].kwargs["sql_clause"])
 
     def test_da_read_query_rows_sql_pushdown_falls_back_to_two_pass_oid(self) -> None:
         fields = [
@@ -581,6 +574,7 @@ class GpCommonAndDaReadTests(unittest.TestCase):
             arcpy,
             "C:/conn.sde/roads",
             ["OBJECTID", "NAME"],
+            where_clause="OBJECTID > 0 OR NAME IS NULL",
             order_by="NAME DESC",
             max_rows=2,
             offset=1,
@@ -592,9 +586,12 @@ class GpCommonAndDaReadTests(unittest.TestCase):
         self.assertEqual(search_cursor.call_count, 3)
         self.assertEqual(search_cursor.call_args_list[1].args[1], ["OBJECTID"])
         self.assertEqual(search_cursor.call_args_list[2].args[1], ["OBJECTID", "NAME"])
-        self.assertEqual(search_cursor.call_args_list[2].args[2], "[OBJECTID] IN (20,30)")
+        self.assertEqual(
+            search_cursor.call_args_list[2].args[2],
+            "(OBJECTID > 0 OR NAME IS NULL) AND ([OBJECTID] IN (20,30))",
+        )
 
-    def test_da_read_query_rows_two_pass_oid_reorders_chunks_and_skips_deleted(self) -> None:
+    def test_da_read_query_rows_two_pass_oid_reorders_chunks(self) -> None:
         fields = [
             SimpleNamespace(name="OBJECTID", type="OID"),
             SimpleNamespace(name="NAME", type="String"),
@@ -623,13 +620,11 @@ class GpCommonAndDaReadTests(unittest.TestCase):
                 catalogPath=path,
             )
 
-        # Pass 1 returns 602 OIDs; offset=1, max_rows=600 -> 600 page OIDs (2..601),
-        # which splits into two Pass 2 chunks (500 + 100). OID 3 is deleted before Pass 2.
+        # Offset 1 over 602 OIDs selects IDs 2..601 in two chunks (500 + 100).
         pass1_oids = [(i,) for i in range(602, 0, -1)]
         chunk1_rows = [
             (oid, f"n{oid}", long_wkt if oid == 600 else "POINT (0 0)")
             for oid in range(102, 602)
-            if oid != 599
         ]
         chunk2_rows = [(oid, f"n{oid}", "POINT (0 0)") for oid in range(2, 102)]
 
@@ -656,11 +651,10 @@ class GpCommonAndDaReadTests(unittest.TestCase):
             offset=1,
             include_shape_wkt=True,
         )
-        # 600 requested minus 1 deleted (OID 599) = 599 rows, in Pass 1 descending order.
-        self.assertEqual(len(rows), 599)
+        self.assertEqual(len(rows), 600)
         self.assertEqual(rows[0]["NAME"], "n601")
         self.assertEqual(rows[1]["NAME"], "n600")
-        self.assertEqual(rows[2]["NAME"], "n598")
+        self.assertEqual(rows[2]["NAME"], "n599")
         self.assertEqual(rows[-1]["NAME"], "n2")
         # OBJECTID was not requested and must not leak into returned dicts.
         self.assertNotIn("OBJECTID", rows[0])
@@ -698,7 +692,9 @@ class GpCommonAndDaReadTests(unittest.TestCase):
             da=SimpleNamespace(SearchCursor=search_cursor),
         )
 
-        rows = da_read.query_rows(arcpy, "C:/data.gdb/fc", ["OBJECTID", "NAME"], offset=5, max_rows=10)
+        rows = da_read.query_rows(
+            arcpy, "C:/data.gdb/fc", ["OBJECTID", "NAME"], order_by="OBJECTID", offset=5, max_rows=10,
+        )
         self.assertEqual(rows, [])
         self.assertFalse(rows.has_truncated_cells)
         self.assertEqual(search_cursor.call_count, 1)
@@ -754,11 +750,31 @@ class GpCommonAndDaReadTests(unittest.TestCase):
             ListFields=lambda _p: oid_fields,
             da=SimpleNamespace(SearchCursor=sc_dup),
         )
-        rows_dup = da_read.query_rows(arcpy_dup, "C:/data.gdb/joined", ["OBJECTID", "NAME"], offset=1, max_rows=2)
+        rows_dup = da_read.query_rows(
+            arcpy_dup, "C:/data.gdb/joined", ["OBJECTID", "NAME"], order_by="OBJECTID", offset=1, max_rows=2,
+        )
         self.assertEqual(rows_dup, [{"OBJECTID": 2, "NAME": "b1"}, {"OBJECTID": 2, "NAME": "b2"}])
         self.assertEqual(sc_dup.call_count, 2)
         self.assertEqual(sc_dup.call_args_list[0].args[1], ["OBJECTID"])
         self.assertEqual(sc_dup.call_args_list[1].args[1], ["OBJECTID", "NAME"])
+
+        # A rejected IN predicate or a disappearing row must not fail or shorten the page.
+        for second_pass in (RuntimeError("IN predicate unsupported"), _Cursor([(2, "b")])):
+            with self.subTest(second_pass=type(second_pass).__name__):
+                search_cursor = MagicMock(side_effect=[
+                    _Cursor([(1,), (2,), (3,)]),
+                    second_pass,
+                    _Cursor([(1, "a"), (2, "b"), (4, "d")]),
+                ])
+                arcpy_dup.da.SearchCursor = search_cursor
+                rows = da_read.query_rows(
+                    arcpy_dup, "C:/data.gdb/fc", ["OBJECTID", "NAME"],
+                    where_clause="OBJECTID > 0", order_by="OBJECTID", offset=1, max_rows=2,
+                )
+                self.assertEqual(rows, [{"OBJECTID": 2, "NAME": "b"}, {"OBJECTID": 4, "NAME": "d"}])
+                self.assertEqual(search_cursor.call_count, 3)
+                self.assertEqual(search_cursor.call_args.args[2], "OBJECTID > 0")
+                self.assertEqual(search_cursor.call_args.kwargs["sql_clause"], (None, "ORDER BY OBJECTID"))
 
 
 if __name__ == "__main__":
