@@ -644,11 +644,17 @@ class ServerToolTests(unittest.TestCase):
             "arcgis_pro_sdk_release_project_lease",
             "arcgis_pro_window_job_submit",
             "arcgis_pro_window_job_cancel",
-            "arcgis_pro_export_attribute_rules",
-            "arcgis_pro_export_contingent_values",
         )
         for name in no_write_gate_tools:
             self.assertNotIn(name, payload["tools_require_allow_write"])
+        for name in (
+            "arcgis_pro_export_attribute_rules",
+            "arcgis_pro_export_contingent_values",
+            "arcgis_pro_export_layout_pdf",
+            "arcgis_pro_export_layout_image",
+            "arcgis_pro_export_subnetwork",
+        ):
+            self.assertIn(name, payload["tools_require_allow_write"])
 
         policy_catalog = payload["tool_policy"]
         expected_write = {

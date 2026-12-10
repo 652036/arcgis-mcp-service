@@ -384,7 +384,10 @@ class ToolProtocolTests(unittest.TestCase):
             export_rule_gates = by_name["arcgis_pro_export_attribute_rules"].meta[
                 "arcgisPro"
             ]["gates"]
-            self.assertEqual(export_rule_gates, ["ARCGIS_PRO_MCP_EXPORT_ROOT"])
+            self.assertEqual(
+                export_rule_gates,
+                ["ARCGIS_PRO_MCP_ALLOW_WRITE", "ARCGIS_PRO_MCP_EXPORT_ROOT"],
+            )
 
             list_maps_annotations = by_name["arcgis_pro_list_maps"].annotations
             self.assertTrue(

@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager, suppress
 from typing import Any
 
-from arcgis_pro_mcp._gp_common import gp_io
+from arcgis_pro_mcp._gp_common import gp_io, output_target_exists, overwrite_disabled, require_new_output
 from arcgis_pro_mcp.paths import (
     require_allow_write,
     require_gp_output_root_mandatory,
@@ -16,24 +15,12 @@ from arcgis_pro_mcp.paths import (
 
 _GDB_CONTAINER_EXTENSIONS = frozenset({'.gdb', '.geodatabase', '.mdb', '.gpkg', '.sqlite'})
 
-@contextmanager
-def _overwrite_disabled(arcpy: Any):
-    manager = getattr(arcpy, 'EnvManager', None)
-    if not callable(manager):
-        raise RuntimeError('当前 ArcPy 缺少 EnvManager，无法强制 overwriteOutput=False')
-    with manager(overwriteOutput=False):
-        yield
+_overwrite_disabled = overwrite_disabled
 
 def _is_geodatabase_workspace(workspace_path: str) -> bool:
     return os.path.splitext(workspace_path)[1].lower() in _GDB_CONTAINER_EXTENSIONS
 
-def _target_exists(arcpy: Any, path: str) -> bool:
-    exists = getattr(arcpy, 'Exists', None)
-    if callable(exists):
-        with suppress(Exception):
-            if bool(exists(path)):
-                return True
-    return os.path.lexists(path)
+_target_exists = output_target_exists
 
 def _prepare_table_target(arcpy: Any, out_path: str, out_name: str) -> tuple[str, str, str]:
     op = validate_gp_output_path(out_path, 'out_path')
@@ -70,7 +57,7 @@ def _prepare_table_target(arcpy: Any, out_path: str, out_name: str) -> tuple[str
     return (op, on, target)
 
 def _run_table_to_table_checked(arcpy: Any, inf: str, op: str, on: str, target: str) -> str:
-    with _overwrite_disabled(arcpy):
+    with overwrite_disabled(arcpy):
         result = arcpy.conversion.TableToTable(inf, op, on)
     get_output = getattr(result, 'getOutput', None)
     if callable(get_output):
@@ -99,37 +86,49 @@ def run_import_csv_to_table(arcpy: Any, in_csv: str, out_path: str, out_name: st
     return _run_table_to_table_checked(arcpy, inf, op, on, target)
 
 def run_excel_to_table(arcpy: Any, input_excel: str, out_table: str, sheet: str='') -> None:
-    inf, out = gp_io(input_excel, out_table, 'input_excel', 'out_table')
+    inf, out = gp_io(input_excel, out_table, 'input_excel', 'out_table', arcpy=arcpy)
     sh = (sheet or '').strip()
-    if sh:
-        arcpy.conversion.ExcelToTable(inf, out, sh)
-    else:
-        arcpy.conversion.ExcelToTable(inf, out)
+    with overwrite_disabled(arcpy):
+        if sh:
+            arcpy.conversion.ExcelToTable(inf, out, sh)
+        else:
+            arcpy.conversion.ExcelToTable(inf, out)
 
 def run_table_to_excel(arcpy: Any, in_table: str, output_excel: str) -> None:
-    inf, out = gp_io(in_table, output_excel, 'in_table', 'output_excel')
-    arcpy.conversion.TableToExcel(inf, out)
+    inf, out = gp_io(in_table, output_excel, 'in_table', 'output_excel', arcpy=arcpy)
+    with overwrite_disabled(arcpy):
+        arcpy.conversion.TableToExcel(inf, out)
 
 def run_xy_table_to_point(arcpy: Any, in_table: str, out_feature_class: str, x_field: str, y_field: str, spatial_reference_wkid: int=4326) -> None:
-    inf, out = gp_io(in_table, out_feature_class, 'in_table', 'out_feature_class')
+    inf, out = gp_io(in_table, out_feature_class, 'in_table', 'out_feature_class', arcpy=arcpy)
     xf = x_field.strip()
     yf = y_field.strip()
     if not xf or not yf:
         raise RuntimeError('x_field 和 y_field 不能为空')
     sr = arcpy.SpatialReference(int(spatial_reference_wkid))
-    arcpy.management.XYTableToPoint(inf, out, xf, yf, coordinate_system=sr)
+    with overwrite_disabled(arcpy):
+        arcpy.management.XYTableToPoint(inf, out, xf, yf, coordinate_system=sr)
 
 def run_json_to_features(arcpy: Any, in_json_file: str, out_features: str) -> None:
-    inf, out = gp_io(in_json_file, out_features, 'in_json_file', 'out_features')
-    arcpy.conversion.JSONToFeatures(inf, out)
+    inf, out = gp_io(in_json_file, out_features, 'in_json_file', 'out_features', arcpy=arcpy)
+    with overwrite_disabled(arcpy):
+        arcpy.conversion.JSONToFeatures(inf, out)
 
 def run_features_to_json(arcpy: Any, in_features: str, out_json_file: str, format_json: bool=True, include_z_values: bool=False, include_m_values: bool=False) -> None:
-    inf, out = gp_io(in_features, out_json_file, 'in_features', 'out_json_file')
-    arcpy.conversion.FeaturesToJSON(inf, out, format_json='FORMATTED' if format_json else 'NOT_FORMATTED', include_z_values='Z_VALUES' if include_z_values else 'NO_Z_VALUES', include_m_values='M_VALUES' if include_m_values else 'NO_M_VALUES')
+    inf, out = gp_io(in_features, out_json_file, 'in_features', 'out_json_file', arcpy=arcpy)
+    with overwrite_disabled(arcpy):
+        arcpy.conversion.FeaturesToJSON(inf, out, format_json='FORMATTED' if format_json else 'NOT_FORMATTED', include_z_values='Z_VALUES' if include_z_values else 'NO_Z_VALUES', include_m_values='M_VALUES' if include_m_values else 'NO_M_VALUES')
 
 def run_kml_to_layer(arcpy: Any, in_kml_file: str, output_folder: str) -> None:
-    inf, out = gp_io(in_kml_file, output_folder, 'in_kml_file', 'output_folder')
-    arcpy.conversion.KMLToLayer(inf, out)
+    inf, out = gp_io(in_kml_file, output_folder, 'in_kml_file', 'output_folder', arcpy=arcpy, allow_existing_output=True)
+    stem = os.path.splitext(os.path.basename(inf.rstrip('/\\')))[0]
+    if stem:
+        clean_stem = validate_output_name(stem, 'in_kml_file')
+        for ext in ('.gdb', '.lyrx'):
+            target = validate_gp_output_path(os.path.join(out, f'{clean_stem}{ext}'), 'output_folder', create_parent=False)
+            require_new_output(arcpy, target, 'output_folder')
+    with overwrite_disabled(arcpy):
+        arcpy.conversion.KMLToLayer(inf, out)
 
 def run_feature_class_to_shapefile(arcpy: Any, input_features: list[str], output_folder: str) -> None:
     require_allow_write()
@@ -138,4 +137,11 @@ def run_feature_class_to_shapefile(arcpy: Any, input_features: list[str], output
         raise RuntimeError('input_features 不能为空')
     ins = [validate_input_path_optional(p, f'input_{i}') for i, p in enumerate(input_features)]
     out = validate_gp_output_path(output_folder, 'output_folder')
-    arcpy.conversion.FeatureClassToShapefile(ins, out)
+    for item in ins:
+        stem = os.path.splitext(os.path.basename(item.rstrip('/\\')))[0]
+        if stem:
+            clean_stem = validate_output_name(stem, 'input_features')
+            target = validate_gp_output_path(os.path.join(out, f'{clean_stem}.shp'), 'output_folder', create_parent=False)
+            require_new_output(arcpy, target, 'output_folder')
+    with overwrite_disabled(arcpy):
+        arcpy.conversion.FeatureClassToShapefile(ins, out)

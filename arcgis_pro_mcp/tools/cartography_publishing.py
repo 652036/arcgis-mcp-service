@@ -108,7 +108,7 @@ def arcgis_pro_mapframe_extent(aprx_path: str, layout_name: str, mapframe_name: 
     return json.dumps(out, ensure_ascii=False, indent=2)
 @tool(name='arcgis_pro_export_layout_pdf')
 def arcgis_pro_export_layout_pdf(aprx_path: str, layout_name: str, output_pdf_path: str, resolution_dpi: int=300) -> str:
-    _, project, path, layout = open_layout(aprx_path, layout_name)
+    _, project, path, layout = open_layout(aprx_path, layout_name, write=True)
     out_path = _srv.validate_new_output_in_export_root(output_pdf_path, 'output_pdf_path')
     if not out_path.lower().endswith('.pdf'):
         raise RuntimeError('output_pdf_path 应以 .pdf 结尾')
@@ -129,7 +129,7 @@ def _clamp_dpi(resolution_dpi: int) -> int:
         raise RuntimeError('resolution_dpi 必须为整数') from e
 @tool(name='arcgis_pro_export_layout_image')
 def arcgis_pro_export_layout_image(aprx_path: str, layout_name: str, output_path: str, image_format: str='png', resolution_dpi: int=300, jpeg_quality: int=90, transparent_background: bool=False, world_file: bool=False) -> str:
-    _, project, path, layout = open_layout(aprx_path, layout_name)
+    _, project, path, layout = open_layout(aprx_path, layout_name, write=True)
     out_path = _srv.validate_new_output_in_export_root(output_path, 'output_path')
     fmt = image_format.strip().lower()
     dpi = _srv._clamp_dpi(resolution_dpi)

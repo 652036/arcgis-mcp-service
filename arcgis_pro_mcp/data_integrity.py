@@ -16,7 +16,13 @@ from typing import Any
 from arcgis_pro_mcp._gp_common import gp_messages as _messages
 from arcgis_pro_mcp._gp_common import management_tool, require_exists, require_schema_lock, required_text
 from arcgis_pro_mcp._gp_common import validated_enum as _enum
-from arcgis_pro_mcp.paths import require_allow_destructive, validate_input_path_optional, validate_output_in_export_root
+from arcgis_pro_mcp.arcade import validate_safe_attribute_rule_expression
+from arcgis_pro_mcp.paths import (
+    require_allow_destructive,
+    require_allow_write,
+    validate_input_path_optional,
+    validate_output_in_export_root,
+)
 
 SCHEMA_MUTATION_CONFIRMATION = 'CONFIRM_DATA_INTEGRITY_SCHEMA_MUTATION'
 _RULE_TYPES = frozenset({'CALCULATION', 'CONSTRAINT', 'VALIDATION'})
@@ -156,6 +162,7 @@ def list_attribute_rules(arcpy: Any, dataset_path: str) -> dict[str, Any]:
     return {'dataset_path': path, 'rules': rules, 'rule_count': len(rules), 'source_api': 'arcpy.Describe(...).attributeRules', 'verified': True}
 
 def _export_path(output_path: str, label: str) -> str:
+    require_allow_write()
     export_root = os.environ.get('ARCGIS_PRO_MCP_EXPORT_ROOT', '').strip().strip('"')
     if not export_root:
         raise RuntimeError(f'{label} 需要配置绝对路径 ARCGIS_PRO_MCP_EXPORT_ROOT')
@@ -294,9 +301,19 @@ def _csv_rule_names(csv_files: list[str]) -> list[str]:
             name_header = next((header for header in fieldnames if str(header).strip().casefold() == 'name'), None)
             if name_header is None:
                 raise RuntimeError(f'csv_files[{file_index}] 缺少官方 NAME 列')
+            expr_headers = [
+                header for header in fieldnames
+                if header.strip().casefold() in {'scriptexpression', 'script_expression'}
+            ]
+            if len(set(expr_headers)) != len(expr_headers):
+                raise RuntimeError(f'csv_files[{file_index}] 包含重复的 SCRIPTEXPRESSION 列')
             for row_index, row in enumerate(reader, start=2):
                 raw_name = row.get(name_header)
                 values.append(_name(raw_name, f'csv_files[{file_index}] 第 {row_index} 行 NAME', maximum=64))
+                for expr_header in expr_headers:
+                    raw_expr = str(row.get(expr_header) or '').strip()
+                    if raw_expr:
+                        validate_safe_attribute_rule_expression(raw_expr)
     if not values:
         raise RuntimeError('属性规则 CSV 不含任何规则')
     if len({value.casefold() for value in values}) != len(values):
@@ -339,7 +356,7 @@ def add_attribute_rule(arcpy: Any, dataset_path: str, rule_name: str, rule_type:
     path = _mutation_target(arcpy, dataset_path, expected_dataset, confirmation)
     name = _name(rule_name, 'rule_name', maximum=64)
     kind = _enum(rule_type, _RULE_TYPES, 'rule_type')
-    expression = _text(script_expression, 'script_expression', maximum=65535)
+    expression = validate_safe_attribute_rule_expression(_text(script_expression, 'script_expression', maximum=65535))
     if not all(isinstance(value, bool) for value in (is_editable, exclude_from_client_evaluation, batch)):
         raise RuntimeError('is_editable、exclude_from_client_evaluation 和 batch 必须为布尔值')
     events = [_enum(value, _TRIGGERING_EVENTS, 'triggering_events') for value in _name_list(triggering_events, 'triggering_events', maximum=3, item_length=16)]

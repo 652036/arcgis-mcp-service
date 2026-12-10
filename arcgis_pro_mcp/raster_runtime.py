@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from typing import Any
 
+from arcgis_pro_mcp._gp_common import require_new_output
 from arcgis_pro_mcp.analysis_quality import existence_evidence, finite_number
 from arcgis_pro_mcp.paths import (
     is_probably_path,
@@ -94,15 +95,18 @@ def validate_environment(environment: dict[str, Any] | None) -> dict[str, Any]:
     return normalized
 
 @contextmanager
-def scoped_environment(arcpy: Any, environment: dict[str, Any] | None) -> Iterator[dict[str, Any]]:
+def scoped_environment(arcpy: Any, environment: dict[str, Any] | None, *, disable_overwrite: bool=False) -> Iterator[dict[str, Any]]:
     values = validate_environment(environment)
-    if not values:
+    env_kwargs = dict(values)
+    if disable_overwrite:
+        env_kwargs['overwriteOutput'] = False
+    if not env_kwargs:
         yield values
         return
     manager = getattr(arcpy, 'EnvManager', None)
     if not callable(manager):
         raise RuntimeError('当前 arcpy 不支持 EnvManager')
-    with manager(**values):
+    with manager(**env_kwargs):
         yield values
 
 def _extent(extent: Any) -> dict[str, float] | None:
@@ -269,10 +273,10 @@ def raster_info(arcpy: Any, raster_path: str, include_coverage: bool = False) ->
         payload['coverage'] = _raster_coverage(arcpy, path)
     return payload
 
-def _prepare_output(path: str, label: str) -> str:
+def _prepare_output(arcpy: Any, path: str, label: str) -> str:
     require_allow_write()
     require_gp_output_root_mandatory()
-    return validate_gp_output_path(path, label)
+    return require_new_output(arcpy, validate_gp_output_path(path, label), label)
 
 def _save_and_verify(arcpy: Any, raster: Any, output_path: str) -> dict[str, Any]:
     raster.save(output_path)
@@ -283,24 +287,24 @@ def _save_and_verify(arcpy: Any, raster: Any, output_path: str) -> dict[str, Any
 
 def run_fill(arcpy: Any, in_surface_raster: str, out_surface_raster: str, z_limit: float | None=None, environment: dict[str, Any] | None=None) -> dict[str, Any]:
     source = validate_input_path_optional(in_surface_raster, 'in_surface_raster')
-    output = _prepare_output(out_surface_raster, 'out_surface_raster')
+    output = _prepare_output(arcpy, out_surface_raster, 'out_surface_raster')
     if z_limit is not None and float(z_limit) <= 0:
         raise RuntimeError('z_limit 必须大于 0')
-    with checked_out_extension(arcpy, 'Spatial'), scoped_environment(arcpy, environment):
+    with checked_out_extension(arcpy, 'Spatial'), scoped_environment(arcpy, environment, disable_overwrite=True):
         result = arcpy.sa.Fill(source, '#' if z_limit is None else float(z_limit))
         return _save_and_verify(arcpy, result, output)
 
 def run_flow_direction(arcpy: Any, in_surface_raster: str, out_flow_direction_raster: str, force_flow: str='NORMAL', flow_direction_type: str='D8', out_drop_raster: str='', environment: dict[str, Any] | None=None) -> dict[str, Any]:
     source = validate_input_path_optional(in_surface_raster, 'in_surface_raster')
-    output = _prepare_output(out_flow_direction_raster, 'out_flow_direction_raster')
+    output = _prepare_output(arcpy, out_flow_direction_raster, 'out_flow_direction_raster')
     force = (force_flow or 'NORMAL').strip().upper()
     if force not in {'NORMAL', 'FORCE'}:
         raise RuntimeError('force_flow 须为 NORMAL 或 FORCE')
     direction = (flow_direction_type or 'D8').strip().upper()
     if direction not in _FLOW_DIRECTION_TYPES:
         raise RuntimeError(f'flow_direction_type 须为 {sorted(_FLOW_DIRECTION_TYPES)}')
-    drop = _prepare_output(out_drop_raster, 'out_drop_raster') if out_drop_raster else '#'
-    with checked_out_extension(arcpy, 'Spatial'), scoped_environment(arcpy, environment):
+    drop = _prepare_output(arcpy, out_drop_raster, 'out_drop_raster') if out_drop_raster else '#'
+    with checked_out_extension(arcpy, 'Spatial'), scoped_environment(arcpy, environment, disable_overwrite=True):
         result = arcpy.sa.FlowDirection(source, force, drop, direction)
         payload = _save_and_verify(arcpy, result, output)
     if drop != '#':
@@ -313,34 +317,34 @@ def run_flow_direction(arcpy: Any, in_surface_raster: str, out_flow_direction_ra
 def run_flow_accumulation(arcpy: Any, in_flow_direction_raster: str, out_accumulation_raster: str, in_weight_raster: str='', data_type: str='FLOAT', flow_direction_type: str='D8', environment: dict[str, Any] | None=None) -> dict[str, Any]:
     direction_raster = validate_input_path_optional(in_flow_direction_raster, 'in_flow_direction_raster')
     weight = validate_input_path_optional(in_weight_raster, 'in_weight_raster') if in_weight_raster else None
-    output = _prepare_output(out_accumulation_raster, 'out_accumulation_raster')
+    output = _prepare_output(arcpy, out_accumulation_raster, 'out_accumulation_raster')
     output_type = (data_type or 'FLOAT').strip().upper()
     if output_type not in _FLOW_ACCUMULATION_TYPES:
         raise RuntimeError(f'data_type 须为 {sorted(_FLOW_ACCUMULATION_TYPES)}')
     direction = (flow_direction_type or 'D8').strip().upper()
     if direction not in _FLOW_DIRECTION_TYPES:
         raise RuntimeError(f'flow_direction_type 须为 {sorted(_FLOW_DIRECTION_TYPES)}')
-    with checked_out_extension(arcpy, 'Spatial'), scoped_environment(arcpy, environment):
+    with checked_out_extension(arcpy, 'Spatial'), scoped_environment(arcpy, environment, disable_overwrite=True):
         result = arcpy.sa.FlowAccumulation(direction_raster, weight or '#', output_type, direction)
         return _save_and_verify(arcpy, result, output)
 
 def run_snap_pour_point(arcpy: Any, in_pour_point_data: str, in_accumulation_raster: str, out_raster: str, snap_distance: float, pour_point_field: str='', environment: dict[str, Any] | None=None) -> dict[str, Any]:
     pour_points = validate_input_path_optional(in_pour_point_data, 'in_pour_point_data')
     accumulation = validate_input_path_optional(in_accumulation_raster, 'in_accumulation_raster')
-    output = _prepare_output(out_raster, 'out_raster')
+    output = _prepare_output(arcpy, out_raster, 'out_raster')
     distance = float(snap_distance)
     if distance <= 0:
         raise RuntimeError('snap_distance 必须大于 0')
     field = (pour_point_field or '').strip() or '#'
-    with checked_out_extension(arcpy, 'Spatial'), scoped_environment(arcpy, environment):
+    with checked_out_extension(arcpy, 'Spatial'), scoped_environment(arcpy, environment, disable_overwrite=True):
         result = arcpy.sa.SnapPourPoint(pour_points, accumulation, distance, field)
         return _save_and_verify(arcpy, result, output)
 
 def run_watershed(arcpy: Any, in_flow_direction_raster: str, in_pour_point_data: str, out_raster: str, pour_point_field: str='', environment: dict[str, Any] | None=None) -> dict[str, Any]:
     direction = validate_input_path_optional(in_flow_direction_raster, 'in_flow_direction_raster')
     pour_points = validate_input_path_optional(in_pour_point_data, 'in_pour_point_data')
-    output = _prepare_output(out_raster, 'out_raster')
+    output = _prepare_output(arcpy, out_raster, 'out_raster')
     field = (pour_point_field or '').strip() or '#'
-    with checked_out_extension(arcpy, 'Spatial'), scoped_environment(arcpy, environment):
+    with checked_out_extension(arcpy, 'Spatial'), scoped_environment(arcpy, environment, disable_overwrite=True):
         result = arcpy.sa.Watershed(direction, pour_points, field)
         return _save_and_verify(arcpy, result, output)

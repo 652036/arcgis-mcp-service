@@ -134,11 +134,27 @@ def _sanitize_output_parameter(key: str, value: Any) -> str:
         raise RuntimeError(f'输出参数 {key!r} 必须为完整、受控的输出路径字符串')
     return validate_gp_output_path(value, key)
 
+_WKT_PREFIXES = ('PROJCS[', 'GEOGCS[', 'COMPD_CS[', 'VERTCS[', 'LOCAL_CS[', 'GEOCCS[', 'PROJCRS[', 'GEOGCRS[', 'COMPOUNDCRS[', 'VERTCRS[')
+
+def _is_wkt_string(value: str) -> bool:
+    s = value.strip()
+    if not s or ';' in s or any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return False
+    return s.upper().startswith(_WKT_PREFIXES) and s.endswith(']')
+
+def _needs_optional_input_path_validation(value: str, *, allow_wkt: bool=False) -> bool:
+    s = value.strip()
+    if not s:
+        return False
+    if allow_wkt and _is_wkt_string(s):
+        return False
+    return is_probably_path(s) or ';' in value or ':' in s or '\\' in s or '/' in s
+
 def _sanitize_scalar_parameter(key: str, value: Any, *, allow_optional_input_path: bool) -> Any:
     if _contains_reference_dict(value):
         raise RuntimeError(f'标量参数 {key!r} 不允许包含对象或图层/表引用')
     if isinstance(value, str):
-        if allow_optional_input_path and is_probably_path(value):
+        if allow_optional_input_path and _needs_optional_input_path_validation(value, allow_wkt=key.lower() in {'out_coor_system', 'in_coor_system'}):
             return validate_input_path_optional(value, key)
         return value
     if isinstance(value, list):
@@ -267,8 +283,12 @@ def _validated_environment(environment: dict[str, Any] | None) -> dict[str, Any]
                 raise RuntimeError(f'GP environment {key} 必须为路径字符串')
             values[key] = validate_input_path_optional(value, key)
         elif key in {'extent', 'cellSize', 'outputCoordinateSystem'}:
-            if isinstance(value, str) and is_probably_path(value):
+            if _contains_reference_dict(value):
+                raise RuntimeError(f'GP environment {key} 不允许包含对象或图层/表引用')
+            if isinstance(value, str) and _needs_optional_input_path_validation(value, allow_wkt=key == 'outputCoordinateSystem'):
                 values[key] = validate_input_path_optional(value, key)
+        elif _contains_reference_dict(value):
+            raise RuntimeError(f'GP environment {key} 不允许包含对象或图层/表引用')
     return values
 
 def _output_exists(arcpy: Any, path: str) -> bool:

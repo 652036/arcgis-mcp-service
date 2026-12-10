@@ -94,7 +94,11 @@ class QualityContractTests(unittest.TestCase):
             out = str(Path(root, "out.tif"))
             result = SimpleNamespace(save=MagicMock())
             calc = MagicMock(return_value=result)
-            arcpy = SimpleNamespace(ia=SimpleNamespace(RasterCalculator=calc), Exists=lambda p: False)
+            arcpy = SimpleNamespace(
+                ia=SimpleNamespace(RasterCalculator=calc),
+                Exists=lambda p: False,
+                EnvManager=MagicMock(),
+            )
             gp_raster.run_raster_calculator(arcpy, "x * 2", out, {"x": str(inp)})
             calc.assert_called_once_with([str(inp)], ["x"], "x * 2")
             result.save.assert_called_once_with(out)

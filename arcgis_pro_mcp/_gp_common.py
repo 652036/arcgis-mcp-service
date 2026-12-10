@@ -9,7 +9,7 @@ import os
 import urllib.error
 import urllib.request
 from collections.abc import Collection, Mapping
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from typing import Any
 
 from arcgis_pro_mcp.redaction import redact_text
@@ -106,7 +106,31 @@ def management_tool(arcpy_mod: Any, name: str, *, prefix: str='当前 ArcPy 不�
         raise RuntimeError(f'{prefix} arcpy.management.{name}')
     return tool
 
-def gp_io(in_path: Any, out_path: str, in_label: str='in_features', out_label: str='out_feature_class') -> tuple[Any, str]:
+@contextmanager
+def overwrite_disabled(arcpy_mod: Any, **env_kwargs: Any):
+    manager = getattr(arcpy_mod, 'EnvManager', None)
+    if not callable(manager):
+        raise RuntimeError('当前 ArcPy 缺少 EnvManager，无法强制 overwriteOutput=False')
+    params = dict(env_kwargs)
+    params['overwriteOutput'] = False
+    with manager(**params):
+        yield
+
+def output_target_exists(arcpy_mod: Any, path: str) -> bool:
+    if arcpy_mod is not None:
+        exists = getattr(arcpy_mod, 'Exists', None)
+        if callable(exists):
+            with suppress(Exception):
+                if bool(exists(path)):
+                    return True
+    return isinstance(path, str) and bool(path) and os.path.lexists(path)
+
+def require_new_output(arcpy_mod: Any, path: str, label: str='output') -> str:
+    if output_target_exists(arcpy_mod, path):
+        raise RuntimeError(f'{label} 已存在，拒绝覆盖：{path}')
+    return path
+
+def gp_io(in_path: Any, out_path: str, in_label: str='in_features', out_label: str='out_feature_class', *, arcpy: Any=None, allow_existing_output: bool=False) -> tuple[Any, str]:
     from arcgis_pro_mcp.paths import (
         require_allow_write,
         require_gp_output_root_mandatory,
@@ -115,7 +139,11 @@ def gp_io(in_path: Any, out_path: str, in_label: str='in_features', out_label: s
     )
     require_allow_write()
     require_gp_output_root_mandatory()
-    return (validate_input_path_optional(in_path, in_label), validate_gp_output_path(out_path, out_label))
+    in_val = validate_input_path_optional(in_path, in_label)
+    out_val = validate_gp_output_path(out_path, out_label)
+    if not allow_existing_output:
+        require_new_output(arcpy, out_val, out_label)
+    return (in_val, out_val)
 
 def sql_clause(where_clause: str, *, limit: int=8000) -> str | None:
     s = (where_clause or '').strip()
