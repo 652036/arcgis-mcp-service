@@ -349,7 +349,7 @@ class DataIntegrityTests(unittest.TestCase):
         self.assertEqual(values["contingent_values"][0]["values"][1]["range"], [10.0, 100.0])
 
     def test_exports_stay_in_export_root_reject_overwrite_and_verify_files(self) -> None:
-        with _roots() as (input_root, output_root):
+        with _roots(allow_write=True) as (input_root, output_root):
             dataset = str(Path(input_root) / "data.gdb" / "assets")
             arcpy = _Arcpy(dataset)
             rules_csv = str(Path(output_root) / "rules.csv")
@@ -380,7 +380,7 @@ class DataIntegrityTests(unittest.TestCase):
         )
 
     def test_export_root_is_mandatory(self) -> None:
-        with _roots(export_root=False) as (input_root, output_root):
+        with _roots(allow_write=True, export_root=False) as (input_root, output_root):
             dataset = str(Path(input_root) / "data.gdb" / "assets")
             with self.assertRaisesRegex(RuntimeError, "EXPORT_ROOT"):
                 data_integrity.export_attribute_rules(

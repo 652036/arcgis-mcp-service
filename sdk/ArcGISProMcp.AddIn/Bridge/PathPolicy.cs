@@ -61,17 +61,35 @@ internal static class PathPolicy
     {
         if (roots.Count == 0)
         {
-            return;
+            RejectUnconfiguredProjectUnc(value);
         }
 
         var path = NormalizeAbsoluteForRequest(value, "expectedProjectUri");
+        if (roots.Count == 0)
+        {
+            RejectUnconfiguredProjectUnc(path);
+            return;
+        }
+
         RequireUnderAnyRoot(path, roots, "expectedProjectUri", "ARCGIS_PRO_MCP_PROJECT_ROOTS");
+    }
+
+    private static void RejectUnconfiguredProjectUnc(string path)
+    {
+        if (IsUncPath(path))
+        {
+            throw new ApiException(
+                403,
+                "unc_path_forbidden",
+                "expectedProjectUri must not use a UNC path when ARCGIS_PRO_MCP_PROJECT_ROOTS is unset.");
+        }
     }
 
     private static string NormalizeAbsoluteForRequest(string value, string label)
     {
         try
         {
+            ValidateRawPathString(value, label);
             return NormalizeAbsolute(value.Trim().Trim('"'), label);
         }
         catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or
@@ -82,24 +100,143 @@ internal static class PathPolicy
         }
     }
 
-    private static string NormalizeAbsolute(string value, string settingName)
+    private static void ValidateRawPathString(string value, string settingName)
     {
-        if (string.IsNullOrWhiteSpace(value) || !Path.IsPathFullyQualified(value))
+        if (string.IsNullOrWhiteSpace(value))
         {
             throw new InvalidOperationException($"{settingName} must contain absolute local paths.");
         }
 
-        if (value.StartsWith("\\\\?\\", StringComparison.Ordinal) ||
-            value.StartsWith("\\\\.\\", StringComparison.Ordinal))
+        if (value.Contains(';', StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"{settingName} must not contain semicolons.");
+        }
+
+        if (HasControlChars(value))
+        {
+            throw new InvalidOperationException($"{settingName} must not contain control characters.");
+        }
+
+        if (HasAmbiguousWin32Component(value))
+        {
+            throw new InvalidOperationException($"{settingName} must not contain ambiguous Windows path components.");
+        }
+    }
+
+    private static string NormalizeAbsolute(string value, string settingName)
+    {
+        ValidateRawPathString(value, settingName);
+
+        var cleaned = value.Trim().Trim('"');
+        if (IsDevicePath(cleaned))
         {
             throw new InvalidOperationException($"{settingName} must not use a device path.");
         }
 
-        var fullPath = ResolveExistingLinks(Path.GetFullPath(value));
+        if (HasNtfsAds(cleaned))
+        {
+            throw new InvalidOperationException($"{settingName} must not contain NTFS alternate data streams.");
+        }
+
+        if (string.IsNullOrWhiteSpace(cleaned) || !Path.IsPathFullyQualified(cleaned))
+        {
+            throw new InvalidOperationException($"{settingName} must contain absolute local paths.");
+        }
+
+        var fullPath = ResolveExistingLinks(Path.GetFullPath(cleaned));
+        if (HasAmbiguousWin32Component(fullPath))
+        {
+            throw new InvalidOperationException($"{settingName} resolved to an ambiguous Windows path component.");
+        }
+
         var pathRoot = Path.GetPathRoot(fullPath);
         return string.Equals(fullPath, pathRoot, StringComparison.OrdinalIgnoreCase)
             ? fullPath
             : fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
+    private static bool HasControlChars(string value)
+    {
+        foreach (var ch in value)
+        {
+            if (ch < 32 || ch == 127)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsDevicePath(string value)
+    {
+        var normalized = value.Trim().Trim('"').Replace('/', '\\');
+        return normalized.StartsWith("\\\\?\\", StringComparison.Ordinal) ||
+               normalized.StartsWith("\\\\.\\", StringComparison.Ordinal) ||
+               normalized.StartsWith("\\??\\", StringComparison.Ordinal);
+    }
+
+    private static bool IsUncPath(string value)
+    {
+        var cleaned = value.Trim().Trim('"');
+        if (cleaned.StartsWith("\\\\", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        var normalized = cleaned.Replace('/', '\\');
+        return normalized.StartsWith("\\\\", StringComparison.Ordinal) &&
+               !normalized.StartsWith("\\\\\\", StringComparison.Ordinal);
+    }
+
+    private static bool HasDrivePrefix(string value) =>
+        value.Length >= 2 &&
+        char.IsAsciiLetter(value[0]) &&
+        value[1] == ':';
+
+    private static bool HasNtfsAds(string value)
+    {
+        var cleaned = value.Trim().Trim('"');
+        var rest = HasDrivePrefix(cleaned) ? cleaned[2..] : cleaned;
+        return rest.Contains(':', StringComparison.Ordinal);
+    }
+
+    private static bool HasAmbiguousWin32Component(string value)
+    {
+        var unquoted = value.Length >= 2 && value[0] == '"' && value[^1] == '"'
+            ? value[1..^1]
+            : value;
+        var stripped = value.Trim().Trim('"');
+
+        return CandidateHasAmbiguousComponent(unquoted) ||
+               (!string.Equals(stripped, unquoted, StringComparison.Ordinal) && CandidateHasAmbiguousComponent(stripped));
+    }
+
+    private static bool CandidateHasAmbiguousComponent(string candidate)
+    {
+        string[] parts;
+        if (IsUncPath(candidate))
+        {
+            parts = candidate.Replace('/', '\\').TrimStart('\\').Split('\\');
+        }
+        else
+        {
+            var rest = HasDrivePrefix(candidate) ? candidate[2..] : candidate;
+            parts = rest.Split(new[] { '\\', '/' });
+        }
+
+        foreach (var part in parts)
+        {
+            if (part.Length > 0 &&
+                !string.Equals(part, ".", StringComparison.Ordinal) &&
+                !string.Equals(part, "..", StringComparison.Ordinal) &&
+                (part.EndsWith(' ') || part.EndsWith('.')))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string NormalizeConfiguredRoot(string value, string settingName)

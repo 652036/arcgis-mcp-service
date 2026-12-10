@@ -78,3 +78,24 @@ def validate_safe_arcade_expression(expression: str, *, maximum: int=8000) -> st
             continue
         raise RuntimeError(f'Arcade expression 包含未允许的标识符或函数：{token!r}')
     return value
+
+
+_RETURN_PREFIX_RE = re.compile('^return\\b', re.IGNORECASE)
+
+
+def validate_safe_attribute_rule_expression(expression: str, *, maximum: int=65535) -> str:
+    value = str(expression or '').strip()
+    if not value or len(value) > maximum or '\x00' in value:
+        raise RuntimeError(f'script_expression 必须为 1–{maximum} 字符')
+    body = value
+    if _RETURN_PREFIX_RE.match(body):
+        body = body[6:].strip()
+        if body.endswith(';'):
+            body = body[:-1].strip()
+    elif body.endswith(';'):
+        body = body[:-1].strip()
+    if not body:
+        raise RuntimeError('script_expression 不能为空')
+    validate_safe_arcade_expression(body, maximum=maximum)
+    return value
+

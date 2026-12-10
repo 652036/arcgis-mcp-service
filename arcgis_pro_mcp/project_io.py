@@ -86,6 +86,7 @@ def _identity(item: Any) -> dict[str, str]:
     return {'name': str(getattr(item, 'name', '') or ''), 'uri': str(getattr(item, 'URI', '') or ''), 'long_name': str(getattr(item, 'longName', '') or ''), 'type': type(item).__name__}
 
 def _prepare_output(output_path: str, extension: str, *, overwrite: bool, confirm_overwrite_path: str) -> str:
+    require_allow_write()
     output = validate_output_in_export_root(output_path, 'output_path')
     if Path(output).suffix.lower() != extension:
         raise RuntimeError(f'output_path 必须以 {extension} 结尾')

@@ -7,7 +7,7 @@ import os
 import re
 from typing import Any
 
-from arcgis_pro_mcp._gp_common import gp_io
+from arcgis_pro_mcp._gp_common import gp_io, overwrite_disabled, require_new_output
 from arcgis_pro_mcp.analysis_quality import finite_number, rectangle_values
 from arcgis_pro_mcp.paths import (
     require_allow_write,
@@ -20,22 +20,25 @@ from arcgis_pro_mcp.raster_runtime import scoped_environment
 
 
 def run_slope(arcpy: Any, in_raster: str, out_raster: str, output_measurement: str='DEGREE', z_factor: float=1.0) -> None:
-    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster')
+    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster', arcpy=arcpy)
     om = output_measurement.strip().upper()
     if om not in ('DEGREE', 'PERCENT_RISE'):
         raise RuntimeError('output_measurement 须为 DEGREE 或 PERCENT_RISE')
-    arcpy.ddd.Slope(inf, out, om, float(z_factor))
+    with overwrite_disabled(arcpy):
+        arcpy.ddd.Slope(inf, out, om, float(z_factor))
 
 def run_aspect(arcpy: Any, in_raster: str, out_raster: str) -> None:
-    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster')
-    arcpy.ddd.Aspect(inf, out)
+    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster', arcpy=arcpy)
+    with overwrite_disabled(arcpy):
+        arcpy.ddd.Aspect(inf, out)
 
 def run_hillshade(arcpy: Any, in_raster: str, out_raster: str, azimuth: float=315.0, altitude: float=45.0, z_factor: float=1.0) -> None:
-    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster')
-    arcpy.ddd.HillShade(inf, out, float(azimuth), float(altitude), 'NO_SHADOWS', float(z_factor))
+    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster', arcpy=arcpy)
+    with overwrite_disabled(arcpy):
+        arcpy.ddd.HillShade(inf, out, float(azimuth), float(altitude), 'NO_SHADOWS', float(z_factor))
 
 def run_reclassify(arcpy: Any, in_raster: str, reclass_field: str, remap: str, out_raster: str, missing_values: str='DATA', remap_mode: str='RANGE') -> None:
-    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster')
+    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster', arcpy=arcpy, allow_existing_output=True)
     rf = reclass_field.strip()
     if not rf:
         raise RuntimeError('reclass_field 不能为空')
@@ -98,33 +101,35 @@ def run_reclassify(arcpy: Any, in_raster: str, reclass_field: str, remap: str, o
     if os.path.lexists(out) or (callable(exists) and exists(out)):
         raise RuntimeError('OUTPUT_ALREADY_EXISTS')
     mapping = arcpy.sa.RemapRange(sorted(ranges)) if mode == 'RANGE' else arcpy.sa.RemapValue(ranges)
-    result = arcpy.sa.Reclassify(inf, rf, mapping, 'NODATA' if mv == 'ERROR' else mv)
-    result.save(out)
+    with overwrite_disabled(arcpy):
+        result = arcpy.sa.Reclassify(inf, rf, mapping, 'NODATA' if mv == 'ERROR' else mv)
+        result.save(out)
 
 def run_extract_by_mask(arcpy: Any, in_raster: str, in_mask_data: str, out_raster: str, environment: dict[str, Any] | None=None) -> None:
     require_allow_write()
     require_gp_output_root_mandatory()
     inf = validate_input_path_optional(in_raster, 'in_raster')
     mask = validate_input_path_optional(in_mask_data, 'in_mask_data')
-    out = validate_gp_output_path(out_raster, 'out_raster')
-    with scoped_environment(arcpy, environment):
+    out = require_new_output(arcpy, validate_gp_output_path(out_raster, 'out_raster'), 'out_raster')
+    with scoped_environment(arcpy, environment, disable_overwrite=True):
         result = arcpy.sa.ExtractByMask(inf, mask)
         result.save(out)
 
 def run_extract_by_attributes(arcpy: Any, in_raster: str, where_clause: str, out_raster: str) -> None:
-    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster')
+    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster', arcpy=arcpy)
     wc = where_clause.strip()
     if not wc:
         raise RuntimeError('where_clause 不能为空')
-    result = arcpy.sa.ExtractByAttributes(inf, wc)
-    result.save(out)
+    with overwrite_disabled(arcpy):
+        result = arcpy.sa.ExtractByAttributes(inf, wc)
+        result.save(out)
 
 def run_zonal_statistics_as_table(arcpy: Any, in_zone_data: str, zone_field: str, in_value_raster: str, out_table: str, statistics_type: str='ALL', ignore_nodata: str='DATA') -> None:
     require_allow_write()
     require_gp_output_root_mandatory()
     zd = validate_input_path_optional(in_zone_data, 'in_zone_data')
     vr = validate_input_path_optional(in_value_raster, 'in_value_raster')
-    out = validate_gp_output_path(out_table, 'out_table')
+    out = require_new_output(arcpy, validate_gp_output_path(out_table, 'out_table'), 'out_table')
     zf = zone_field.strip()
     if not zf:
         raise RuntimeError('zone_field 不能为空')
@@ -132,72 +137,81 @@ def run_zonal_statistics_as_table(arcpy: Any, in_zone_data: str, zone_field: str
     nd = ignore_nodata.upper()
     if nd not in {'DATA', 'NODATA'}:
         raise RuntimeError('ignore_nodata 须为 DATA 或 NODATA')
-    arcpy.sa.ZonalStatisticsAsTable(zd, zf, vr, out, nd, st)
+    with overwrite_disabled(arcpy):
+        arcpy.sa.ZonalStatisticsAsTable(zd, zf, vr, out, nd, st)
 
 def run_kernel_density(arcpy: Any, in_features: str, population_field: str, out_raster: str, cell_size: float | None=None, search_radius: float | None=None) -> None:
-    inf, out = gp_io(in_features, out_raster, 'in_features', 'out_raster')
+    inf, out = gp_io(in_features, out_raster, 'in_features', 'out_raster', arcpy=arcpy)
     pf = population_field.strip()
     if not pf:
         pf = 'NONE'
-    result = arcpy.sa.KernelDensity(inf, pf, cell_size, search_radius)
-    result.save(out)
+    with overwrite_disabled(arcpy):
+        result = arcpy.sa.KernelDensity(inf, pf, cell_size, search_radius)
+        result.save(out)
 
 def run_point_density(arcpy: Any, in_features: str, population_field: str, out_raster: str, cell_size: float | None=None) -> None:
-    inf, out = gp_io(in_features, out_raster, 'in_features', 'out_raster')
+    inf, out = gp_io(in_features, out_raster, 'in_features', 'out_raster', arcpy=arcpy)
     pf = population_field.strip() or 'NONE'
-    result = arcpy.sa.PointDensity(inf, pf, cell_size)
-    result.save(out)
+    with overwrite_disabled(arcpy):
+        result = arcpy.sa.PointDensity(inf, pf, cell_size)
+        result.save(out)
 
 def run_idw(arcpy: Any, in_point_features: str, z_field: str, out_raster: str, cell_size: float | None=None, power: float=2.0) -> None:
-    inf, out = gp_io(in_point_features, out_raster, 'in_point_features', 'out_raster')
+    inf, out = gp_io(in_point_features, out_raster, 'in_point_features', 'out_raster', arcpy=arcpy)
     zf = z_field.strip()
     if not zf:
         raise RuntimeError('z_field 不能为空')
-    result = arcpy.sa.Idw(inf, zf, cell_size, float(power))
-    result.save(out)
+    with overwrite_disabled(arcpy):
+        result = arcpy.sa.Idw(inf, zf, cell_size, float(power))
+        result.save(out)
 
 def run_kriging(arcpy: Any, in_point_features: str, z_field: str, out_raster: str, cell_size: float | None=None) -> None:
-    inf, out = gp_io(in_point_features, out_raster, 'in_point_features', 'out_raster')
+    inf, out = gp_io(in_point_features, out_raster, 'in_point_features', 'out_raster', arcpy=arcpy)
     zf = z_field.strip()
     if not zf:
         raise RuntimeError('z_field 不能为空')
     model = arcpy.sa.KrigingModelOrdinary()
-    result = arcpy.sa.Kriging(inf, zf, model, cell_size) if cell_size else arcpy.sa.Kriging(inf, zf, model)
-    result.save(out)
+    with overwrite_disabled(arcpy):
+        result = arcpy.sa.Kriging(inf, zf, model, cell_size) if cell_size else arcpy.sa.Kriging(inf, zf, model)
+        result.save(out)
 
 def run_topo_to_raster(arcpy: Any, in_topo_features: str, out_raster: str, cell_size: float | None=None, elevation_field: str='VALUE') -> None:
-    inf, out = gp_io(in_topo_features, out_raster, 'in_topo_features', 'out_raster')
+    inf, out = gp_io(in_topo_features, out_raster, 'in_topo_features', 'out_raster', arcpy=arcpy)
     field = elevation_field.strip()
     if not field:
         raise RuntimeError('elevation_field 不能为空')
     topo_input = arcpy.sa.TopoPointElevation([[inf, field]])
-    result = arcpy.sa.TopoToRaster([topo_input], float(cell_size), data_type='SPOT') if cell_size else arcpy.sa.TopoToRaster([topo_input], data_type='SPOT')
-    result.save(out)
+    with overwrite_disabled(arcpy):
+        result = arcpy.sa.TopoToRaster([topo_input], float(cell_size), data_type='SPOT') if cell_size else arcpy.sa.TopoToRaster([topo_input], data_type='SPOT')
+        result.save(out)
 
 def run_raster_to_polygon(arcpy: Any, in_raster: str, out_polygon_features: str, simplify: bool=True) -> None:
-    inf, out = gp_io(in_raster, out_polygon_features, 'in_raster', 'out_polygon_features')
+    inf, out = gp_io(in_raster, out_polygon_features, 'in_raster', 'out_polygon_features', arcpy=arcpy)
     s = 'SIMPLIFY' if simplify else 'NO_SIMPLIFY'
-    arcpy.conversion.RasterToPolygon(inf, out, s)
+    with overwrite_disabled(arcpy):
+        arcpy.conversion.RasterToPolygon(inf, out, s)
 
 def run_polygon_to_raster(arcpy: Any, in_features: str, value_field: str, out_raster: str, cell_size: float | None=None) -> None:
-    inf, out = gp_io(in_features, out_raster, 'in_features', 'out_raster')
+    inf, out = gp_io(in_features, out_raster, 'in_features', 'out_raster', arcpy=arcpy)
     vf = value_field.strip()
     if not vf:
         raise RuntimeError('value_field 不能为空')
-    if cell_size:
-        arcpy.conversion.PolygonToRaster(inf, vf, out, cellsize=float(cell_size))
-    else:
-        arcpy.conversion.PolygonToRaster(inf, vf, out)
+    with overwrite_disabled(arcpy):
+        if cell_size:
+            arcpy.conversion.PolygonToRaster(inf, vf, out, cellsize=float(cell_size))
+        else:
+            arcpy.conversion.PolygonToRaster(inf, vf, out)
 
 def run_feature_to_raster(arcpy: Any, in_features: str, field: str, out_raster: str, cell_size: float | None=None) -> None:
-    inf, out = gp_io(in_features, out_raster, 'in_features', 'out_raster')
+    inf, out = gp_io(in_features, out_raster, 'in_features', 'out_raster', arcpy=arcpy)
     f = field.strip()
     if not f:
         raise RuntimeError('field 不能为空')
-    if cell_size:
-        arcpy.conversion.FeatureToRaster(inf, f, out, float(cell_size))
-    else:
-        arcpy.conversion.FeatureToRaster(inf, f, out)
+    with overwrite_disabled(arcpy):
+        if cell_size:
+            arcpy.conversion.FeatureToRaster(inf, f, out, float(cell_size))
+        else:
+            arcpy.conversion.FeatureToRaster(inf, f, out)
 
 def run_raster_calculator(arcpy: Any, expression: str, out_raster: str, input_rasters: dict[str, str] | None=None) -> None:
     require_allow_write()
@@ -236,12 +250,14 @@ def run_raster_calculator(arcpy: Any, expression: str, out_raster: str, input_ra
         calculator = getattr(ia, 'RasterCalculator', None)
         if not callable(calculator):
             raise RuntimeError('当前版本不支持对象式 IA RasterCalculator；不会猜测备用签名')
-        result = calculator(list(inputs.values()), list(inputs), expr)
-        result.save(out)
+        with overwrite_disabled(arcpy):
+            result = calculator(list(inputs.values()), list(inputs), expr)
+            result.save(out)
         return
     gp = getattr(arcpy, 'gp', None)
     if gp is not None and hasattr(gp, 'RasterCalculator_sa'):
-        gp.RasterCalculator_sa(expr, out)
+        with overwrite_disabled(arcpy):
+            gp.RasterCalculator_sa(expr, out)
         return
     raise RuntimeError('请显式提供 input_rasters 变量绑定；当前无受支持的旧式 GP 接口')
 
@@ -253,10 +269,13 @@ def run_mosaic_to_new_raster(arcpy: Any, input_rasters: list[str], output_locati
     ins = [validate_input_path_optional(p, f'raster_{i}') for i, p in enumerate(input_rasters)]
     ol = validate_gp_output_path(output_location, 'output_location')
     rn = validate_output_name(raster_dataset_name, 'raster_dataset_name')
-    arcpy.management.MosaicToNewRaster(';'.join(ins), ol, rn, number_of_bands=int(number_of_bands), pixel_type=pixel_type)
+    target = validate_gp_output_path(os.path.join(ol, rn), 'raster_dataset_name', create_parent=False)
+    require_new_output(arcpy, target, 'raster_dataset_name')
+    with overwrite_disabled(arcpy):
+        arcpy.management.MosaicToNewRaster(';'.join(ins), ol, rn, number_of_bands=int(number_of_bands), pixel_type=pixel_type)
 
 def run_clip_raster(arcpy: Any, in_raster: str, out_raster: str, rectangle: str='', in_template_dataset: str='', clipping_geometry: bool=False, environment: dict[str, Any] | None=None) -> None:
-    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster')
+    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster', arcpy=arcpy)
     rect = (rectangle or '').strip()
     if rect:
         try:
@@ -269,11 +288,11 @@ def run_clip_raster(arcpy: Any, in_raster: str, out_raster: str, rectangle: str=
     if clipping_geometry and (not tmpl):
         raise RuntimeError('多边形裁剪需要 in_template_dataset')
     cg = 'ClippingGeometry' if clipping_geometry else 'NONE'
-    with scoped_environment(arcpy, environment):
+    with scoped_environment(arcpy, environment, disable_overwrite=True):
         arcpy.management.Clip(inf, rect or '#', out, tmpl or '#', '#', cg)
 
 def run_resample(arcpy: Any, in_raster: str, out_raster: str, cell_size: str, resampling_type: str='NEAREST') -> None:
-    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster')
+    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster', arcpy=arcpy)
     cs = cell_size.strip()
     if not cs:
         raise RuntimeError('cell_size 不能为空（如 "10 10"）')
@@ -281,22 +300,25 @@ def run_resample(arcpy: Any, in_raster: str, out_raster: str, cell_size: str, re
     valid = {'NEAREST', 'BILINEAR', 'CUBIC', 'MAJORITY'}
     if rt not in valid:
         raise RuntimeError(f'resampling_type 须为 {sorted(valid)}')
-    arcpy.management.Resample(inf, out, cs, rt)
+    with overwrite_disabled(arcpy):
+        arcpy.management.Resample(inf, out, cs, rt)
 
 def run_project_raster(arcpy: Any, in_raster: str, out_raster: str, out_wkid: int, resampling_type: str='NEAREST') -> None:
-    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster')
+    inf, out = gp_io(in_raster, out_raster, 'in_raster', 'out_raster', arcpy=arcpy)
     sr = arcpy.SpatialReference(int(out_wkid))
     rt = resampling_type.strip().upper()
     valid = {'NEAREST', 'BILINEAR', 'CUBIC', 'MAJORITY'}
     if rt not in valid:
         raise RuntimeError(f'resampling_type 须为 {sorted(valid)}')
-    arcpy.management.ProjectRaster(inf, out, sr, rt)
+    with overwrite_disabled(arcpy):
+        arcpy.management.ProjectRaster(inf, out, sr, rt)
 
 def run_nibble(arcpy: Any, in_raster: str, in_mask_raster: str, out_raster: str) -> None:
     require_allow_write()
     require_gp_output_root_mandatory()
     inf = validate_input_path_optional(in_raster, 'in_raster')
     mask = validate_input_path_optional(in_mask_raster, 'in_mask_raster')
-    out = validate_gp_output_path(out_raster, 'out_raster')
-    result = arcpy.sa.Nibble(inf, mask)
-    result.save(out)
+    out = require_new_output(arcpy, validate_gp_output_path(out_raster, 'out_raster'), 'out_raster')
+    with overwrite_disabled(arcpy):
+        result = arcpy.sa.Nibble(inf, mask)
+        result.save(out)
