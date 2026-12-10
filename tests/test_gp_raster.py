@@ -17,7 +17,8 @@ class RasterGeoprocessingTests(unittest.TestCase):
         reclassify = MagicMock(return_value=result)
         remap_range = MagicMock(return_value="remap-object")
         arcpy = SimpleNamespace(
-            sa=SimpleNamespace(Reclassify=reclassify, RemapRange=remap_range)
+            sa=SimpleNamespace(Reclassify=reclassify, RemapRange=remap_range),
+            EnvManager=MagicMock(),
         )
         with tempfile.TemporaryDirectory() as raw_root:
             root = os.path.realpath(raw_root)
@@ -56,6 +57,7 @@ class RasterGeoprocessingTests(unittest.TestCase):
                 TopoPointElevation=topo_point_elevation,
                 TopoToRaster=topo_to_raster,
             ),
+            EnvManager=MagicMock(),
         )
         with tempfile.TemporaryDirectory() as raw_root:
             root = os.path.realpath(raw_root)
@@ -220,7 +222,7 @@ class RasterPolicyTests(unittest.TestCase):
                 effective.update(saved)
 
         def fail(*args):
-            self.assertEqual(effective, dict(inherited, mask=None, cellSize=5))
+            self.assertEqual(effective, dict(inherited, mask=None, cellSize=5, overwriteOutput=False))
             raise RuntimeError("native failure")
 
         self.arcpy.EnvManager.side_effect = manager

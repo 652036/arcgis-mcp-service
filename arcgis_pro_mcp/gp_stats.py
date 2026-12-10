@@ -12,15 +12,18 @@ messages so the indices/diagnostics can be captured for reporting.
 """
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from arcgis_pro_mcp import gp_generic
-from arcgis_pro_mcp._gp_common import gp_io
+from arcgis_pro_mcp._gp_common import gp_io, overwrite_disabled, require_new_output
+from arcgis_pro_mcp.analysis_quality import rectangle_values
 from arcgis_pro_mcp.paths import (
     require_allow_write,
     require_gp_output_root_mandatory,
     validate_gp_output_path,
     validate_input_path_optional,
+    validate_output_name,
 )
 
 _MAX_FIELD = 128
@@ -59,12 +62,25 @@ def _check_distance_method(value: str) -> str:
 def _bool_flag(value: bool, true_token: str, false_token: str) -> str:
     return true_token if value else false_token
 
+def _validate_extent_arg(extent: str) -> str:
+    ext = (extent or '').strip()
+    if not ext:
+        raise RuntimeError('extent 不能为空（如 "xmin ymin xmax ymax" 或数据集路径）')
+    tokens = ext.split()
+    if len(tokens) == 4:
+        try:
+            rectangle_values([float(x) for x in tokens])
+            return ext
+        except (ValueError, RuntimeError):
+            pass
+    return validate_input_path_optional(ext, 'extent')
+
 def run_hot_spots(arcpy: Any, in_features: str, input_field: str, out_feature_class: str, conceptualization: str='FIXED_DISTANCE_BAND', distance_method: str='EUCLIDEAN_DISTANCE', standardization: str='NONE', distance_band: float | None=None, apply_fdr: bool=False) -> list[str]:
     require_allow_write()
     require_gp_output_root_mandatory()
     inf = validate_input_path_optional(in_features, 'in_features')
     fld = _field(input_field, 'input_field')
-    out = validate_gp_output_path(out_feature_class, 'out_feature_class')
+    out = require_new_output(arcpy, validate_gp_output_path(out_feature_class, 'out_feature_class'), 'out_feature_class')
     con = _check_conceptualization(conceptualization)
     dm = _check_distance_method(distance_method)
     std = (standardization or 'NONE').strip().upper()
@@ -72,18 +88,20 @@ def run_hot_spots(arcpy: Any, in_features: str, input_field: str, out_feature_cl
         raise RuntimeError(f'standardization 须为 {sorted(_STANDARDIZATIONS)}')
     db = float(distance_band) if distance_band else None
     fdr = _bool_flag(apply_fdr, 'APPLY_FDR', 'NO_FDR')
-    arcpy.stats.HotSpots(inf, fld, out, con, dm, std, db, None, None, fdr)
+    with overwrite_disabled(arcpy):
+        arcpy.stats.HotSpots(inf, fld, out, con, dm, std, db, None, None, fdr)
     return gp_generic.get_messages(arcpy)
 
 def run_optimized_hot_spots(arcpy: Any, in_features: str, out_features: str, analysis_field: str='', aggregation_method: str='', cell_size: float | None=None, distance_band: float | None=None) -> list[str]:
-    inf, out = gp_io(in_features, out_features, 'in_features', 'out_features')
+    inf, out = gp_io(in_features, out_features, 'in_features', 'out_features', arcpy=arcpy)
     af = (analysis_field or '').strip()
     if af:
         af = _field(af, 'analysis_field')
     agg = (aggregation_method or '').strip().upper() or None
     cs = float(cell_size) if cell_size else None
     db = float(distance_band) if distance_band else None
-    arcpy.stats.OptimizedHotSpotAnalysis(inf, out, af or None, agg, None, None, None, cs, db)
+    with overwrite_disabled(arcpy):
+        arcpy.stats.OptimizedHotSpotAnalysis(inf, out, af or None, agg, None, None, None, cs, db)
     return gp_generic.get_messages(arcpy)
 
 def run_cluster_outlier(arcpy: Any, in_features: str, input_field: str, out_feature_class: str, conceptualization: str='FIXED_DISTANCE_BAND', distance_method: str='EUCLIDEAN_DISTANCE', standardization: str='NONE', distance_band: float | None=None, apply_fdr: bool=False, number_of_permutations: int | None=None) -> list[str]:
@@ -91,7 +109,7 @@ def run_cluster_outlier(arcpy: Any, in_features: str, input_field: str, out_feat
     require_gp_output_root_mandatory()
     inf = validate_input_path_optional(in_features, 'in_features')
     fld = _field(input_field, 'input_field')
-    out = validate_gp_output_path(out_feature_class, 'out_feature_class')
+    out = require_new_output(arcpy, validate_gp_output_path(out_feature_class, 'out_feature_class'), 'out_feature_class')
     con = _check_conceptualization(conceptualization)
     dm = _check_distance_method(distance_method)
     std = (standardization or 'NONE').strip().upper()
@@ -100,10 +118,13 @@ def run_cluster_outlier(arcpy: Any, in_features: str, input_field: str, out_feat
     db = float(distance_band) if distance_band else None
     fdr = _bool_flag(apply_fdr, 'APPLY_FDR', 'NO_FDR')
     perms = int(number_of_permutations) if number_of_permutations else None
-    arcpy.stats.ClustersOutliers(inf, fld, out, con, dm, std, db, None, fdr, perms)
+    with overwrite_disabled(arcpy):
+        arcpy.stats.ClustersOutliers(inf, fld, out, con, dm, std, db, None, fdr, perms)
     return gp_generic.get_messages(arcpy)
 
 def run_spatial_autocorrelation(arcpy: Any, in_features: str, input_field: str, conceptualization: str='INVERSE_DISTANCE', distance_method: str='EUCLIDEAN_DISTANCE', standardization: str='ROW', distance_band: float | None=None, generate_report: bool=False) -> list[str]:
+    if generate_report:
+        require_allow_write()
     inf = validate_input_path_optional(in_features, 'in_features')
     fld = _field(input_field, 'input_field')
     con = _check_conceptualization(conceptualization)
@@ -117,6 +138,8 @@ def run_spatial_autocorrelation(arcpy: Any, in_features: str, input_field: str, 
     return gp_generic.get_messages(arcpy)
 
 def run_average_nearest_neighbor(arcpy: Any, in_features: str, distance_method: str='EUCLIDEAN_DISTANCE', generate_report: bool=False, area: float | None=None) -> list[str]:
+    if generate_report:
+        require_allow_write()
     inf = validate_input_path_optional(in_features, 'in_features')
     dm = _check_distance_method(distance_method)
     report = _bool_flag(generate_report, 'GENERATE_REPORT', 'NO_REPORT')
@@ -125,7 +148,7 @@ def run_average_nearest_neighbor(arcpy: Any, in_features: str, distance_method: 
     return gp_generic.get_messages(arcpy)
 
 def run_multi_distance_spatial_clustering(arcpy: Any, in_features: str, out_table: str, number_of_distance_bands: int, compute_confidence_envelope: str='0_PERMUTATIONS_-_NO_CONFIDENCE_ENVELOPE', weight_field: str='', beginning_distance: float | None=None, distance_increment: float | None=None) -> list[str]:
-    inf, out = gp_io(in_features, out_table, 'in_features', 'out_table')
+    inf, out = gp_io(in_features, out_table, 'in_features', 'out_table', arcpy=arcpy)
     try:
         bands = int(number_of_distance_bands)
     except (TypeError, ValueError) as e:
@@ -143,7 +166,8 @@ def run_multi_distance_spatial_clustering(arcpy: Any, in_features: str, out_tabl
         wf = _field(wf, 'weight_field')
     bd = float(beginning_distance) if beginning_distance else None
     di = float(distance_increment) if distance_increment else None
-    arcpy.stats.MultiDistanceSpatialClustering(inf, out, bands, env, 'NO_DISPLAY', wf or None, bd, di)
+    with overwrite_disabled(arcpy):
+        arcpy.stats.MultiDistanceSpatialClustering(inf, out, bands, env, 'NO_DISPLAY', wf or None, bd, di)
     return gp_generic.get_messages(arcpy)
 
 def run_ordinary_least_squares(arcpy: Any, in_features: str, unique_id_field: str, out_feature_class: str, dependent_variable: str, explanatory_variables: list[str], coefficient_output_table: str='', diagnostic_output_table: str='') -> list[str]:
@@ -151,12 +175,13 @@ def run_ordinary_least_squares(arcpy: Any, in_features: str, unique_id_field: st
     require_gp_output_root_mandatory()
     inf = validate_input_path_optional(in_features, 'in_features')
     uid = _field(unique_id_field, 'unique_id_field')
-    out = validate_gp_output_path(out_feature_class, 'out_feature_class')
+    out = require_new_output(arcpy, validate_gp_output_path(out_feature_class, 'out_feature_class'), 'out_feature_class')
     dep = _field(dependent_variable, 'dependent_variable')
     expl = _field_list(explanatory_variables, 'explanatory_variables')
-    coef = validate_gp_output_path(coefficient_output_table, 'coefficient_output_table') if coefficient_output_table.strip() else None
-    diag = validate_gp_output_path(diagnostic_output_table, 'diagnostic_output_table') if diagnostic_output_table.strip() else None
-    arcpy.stats.OrdinaryLeastSquares(inf, uid, out, dep, expl, coef, diag)
+    coef = require_new_output(arcpy, validate_gp_output_path(coefficient_output_table, 'coefficient_output_table'), 'coefficient_output_table') if coefficient_output_table.strip() else None
+    diag = require_new_output(arcpy, validate_gp_output_path(diagnostic_output_table, 'diagnostic_output_table'), 'diagnostic_output_table') if diagnostic_output_table.strip() else None
+    with overwrite_disabled(arcpy):
+        arcpy.stats.OrdinaryLeastSquares(inf, uid, out, dep, expl, coef, diag)
     return gp_generic.get_messages(arcpy)
 
 def run_gwr(arcpy: Any, in_features: str, dependent_variable: str, explanatory_variables: list[str], out_features: str, model_type: str='CONTINUOUS', neighborhood_type: str='NUMBER_OF_NEIGHBORS', neighborhood_selection_method: str='GOLDEN_SEARCH', number_of_neighbors: int | None=None, distance_band: float | None=None) -> list[str]:
@@ -165,7 +190,7 @@ def run_gwr(arcpy: Any, in_features: str, dependent_variable: str, explanatory_v
     inf = validate_input_path_optional(in_features, 'in_features')
     dep = _field(dependent_variable, 'dependent_variable')
     expl = _field_list(explanatory_variables, 'explanatory_variables')
-    out = validate_gp_output_path(out_features, 'out_features')
+    out = require_new_output(arcpy, validate_gp_output_path(out_features, 'out_features'), 'out_features')
     mt = (model_type or 'CONTINUOUS').strip().upper()
     valid_mt = {'CONTINUOUS', 'BINARY', 'COUNT'}
     if mt not in valid_mt:
@@ -191,7 +216,8 @@ def run_gwr(arcpy: Any, in_features: str, dependent_variable: str, explanatory_v
     gwr = getattr(arcpy.stats, 'GWR', None)
     if gwr is None:
         raise RuntimeError('当前 ArcGIS Pro 版本不支持 arcpy.stats.GWR（需 Pro 2.3+）')
-    gwr(inf, dep, mt, expl, out, **kwargs)
+    with overwrite_disabled(arcpy):
+        gwr(inf, dep, mt, expl, out, **kwargs)
     return gp_generic.get_messages(arcpy)
 
 def run_forest(arcpy: Any, in_features: str, variable_predict: str, explanatory_variables: list[str], prediction_type: str='TRAIN', explanatory_variables_categorical: list[str] | None=None, treat_variable_as_categorical: bool=False, number_of_trees: int=100, output_trained_features: str='') -> list[str]:
@@ -212,41 +238,47 @@ def run_forest(arcpy: Any, in_features: str, variable_predict: str, explanatory_
         ntrees = max(1, min(int(number_of_trees), 10000))
     except (TypeError, ValueError) as e:
         raise RuntimeError('number_of_trees 必须为整数') from e
-    out_trained = validate_gp_output_path(output_trained_features, 'output_trained_features') if output_trained_features.strip() else None
+    out_trained = require_new_output(arcpy, validate_gp_output_path(output_trained_features, 'output_trained_features'), 'output_trained_features') if output_trained_features.strip() else None
     forest = getattr(arcpy.stats, 'Forest', None)
     if forest is None:
         raise RuntimeError('当前 ArcGIS Pro 版本不支持 arcpy.stats.Forest（需 Pro 2.2+）')
-    forest(pred, inf, var, tvc, expl_value_table, None, None, None, None, None, output_trained_features=out_trained, number_of_trees=ntrees)
+    with overwrite_disabled(arcpy):
+        forest(pred, inf, var, tvc, expl_value_table, None, None, None, None, None, output_trained_features=out_trained, number_of_trees=ntrees)
     return gp_generic.get_messages(arcpy)
 
 def run_central_feature(arcpy: Any, in_features: str, out_feature_class: str, distance_method: str='EUCLIDEAN_DISTANCE', weight_field: str='', case_field: str='') -> None:
-    inf, out = gp_io(in_features, out_feature_class, 'in_features', 'out_feature_class')
+    inf, out = gp_io(in_features, out_feature_class, 'in_features', 'out_feature_class', arcpy=arcpy)
     dm = _check_distance_method(distance_method)
     wf = _field(weight_field, 'weight_field') if weight_field.strip() else None
     cf = _field(case_field, 'case_field') if case_field.strip() else None
-    arcpy.stats.CentralFeature(inf, out, dm, wf, None, cf)
+    with overwrite_disabled(arcpy):
+        arcpy.stats.CentralFeature(inf, out, dm, wf, None, cf)
 
 def run_mean_center(arcpy: Any, in_features: str, out_feature_class: str, weight_field: str='', case_field: str='') -> None:
-    inf, out = gp_io(in_features, out_feature_class, 'in_features', 'out_feature_class')
+    inf, out = gp_io(in_features, out_feature_class, 'in_features', 'out_feature_class', arcpy=arcpy)
     wf = _field(weight_field, 'weight_field') if weight_field.strip() else None
     cf = _field(case_field, 'case_field') if case_field.strip() else None
-    arcpy.stats.MeanCenter(inf, out, wf, cf, None)
+    with overwrite_disabled(arcpy):
+        arcpy.stats.MeanCenter(inf, out, wf, cf, None)
 
 def run_directional_distribution(arcpy: Any, in_features: str, out_feature_class: str, ellipse_size: str='1_STANDARD_DEVIATION', weight_field: str='', case_field: str='') -> None:
-    inf, out = gp_io(in_features, out_feature_class, 'in_features', 'out_feature_class')
+    inf, out = gp_io(in_features, out_feature_class, 'in_features', 'out_feature_class', arcpy=arcpy)
     es = (ellipse_size or '1_STANDARD_DEVIATION').strip().upper()
     valid_es = {'1_STANDARD_DEVIATION', '2_STANDARD_DEVIATIONS', '3_STANDARD_DEVIATIONS'}
     if es not in valid_es:
         raise RuntimeError(f'ellipse_size 须为 {sorted(valid_es)}')
     wf = _field(weight_field, 'weight_field') if weight_field.strip() else None
     cf = _field(case_field, 'case_field') if case_field.strip() else None
-    arcpy.stats.DirectionalDistribution(inf, out, es, wf, cf)
+    with overwrite_disabled(arcpy):
+        arcpy.stats.DirectionalDistribution(inf, out, es, wf, cf)
 
 def run_create_random_points(arcpy: Any, out_path: str, out_name: str, number_of_points: int, constraining_feature_class: str='', minimum_allowed_distance: str='') -> str:
     require_allow_write()
     require_gp_output_root_mandatory()
     op = validate_gp_output_path(out_path, 'out_path')
-    name = _field(out_name, 'out_name')
+    name = validate_output_name(out_name, 'out_name')
+    target = validate_gp_output_path(os.path.join(op, name), 'output', create_parent=False)
+    require_new_output(arcpy, target, 'output')
     try:
         npts = int(number_of_points)
     except (TypeError, ValueError) as e:
@@ -255,19 +287,18 @@ def run_create_random_points(arcpy: Any, out_path: str, out_name: str, number_of
         raise RuntimeError('number_of_points 必须 >= 1')
     constraint = validate_input_path_optional(constraining_feature_class, 'constraining_feature_class') if constraining_feature_class.strip() else ''
     mad = (minimum_allowed_distance or '').strip()
-    result = arcpy.management.CreateRandomPoints(op, name, constraint or '', '', npts, mad or '0', 'POINT', '0')
+    with overwrite_disabled(arcpy):
+        result = arcpy.management.CreateRandomPoints(op, name, constraint or '', '', npts, mad or '0', 'POINT', '0')
     try:
         return str(result.getOutput(0))
     except Exception:
-        return f'{op}\\{name}'
+        return target
 
 def run_generate_tessellation(arcpy: Any, output_feature_class: str, extent: str, shape_type: str='HEXAGON', size: str='', spatial_reference_wkid: int | None=None) -> str:
     require_allow_write()
     require_gp_output_root_mandatory()
-    out = validate_gp_output_path(output_feature_class, 'output_feature_class')
-    ext = (extent or '').strip()
-    if not ext:
-        raise RuntimeError('extent 不能为空（如 "xmin ymin xmax ymax" 或数据集路径）')
+    out = require_new_output(arcpy, validate_gp_output_path(output_feature_class, 'output_feature_class'), 'output_feature_class')
+    ext = _validate_extent_arg(extent)
     st = (shape_type or 'HEXAGON').strip().upper()
     valid_st = {'HEXAGON', 'SQUARE', 'DIAMOND', 'TRIANGLE', 'TRANSVERSE_HEXAGON'}
     if st not in valid_st:
@@ -277,5 +308,6 @@ def run_generate_tessellation(arcpy: Any, output_feature_class: str, extent: str
     tess = getattr(arcpy.management, 'GenerateTessellation', None)
     if tess is None:
         raise RuntimeError('当前 ArcGIS Pro 版本不支持 GenerateTessellation（需 Pro 2.1+）')
-    tess(out, ext, st, sz, sr)
+    with overwrite_disabled(arcpy):
+        tess(out, ext, st, sz, sr)
     return out

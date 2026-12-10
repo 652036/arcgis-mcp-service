@@ -26,6 +26,7 @@ internal static class Program
             ("Regression_LeaseReleaseDuringDrawWait", TestLeaseReleaseDuringDrawWaitAsync),
             ("Regression_ActiveMapChangeDuringDrawWait", TestActiveMapChangeDuringDrawWaitAsync),
             ("Regression_DrawTimeoutReturnsDrawCompletedFalse", TestDrawTimeoutAsync),
+            ("Security_PathPolicyConsistency", TestPathPolicyConsistencyAsync),
         };
 
         var passed = 0;
@@ -262,6 +263,72 @@ internal static class Program
         AssertEqual(200, refreshResponse.StatusCode, $"Expected HTTP 200 on draw timeout, got {refreshResponse.StatusCode}: {refreshResponse.Body}");
         AssertEqual(true, TryGetBool(refreshResponse.Json, "view", "completed"), "Expected completed=true");
         AssertEqual(false, TryGetBool(refreshResponse.Json, "view", "drawCompleted"), "Expected drawCompleted=false");
+    }
+
+    private static Task TestPathPolicyConsistencyAsync()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "arcgis-mcp-path-policy-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var roots = PathPolicy.ParseRoots(tempRoot, "ARCGIS_PRO_MCP_INPUT_ROOTS");
+            var validInput = Path.Combine(tempRoot, "data.gdb", "roads");
+            var normalized = PathPolicy.ValidateInput(validInput, roots, "in_features");
+            AssertTrue(normalized.StartsWith(roots[0], StringComparison.OrdinalIgnoreCase), "Valid input should normalize under root.");
+
+            var validProject = Path.Combine(tempRoot, "demo.aprx");
+            PathPolicy.ValidateProject(validProject, Array.Empty<string>());
+            PathPolicy.ValidateProject(validProject, roots);
+
+            var invalidInputs = new[]
+            {
+                validInput + ";other",
+                validInput + "\nnewline",
+                "//?/C:/temp/file.shp",
+                "\\\\?\\C:\\temp\\file.shp",
+                "\\\\.\\pipe\\test",
+                "\\??\\C:\\temp\\file.shp",
+                validInput + ":stream",
+                Path.Combine(tempRoot, "trailing ", "roads"),
+                Path.Combine(tempRoot, "trailing."),
+            };
+
+            foreach (var bad in invalidInputs)
+            {
+                var threw = false;
+                try
+                {
+                    PathPolicy.ValidateInput(bad, roots, "in_features");
+                }
+                catch (ApiException ex)
+                {
+                    threw = ex.StatusCode == 400;
+                }
+
+                AssertTrue(threw, $"Expected 400 ApiException for invalid input: {bad}");
+            }
+
+            var uncThrew = false;
+            try
+            {
+                PathPolicy.ValidateProject("\\\\server\\share\\demo.aprx", Array.Empty<string>());
+            }
+            catch (ApiException ex)
+            {
+                uncThrew = ex.StatusCode is 400 or 403;
+            }
+
+            AssertTrue(uncThrew, "Expected ApiException for unconfigured UNC project path.");
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+
+        return Task.CompletedTask;
     }
 
     private static bool? TryGetBool(JsonElement root, string section, string property)

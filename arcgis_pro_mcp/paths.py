@@ -22,7 +22,7 @@ _DRIVE_PREFIX_RE = re.compile('^[A-Za-z]:')
 _WINDOWS_RESERVED_NAME_RE = re.compile('^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\..*)?$', re.IGNORECASE)
 _EXTERNAL_CONNECTION_SUFFIXES = frozenset({'.sde', '.ags'})
 _CATALOG_CONTAINER_SUFFIXES = frozenset({'.gdb', '.geodatabase', '.mdb', '.gpkg', '.sqlite'})
-_PROBABLE_PATH_SUFFIXES = ('.aprx', '.gdb', '.sde', '.shp', '.dbf', '.tif', '.tiff', '.img', '.lyrx', '.csv', '.xlsx', '.xls', '.json', '.geojson', '.kml', '.kmz', '.pdf', '.png', '.jpg', '.jpeg')
+_PROBABLE_PATH_SUFFIXES = ('.aprx', '.gdb', '.geodatabase', '.gpkg', '.sqlite', '.sde', '.ags', '.shp', '.dbf', '.prj', '.tif', '.tiff', '.img', '.lyr', '.lyrx', '.mapx', '.pagx', '.rptx', '.las', '.lasd', '.zlas', '.csv', '.xlsx', '.xls', '.json', '.geojson', '.kml', '.kmz', '.pdf', '.png', '.jpg', '.jpeg')
 
 def _env_enabled(name: str, *, default: bool=False) -> bool:
     raw = os.environ.get(name)
@@ -184,7 +184,7 @@ def is_probably_path(value: str) -> bool:
     s = (value or '').strip().strip('"')
     if not s or s in {'#', 'CURRENT', 'in_memory', 'memory'}:
         return False
-    if os.path.isabs(s) or _ABS_DRIVE_RE.match(s) or any(sep in s for sep in (os.sep, '/', '\\')):
+    if os.path.isabs(s) or _ABS_DRIVE_RE.match(s) or _DRIVE_PREFIX_RE.match(s) or any(sep in s for sep in (os.sep, '/', '\\')):
         return True
     return s.lower().endswith(_PROBABLE_PATH_SUFFIXES)
 

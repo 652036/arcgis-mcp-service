@@ -83,8 +83,11 @@ class _Arcpy:
         return _EnvManager(self, values)
 
     def Exists(self, path: str) -> bool:
-        # Input paths are virtual in these tests; saved outputs are tracked too.
-        return True if path else False
+        if not path:
+            return False
+        if os.path.normpath(path) in self.outputs:
+            return True
+        return os.path.basename(path) in {"surface.tif", "pour_points.shp", "coverage.tif", "imagery.tif", "dem.tif"}
 
     def Describe(self, _path: str) -> SimpleNamespace:
         return SimpleNamespace(

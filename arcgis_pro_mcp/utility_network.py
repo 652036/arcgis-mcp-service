@@ -143,6 +143,7 @@ def update_subnetwork(arcpy: Any, in_utility_network: Any, domain_network: str, 
     return {'network': identity, 'domain_network': domain, 'tier': tier_name, 'mode': mode, 'subnetwork_name': name or None, 'messages': _messages(result)}
 
 def export_subnetwork(arcpy: Any, in_utility_network: Any, domain_network: str, tier: str, subnetwork_name: str, output_json: str, *, include_geometry: bool=False, include_domain_descriptions: bool=False) -> dict[str, Any]:
+    require_allow_write()
     network = _network_input(in_utility_network)
     output = validate_output_in_export_root(output_json, 'output_json')
     if Path(output).suffix.lower() != '.json':

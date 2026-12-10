@@ -20,6 +20,7 @@ class GenerateTessellationTests(unittest.TestCase):
             arcpy = SimpleNamespace(
                 management=SimpleNamespace(GenerateTessellation=generate),
                 SpatialReference=MagicMock(return_value=spatial_reference),
+                EnvManager=MagicMock(),
             )
             with patch.dict(
                 os.environ,
