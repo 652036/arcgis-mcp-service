@@ -73,6 +73,11 @@ class _ConfirmedTarget:
     session_id: str
     project_id: str
     project: str
+    pid: int | None = None
+    endpoint_base: str = ''
+    endpoint_token: str = ''
+    ready: bool = False
+    ok: bool = False
 
 class _WindowResolutionError(RuntimeError):
 
@@ -85,8 +90,11 @@ _DIRECT_HTTP_OPENER = make_loopback_no_redirect_opener()
 _TARGET_LOCK = threading.Lock()
 _CONFIRMED_TARGET: _ConfirmedTarget | None = None
 _CONFIRMED_TARGETS: dict[tuple[object, ...], _ConfirmedTarget] = {}
+_CONFIRMED_SNAPSHOTS: dict[tuple[object, ...], dict[str, Any]] = {}
 _SELECTED_WINDOW: str = ''
 _WINDOW_SCOPE: ContextVar[tuple[int, str] | None] = ContextVar('arcgis_pro_mcp_window_scope', default=None)
+_CACHED_PROXY_SNAPSHOT: ContextVar[dict[str, Any] | None] = ContextVar('arcgis_pro_mcp_cached_proxy_snapshot', default=None)
+_PRE_EXECUTION_HTTP_CODES = frozenset({401, 403, 409, 503})
 _MAX_WINDOWS = 128
 _MAX_SCAN_STATE_FILES = _MAX_WINDOWS * 16
 _PROBE_MAX_WORKERS = 8
@@ -249,11 +257,18 @@ def _project_identity(path: object) -> str:
         return value.upper()
     return os.path.normcase(os.path.realpath(os.path.abspath(value))).lower()
 
+def _parse_loopback_port(base: object) -> int | None:
+    if not isinstance(base, str) or not re.fullmatch('http://127\\.0\\.0\\.1:[0-9]{1,5}', base):
+        return None
+    port = int(base.rsplit(':', 1)[1])
+    return port if 1 <= port <= 65535 else None
+
 def clear_confirmed_target() -> None:
     global _CONFIRMED_TARGET, _SELECTED_WINDOW
     with _TARGET_LOCK:
         _CONFIRMED_TARGET = None
         _CONFIRMED_TARGETS.clear()
+        _CONFIRMED_SNAPSHOTS.clear()
         _SELECTED_WINDOW = ''
 
 def clear_window_target(*, process_id: int=0, window_id: str='', session_id: str='', endpoint_base: str='', clear_selected: bool=True) -> None:
@@ -268,15 +283,16 @@ def clear_window_target(*, process_id: int=0, window_id: str='', session_id: str
         target_session = target_session or wid_session
     with _TARGET_LOCK:
         if target_pid or target_session or target_base:
-            for key in list(_CONFIRMED_TARGETS):
-                key_pid, key_session, key_base = key
-                if target_pid and key_pid != target_pid:
-                    continue
-                if target_session and key_session != target_session:
-                    continue
-                if target_base and key_base != target_base:
-                    continue
-                _CONFIRMED_TARGETS.pop(key, None)
+            for store in (_CONFIRMED_TARGETS, _CONFIRMED_SNAPSHOTS):
+                for key in list(store):
+                    key_pid, key_session, key_base = key
+                    if target_pid and key_pid != target_pid:
+                        continue
+                    if target_session and key_session != target_session:
+                        continue
+                    if target_base and key_base != target_base:
+                        continue
+                    store.pop(key, None)
         if clear_selected and _SELECTED_WINDOW and (not _CONFIRMED_TARGETS):
             sel_pid_str, _, sel_session = _SELECTED_WINDOW.partition(':')
             sel_pid = int(sel_pid_str) if sel_pid_str.isdecimal() else 0
@@ -288,6 +304,35 @@ def clear_window_target(*, process_id: int=0, window_id: str='', session_id: str
         elif _CONFIRMED_TARGET is not None and target_session and (_CONFIRMED_TARGET.session_id == target_session):
             _CONFIRMED_TARGET = next(reversed(_CONFIRMED_TARGETS.values()), None)
 
+def _evict_cached_snapshot(snapshot: dict[str, Any] | None) -> None:
+    if not snapshot:
+        return
+    key = _confirmation_key(snapshot)
+    with _TARGET_LOCK:
+        _CONFIRMED_SNAPSHOTS.pop(key, None)
+
+def _evict_cached_snapshots_for(*, process_id: int=0, window_id: str='', clear_all: bool=False) -> None:
+    target_pid = process_id if type(process_id) is int and process_id > 0 else 0
+    target_session = ''
+    if window_id and ':' in window_id:
+        wid_pid_str, wid_session = window_id.split(':', 1)
+        if wid_pid_str.isdecimal():
+            target_pid = target_pid or int(wid_pid_str)
+        target_session = wid_session
+    with _TARGET_LOCK:
+        if clear_all:
+            _CONFIRMED_SNAPSHOTS.clear()
+            return
+        if not (target_pid or target_session):
+            return
+        for key in list(_CONFIRMED_SNAPSHOTS):
+            key_pid, key_session, _ = key
+            if target_pid and key_pid != target_pid:
+                continue
+            if target_session and key_session != target_session:
+                continue
+            _CONFIRMED_SNAPSHOTS.pop(key, None)
+
 def confirm_host_target(snapshot: dict[str, Any]) -> None:
     global _CONFIRMED_TARGET
     session_id = str(snapshot.get('session_id') or '')
@@ -296,11 +341,76 @@ def confirm_host_target(snapshot: dict[str, Any]) -> None:
     if not session_id or not project_id:
         clear_confirmed_target()
         raise RuntimeError('窗口宿主没有可确认的 session/project 目标')
+    raw_pid = snapshot.get('pid')
+    pid = raw_pid if type(raw_pid) is int and raw_pid > 0 else None
+    raw_base = snapshot.get('_endpoint_base')
+    endpoint_base = raw_base if _parse_loopback_port(raw_base) is not None else ''
+    raw_token = snapshot.get('_endpoint_token')
+    endpoint_token = raw_token if isinstance(raw_token, str) and raw_token else ''
+    ready = bool(snapshot.get('ready'))
+    ok = bool(snapshot.get('ok'))
+    key = _confirmation_key(snapshot)
     with _TARGET_LOCK:
-        _CONFIRMED_TARGET = _ConfirmedTarget(session_id, project_id, project)
-        if len(_CONFIRMED_TARGETS) >= _MAX_WINDOWS:
+        _CONFIRMED_TARGET = _ConfirmedTarget(
+            session_id=session_id,
+            project_id=project_id,
+            project=project,
+            pid=pid,
+            endpoint_base=endpoint_base,
+            endpoint_token=endpoint_token,
+            ready=ready,
+            ok=ok,
+        )
+        if len(_CONFIRMED_TARGETS) >= _MAX_WINDOWS and key not in _CONFIRMED_TARGETS:
             _CONFIRMED_TARGETS.pop(next(iter(_CONFIRMED_TARGETS)))
-        _CONFIRMED_TARGETS[_confirmation_key(snapshot)] = _CONFIRMED_TARGET
+        _CONFIRMED_TARGETS[key] = _CONFIRMED_TARGET
+        for existing_key in list(_CONFIRMED_SNAPSHOTS):
+            if existing_key == key:
+                continue
+            existing_pid, _, existing_base = existing_key
+            if (pid is not None and existing_pid == pid) or (endpoint_base and existing_base == endpoint_base):
+                _CONFIRMED_SNAPSHOTS.pop(existing_key, None)
+        if ok and ready and pid is not None and endpoint_base and endpoint_token:
+            if len(_CONFIRMED_SNAPSHOTS) >= _MAX_WINDOWS and key not in _CONFIRMED_SNAPSHOTS:
+                _CONFIRMED_SNAPSHOTS.pop(next(iter(_CONFIRMED_SNAPSHOTS)))
+            _CONFIRMED_SNAPSHOTS[key] = {
+                'pid': pid,
+                'session_id': session_id,
+                'project': project,
+                'project_id': project_id,
+                '_endpoint_base': endpoint_base,
+                '_endpoint_token': endpoint_token,
+                'ready': True,
+                'ok': True,
+            }
+        else:
+            _CONFIRMED_SNAPSHOTS.pop(key, None)
+
+def _cached_confirmed_snapshot() -> dict[str, Any] | None:
+    if in_pro_host():
+        return None
+    configured_port = configured_host_port()
+    scope = _WINDOW_SCOPE.get()
+    with _TARGET_LOCK:
+        selected = _SELECTED_WINDOW
+        if not (scope or selected):
+            return None
+        pid, identifier = scope or (0, selected)
+        matches: list[dict[str, Any]] = []
+        for snapshot in _CONFIRMED_SNAPSHOTS.values():
+            snap_pid = snapshot.get('pid')
+            snap_session = snapshot.get('session_id')
+            snap_port = _parse_loopback_port(snapshot.get('_endpoint_base'))
+            if not (snapshot.get('ok') and snapshot.get('ready') and type(snap_pid) is int and snap_pid > 0 and isinstance(snap_session, str) and snap_session and snap_port is not None and snapshot.get('_endpoint_token')):
+                continue
+            if configured_port is not None and snap_port != configured_port:
+                continue
+            if pid and snap_pid != pid:
+                continue
+            if identifier and f'{snap_pid}:{snap_session}' != identifier:
+                continue
+            matches.append(dict(snapshot))
+    return matches[0] if len(matches) == 1 else None
 
 def _target_is_confirmed(snapshot: dict[str, Any]) -> bool:
     session_id = str(snapshot.get('session_id') or '')
@@ -511,12 +621,14 @@ def host_status(*, confirm_target: bool=False, process_id: int=0, window_id: str
         health = host_health()
     except _WindowResolutionError as exc:
         if scope:
+            _evict_cached_snapshots_for(process_id=scope[0], window_id=scope[1])
             if confirm_target:
                 clear_window_target(process_id=scope[0], window_id=scope[1], clear_selected=False)
             if exc.reason == 'ambiguous' and exc.live:
                 return _ambiguous_window_status([item_health for _, item_health in exc.live])
             return {'window_attached': False, 'execution_mode': 'file', 'window_host': None}
         if exc.selected:
+            _evict_cached_snapshots_for(window_id=exc.selected)
             live = [item_health for _, item_health in _discover_live_endpoints() if item_health.get('ok')]
             if not confirm_target:
                 if len(live) > 1:
@@ -534,14 +646,22 @@ def host_status(*, confirm_target: bool=False, process_id: int=0, window_id: str
             clear_window_target(window_id=exc.selected, clear_selected=False)
             health = live[0]
         else:
+            if exc.reason != 'ambiguous':
+                _evict_cached_snapshots_for(clear_all=True)
             return _ambiguous_window_status([item_health for _, item_health in exc.live]) if exc.reason == 'ambiguous' else {'window_attached': False, 'execution_mode': 'file', 'window_host': None}
     if not health or not health.get('ok'):
+        if scope:
+            _evict_cached_snapshots_for(process_id=scope[0], window_id=scope[1])
+        else:
+            _evict_cached_snapshots_for(clear_all=True)
         if confirm_target:
             if scope:
                 clear_window_target(process_id=scope[0], window_id=scope[1], clear_selected=False)
             else:
                 clear_confirmed_target()
         return {'window_attached': False, 'execution_mode': 'file', 'window_host': None}
+    if not health.get('ready'):
+        _evict_cached_snapshot(health)
     if confirm_target:
         if health.get('ready'):
             confirm_host_target(health)
@@ -553,6 +673,49 @@ def host_status(*, confirm_target: bool=False, process_id: int=0, window_id: str
                 _CONFIRMED_TARGETS.pop(_confirmation_key(health), None)
     return {'window_attached': True, 'execution_mode': 'window', 'window_host': health.get('_endpoint_base') or host_base(), 'current_project': health.get('project'), 'host_pid': health.get('pid'), 'host_session_id': health.get('session_id'), 'host_protocol_version': health.get('protocol_version'), 'host_package_version': health.get('package_version'), 'host_started_at': health.get('started_at'), 'host_ready': health.get('ready', False), 'host_state': health.get('state'), 'host_context_error': health.get('context_error'), 'host_busy': health.get('busy', False), 'host_active_tool': health.get('active_tool'), 'host_queue_depth': health.get('queue_depth', 0), 'host_completed_calls': health.get('completed_calls', 0), 'host_failed_calls': health.get('failed_calls', 0), 'active_view': health.get('active_view'), 'target_confirmed': _target_is_confirmed(health), 'window_id': _window_id(health)}
 
+def _ensure_ready_proxy_health(health: dict[str, Any] | None) -> dict[str, Any]:
+    if not health or not health.get('ok') or (not health.get('ready')):
+        detail = ''
+        if health and health.get('context_error'):
+            detail = f"（{health['context_error']}）"
+        raise RuntimeError(f'aprx_path=CURRENT 需要已接入的 ArcGIS Pro 窗口；请在 Pro 中启动 接入当前窗口.py，并通过 arcgis_pro_list_windows 选择目标{detail}')
+    return health
+
+def _is_pre_execution_url_error(exc: urllib.error.URLError) -> bool:
+    return not isinstance(exc.reason, TimeoutError)
+
+def _is_project_mismatch_error(message: object) -> bool:
+    text = str(message or '')
+    return '当前工程在排队期间已切换' in text or 'expected_project' in text
+
+def _resolve_hot_path_snapshot(host_snapshot: dict[str, Any] | None) -> tuple[dict[str, Any] | None, bool]:
+    if host_snapshot is not None:
+        return (host_snapshot, False)
+    cached = _cached_confirmed_snapshot()
+    if cached is not None:
+        return (cached, True)
+    return (host_health(), False)
+
+def _reprobe_after_cached_failure(
+    snapshot: dict[str, Any],
+    original_exc: RuntimeError,
+    *,
+    missing_message: str,
+    require_ready: bool=False,
+    validate_project_root: bool=False,
+) -> None:
+    _evict_cached_snapshot(snapshot)
+    fresh = host_health()
+    if require_ready:
+        _ensure_ready_proxy_health(fresh)
+    elif not fresh or not fresh.get('ok'):
+        raise RuntimeError(missing_message) from original_exc.__cause__
+    assert fresh is not None
+    _require_confirmed_target(fresh)
+    if validate_project_root:
+        _validate_current_project_root(fresh.get('project'))
+    raise original_exc from original_exc.__cause__
+
 def host_call(tool_name: str, arguments: dict[str, Any] | None=None, host_snapshot: dict[str, Any] | None=None) -> str:
     pid = current_process_id((arguments or {}).get('aprx_path'))
     if pid:
@@ -561,7 +724,12 @@ def host_call(tool_name: str, arguments: dict[str, Any] | None=None, host_snapsh
         with window_scope(process_id=pid):
             return host_call(tool_name, {**(arguments or {}), 'aprx_path': 'CURRENT'}, host_snapshot)
     request_id = uuid.uuid4().hex
-    snapshot = host_snapshot or host_health()
+    from_proxy_cache = host_snapshot is not None and host_snapshot is _CACHED_PROXY_SNAPSHOT.get()
+    if from_proxy_cache:
+        snapshot: dict[str, Any] | None = host_snapshot
+        from_cache = True
+    else:
+        snapshot, from_cache = _resolve_hot_path_snapshot(host_snapshot)
     if not snapshot or not snapshot.get('ok'):
         raise RuntimeError('ArcGIS Pro 窗口宿主未连接或协议不匹配')
     _require_confirmed_target(snapshot)
@@ -576,36 +744,56 @@ def host_call(tool_name: str, arguments: dict[str, Any] | None=None, host_snapsh
             data = _read_json_response(resp)
     except urllib.error.HTTPError as exc:
         detail = _http_error_message(exc)
-        raise RuntimeError(f'ArcGIS Pro 窗口宿主拒绝调用（HTTP {exc.code}，request_id={request_id}）：{detail}') from exc
+        err = RuntimeError(f'ArcGIS Pro 窗口宿主拒绝调用（HTTP {exc.code}，request_id={request_id}）：{detail}')
+        err.__cause__ = exc
+        if from_cache and exc.code in _PRE_EXECUTION_HTTP_CODES:
+            _reprobe_after_cached_failure(snapshot, err, missing_message='ArcGIS Pro 窗口宿主未连接或协议不匹配', require_ready=from_proxy_cache, validate_project_root=True)
+        raise err from exc
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise RuntimeError(f'ArcGIS Pro 窗口宿主返回无效 JSON（request_id={request_id}）') from exc
     except TimeoutError as exc:
         raise RuntimeError(f'等待 ArcGIS Pro 窗口宿主超时（request_id={request_id}）；运行中任务的结果可能未知') from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f'无法连接 ArcGIS Pro 窗口宿主 {base}（request_id={request_id}）：{exc}') from exc
+        err = RuntimeError(f'无法连接 ArcGIS Pro 窗口宿主 {base}（request_id={request_id}）：{exc}')
+        err.__cause__ = exc
+        if from_cache and _is_pre_execution_url_error(exc):
+            _reprobe_after_cached_failure(snapshot, err, missing_message='ArcGIS Pro 窗口宿主未连接或协议不匹配', require_ready=from_proxy_cache, validate_project_root=True)
+        raise err from exc
     if data.get('request_id') != request_id:
         raise RuntimeError(f'窗口宿主响应 request_id 不匹配（期望 {request_id}）')
     if data.get('session_id') != snapshot.get('session_id'):
+        if from_cache:
+            _evict_cached_snapshot(snapshot)
         raise RuntimeError('窗口宿主会话在调用期间发生变化；结果已拒绝')
     if data.get('protocol_version') != PROTOCOL_VERSION:
         raise RuntimeError('窗口宿主响应协议版本不匹配；请重启 MCP 客户端和窗口宿主')
     if not data.get('ok'):
         remote_id = data.get('request_id') or request_id
-        raise RuntimeError(f"窗口宿主调用失败（request_id={remote_id}）：{data.get('error') or '未知错误'}")
+        error_text = data.get('error') or '未知错误'
+        err = RuntimeError(f'窗口宿主调用失败（request_id={remote_id}）：{error_text}')
+        if from_cache and _is_project_mismatch_error(error_text):
+            _reprobe_after_cached_failure(snapshot, err, missing_message='ArcGIS Pro 窗口宿主未连接或协议不匹配', require_ready=from_proxy_cache, validate_project_root=True)
+        raise err
     result = data.get('result')
     if isinstance(result, str):
         return result
     return json.dumps(result, ensure_ascii=False, default=str)
 
-def _validated_job_response(data: dict[str, Any], snapshot: dict[str, Any], request_id: str='') -> dict[str, Any]:
+def _validated_job_response(data: dict[str, Any], snapshot: dict[str, Any], request_id: str='', *, from_cache: bool=False) -> dict[str, Any]:
     if data.get('protocol_version') != PROTOCOL_VERSION:
         raise RuntimeError('窗口宿主任务协议版本不匹配；请重启 MCP 客户端和窗口宿主')
     if data.get('session_id') != snapshot.get('session_id'):
+        if from_cache:
+            _evict_cached_snapshot(snapshot)
         raise RuntimeError('窗口宿主会话在任务请求期间发生变化')
     if request_id and data.get('request_id') != request_id:
         raise RuntimeError('窗口宿主任务 request_id 不匹配')
     if not data.get('ok'):
-        raise RuntimeError(str(data.get('error') or '窗口宿主任务请求失败'))
+        error_text = str(data.get('error') or '窗口宿主任务请求失败')
+        err = RuntimeError(error_text)
+        if from_cache and _is_project_mismatch_error(error_text):
+            _reprobe_after_cached_failure(snapshot, err, missing_message='ArcGIS Pro 窗口宿主未连接或协议不匹配', validate_project_root=True)
+        raise err
     result = data.get('result')
     if isinstance(result, str):
         with suppress(json.JSONDecodeError):
@@ -619,7 +807,7 @@ def submit_host_job(tool_name: str, arguments: dict[str, Any], idempotency_key: 
             raise RuntimeError('CURRENT 进程号与任务快照不一致')
         with window_scope(process_id=pid):
             return submit_host_job(tool_name, {**arguments, 'aprx_path': 'CURRENT'}, idempotency_key, host_snapshot)
-    snapshot = host_snapshot or host_health()
+    snapshot, from_cache = _resolve_hot_path_snapshot(host_snapshot)
     if not snapshot or not snapshot.get('ok'):
         raise RuntimeError('ArcGIS Pro 窗口宿主未连接或协议不匹配')
     _require_confirmed_target(snapshot)
@@ -636,21 +824,31 @@ def submit_host_job(tool_name: str, arguments: dict[str, Any], idempotency_key: 
         with _urlopen_loopback(req, timeout=5) as response:
             data = _read_json_response(response)
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f'窗口任务提交失败：{_http_error_message(exc)}') from exc
-    except (TimeoutError, urllib.error.URLError) as exc:
+        err = RuntimeError(f'窗口任务提交失败：{_http_error_message(exc)}')
+        err.__cause__ = exc
+        if from_cache and exc.code in _PRE_EXECUTION_HTTP_CODES:
+            _reprobe_after_cached_failure(snapshot, err, missing_message='ArcGIS Pro 窗口宿主未连接或协议不匹配', validate_project_root=True)
+        raise err from exc
+    except TimeoutError as exc:
         raise RuntimeError(f'无法提交窗口任务：{exc}') from exc
+    except urllib.error.URLError as exc:
+        err = RuntimeError(f'无法提交窗口任务：{exc}')
+        err.__cause__ = exc
+        if from_cache and _is_pre_execution_url_error(exc):
+            _reprobe_after_cached_failure(snapshot, err, missing_message='ArcGIS Pro 窗口宿主未连接或协议不匹配', validate_project_root=True)
+        raise err from exc
     returned_request_id = str(data.get('request_id') or '')
     if returned_request_id != request_id and data.get('idempotent_replay') is not True:
         raise RuntimeError('窗口宿主任务 request_id 不匹配')
     if returned_request_id != request_id and (not idempotency_key):
         raise RuntimeError('窗口宿主返回了未经请求的幂等重放')
-    return _validated_job_response(data, snapshot)
+    return _validated_job_response(data, snapshot, from_cache=from_cache)
 
 def host_job_status(request_id: str, host_snapshot: dict[str, Any] | None=None) -> dict[str, Any]:
     rid = request_id.strip()
     if not rid or any(char not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-' for char in rid):
         raise RuntimeError('request_id 格式无效')
-    snapshot = host_snapshot or host_health()
+    snapshot, from_cache = _resolve_hot_path_snapshot(host_snapshot)
     if not snapshot or not snapshot.get('ok'):
         raise RuntimeError('ArcGIS Pro 窗口宿主未连接')
     _require_confirmed_target(snapshot)
@@ -662,14 +860,24 @@ def host_job_status(request_id: str, host_snapshot: dict[str, Any] | None=None) 
         with _urlopen_loopback(req, timeout=5) as response:
             data = _read_json_response(response)
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f'读取窗口任务失败：{_http_error_message(exc)}') from exc
-    except (TimeoutError, urllib.error.URLError) as exc:
+        err = RuntimeError(f'读取窗口任务失败：{_http_error_message(exc)}')
+        err.__cause__ = exc
+        if from_cache and exc.code in _PRE_EXECUTION_HTTP_CODES:
+            _reprobe_after_cached_failure(snapshot, err, missing_message='ArcGIS Pro 窗口宿主未连接')
+        raise err from exc
+    except TimeoutError as exc:
         raise RuntimeError(f'无法读取窗口任务：{exc}') from exc
-    return _validated_job_response(data, snapshot, rid)
+    except urllib.error.URLError as exc:
+        err = RuntimeError(f'无法读取窗口任务：{exc}')
+        err.__cause__ = exc
+        if from_cache and _is_pre_execution_url_error(exc):
+            _reprobe_after_cached_failure(snapshot, err, missing_message='ArcGIS Pro 窗口宿主未连接')
+        raise err from exc
+    return _validated_job_response(data, snapshot, rid, from_cache=from_cache)
 
 def cancel_host_job(request_id: str, host_snapshot: dict[str, Any] | None=None) -> dict[str, Any]:
     rid = request_id.strip()
-    snapshot = host_snapshot or host_health()
+    snapshot, from_cache = _resolve_hot_path_snapshot(host_snapshot)
     if not snapshot or not snapshot.get('ok'):
         raise RuntimeError('ArcGIS Pro 窗口宿主未连接')
     _require_confirmed_target(snapshot)
@@ -682,13 +890,23 @@ def cancel_host_job(request_id: str, host_snapshot: dict[str, Any] | None=None) 
         with _urlopen_loopback(req, timeout=5) as response:
             data = _read_json_response(response)
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f'取消窗口任务失败：{_http_error_message(exc)}') from exc
-    except (TimeoutError, urllib.error.URLError) as exc:
+        err = RuntimeError(f'取消窗口任务失败：{_http_error_message(exc)}')
+        err.__cause__ = exc
+        if from_cache and exc.code in _PRE_EXECUTION_HTTP_CODES:
+            _reprobe_after_cached_failure(snapshot, err, missing_message='ArcGIS Pro 窗口宿主未连接')
+        raise err from exc
+    except TimeoutError as exc:
         raise RuntimeError(f'无法取消窗口任务：{exc}') from exc
-    return _validated_job_response(data, snapshot, rid)
+    except urllib.error.URLError as exc:
+        err = RuntimeError(f'无法取消窗口任务：{exc}')
+        err.__cause__ = exc
+        if from_cache and _is_pre_execution_url_error(exc):
+            _reprobe_after_cached_failure(snapshot, err, missing_message='ArcGIS Pro 窗口宿主未连接')
+        raise err from exc
+    return _validated_job_response(data, snapshot, rid, from_cache=from_cache)
 
 def wait_for_window_change(after_revision: int, timeout_ms: int=30000, host_snapshot: dict[str, Any] | None=None) -> dict[str, Any]:
-    snapshot = host_snapshot or host_health()
+    snapshot, from_cache = _resolve_hot_path_snapshot(host_snapshot)
     if not snapshot or not snapshot.get('ok'):
         raise RuntimeError('ArcGIS Pro 窗口宿主未连接')
     _require_confirmed_target(snapshot)
@@ -702,10 +920,20 @@ def wait_for_window_change(after_revision: int, timeout_ms: int=30000, host_snap
         with _urlopen_loopback(req, timeout=wait_ms / 1000 + 5) as response:
             data = _read_json_response(response)
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f'等待窗口变化失败：{_http_error_message(exc)}') from exc
-    except (TimeoutError, urllib.error.URLError) as exc:
+        err = RuntimeError(f'等待窗口变化失败：{_http_error_message(exc)}')
+        err.__cause__ = exc
+        if from_cache and exc.code in _PRE_EXECUTION_HTTP_CODES:
+            _reprobe_after_cached_failure(snapshot, err, missing_message='ArcGIS Pro 窗口宿主未连接')
+        raise err from exc
+    except TimeoutError as exc:
         raise RuntimeError(f'无法等待窗口变化：{exc}') from exc
-    return _validated_job_response(data, snapshot)
+    except urllib.error.URLError as exc:
+        err = RuntimeError(f'无法等待窗口变化：{exc}')
+        err.__cause__ = exc
+        if from_cache and _is_pre_execution_url_error(exc):
+            _reprobe_after_cached_failure(snapshot, err, missing_message='ArcGIS Pro 窗口宿主未连接')
+        raise err from exc
+    return _validated_job_response(data, snapshot, from_cache=from_cache)
 
 def stop_host(host_snapshot: dict[str, Any] | None=None) -> dict[str, Any]:
     snapshot = host_snapshot or {}
@@ -747,14 +975,17 @@ def install_stdio_proxy(mcp: Any) -> int:
                 if should_forward_to_host(kwargs):
                     pid = current_process_id(kwargs.get('aprx_path'))
                     with window_scope(process_id=pid):
-                        health = host_health()
-                        if not health or not health.get('ok') or (not health.get('ready')):
-                            detail = ''
-                            if health and health.get('context_error'):
-                                detail = f"（{health['context_error']}）"
-                            raise RuntimeError(f'aprx_path=CURRENT 需要已接入的 ArcGIS Pro 窗口；请在 Pro 中启动 接入当前窗口.py，并通过 arcgis_pro_list_windows 选择目标{detail}')
                         forwarded = {**kwargs, 'aprx_path': 'CURRENT'}
-                        remote_result = host_call(tool_name, forwarded, health)
+                        cached = _cached_confirmed_snapshot()
+                        if cached is not None:
+                            token = _CACHED_PROXY_SNAPSHOT.set(cached)
+                            try:
+                                remote_result = host_call(tool_name, forwarded, cached)
+                            finally:
+                                _CACHED_PROXY_SNAPSHOT.reset(token)
+                        else:
+                            health = _ensure_ready_proxy_health(host_health())
+                            remote_result = host_call(tool_name, forwarded, health)
                     if getattr(original, '__arcgis_structured_output__', False):
                         if isinstance(remote_result, str):
                             try:

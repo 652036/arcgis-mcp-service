@@ -661,6 +661,65 @@ class ProHostJobProtocolTests(unittest.TestCase):
         finally:
             release_blocker.set()
 
+    def test_async_job_helpers_reuse_confirmed_snapshot_without_host_health(self) -> None:
+        blocking_started = threading.Event()
+        release_blocking = threading.Event()
+
+        def invoke_tool(
+            name: str,
+            arguments: dict[str, Any],
+            environment: dict[str, Any] | None = None,
+            current_project: Any | None = None,
+            current_project_path: str = "",
+        ) -> str:
+            del arguments, environment, current_project, current_project_path
+            if name == "async-block":
+                blocking_started.set()
+                if not release_blocking.wait(timeout=3.0):
+                    raise RuntimeError("test did not release blocking job")
+            return json.dumps({"tool": name})
+
+        with _running_host(invoke_tool) as host:
+            status, health = _request_json(host.base, "/health", token=host.token)
+            self.assertEqual(status, 200)
+            health["_endpoint_base"] = host.base
+            health["_endpoint_token"] = host.token
+            pro_attach.confirm_host_target(health)
+            pid = int(health["pid"])
+            revision = int(health["context_revision"])
+
+            with (
+                patch.object(pro_attach, "in_pro_host", return_value=False),
+                patch.object(pro_attach, "host_health", wraps=pro_attach.host_health) as probed_health,
+            ):
+                with pro_attach.window_scope(process_id=pid):
+                    first = pro_attach.submit_host_job("async-block", {"aprx_path": "CURRENT"})
+                    self.assertIn(first["state"], {"QUEUED", "RUNNING"})
+                    self.assertTrue(blocking_started.wait(timeout=2.0))
+
+                    queued = pro_attach.submit_host_job("async-queued", {"aprx_path": "CURRENT"})
+                    cancelled = pro_attach.cancel_host_job(queued["request_id"])
+                    self.assertEqual(cancelled["state"], "CANCELLED")
+                    self.assertTrue(cancelled["cancelled"])
+
+                    job_state = pro_attach.host_job_status(queued["request_id"])
+                    self.assertEqual(job_state["state"], "CANCELLED")
+
+                    event = pro_attach.wait_for_window_change(revision, 0)
+                    self.assertFalse(event["changed"])
+                    self.assertEqual(event["revision"], revision)
+
+                    release_blocking.set()
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        done = pro_attach.host_job_status(first["request_id"])
+                        if done["state"] == "SUCCEEDED":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(done["state"], "SUCCEEDED")
+
+                self.assertEqual(probed_health.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
