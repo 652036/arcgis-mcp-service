@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>12.0</LangVersion>
+    <NoWarn>1591;CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../ArcGISProMcp.AddIn/GlobalUsings.cs" Link="AddIn/GlobalUsings.cs" />
+    <Compile Include="../ArcGISProMcp.AddIn/Bridge/AuthenticatedLoopbackBridge.cs" Link="AddIn/Bridge/AuthenticatedLoopbackBridge.cs" />
+    <Compile Include="../ArcGISProMcp.AddIn/Bridge/BridgeModels.cs" Link="AddIn/Bridge/BridgeModels.cs" />
+    <Compile Include="../ArcGISProMcp.AddIn/Bridge/BridgeOptions.cs" Link="AddIn/Bridge/BridgeOptions.cs" />
+    <Compile Include="../ArcGISProMcp.AddIn/Bridge/DiscoveryFile.cs" Link="AddIn/Bridge/DiscoveryFile.cs" />
+    <Compile Include="../ArcGISProMcp.AddIn/Bridge/PathPolicy.cs" Link="AddIn/Bridge/PathPolicy.cs" />
+    <Compile Include="../ArcGISProMcp.AddIn/Bridge/ProContext.cs" Link="AddIn/Bridge/ProContext.cs" />
+    <Compile Include="../ArcGISProMcp.AddIn/Bridge/ProjectLeaseManager.cs" Link="AddIn/Bridge/ProjectLeaseManager.cs" />
+    <Compile Include="../ArcGISProMcp.AddIn/Bridge/SecretRedactor.cs" Link="AddIn/Bridge/SecretRedactor.cs" />
+    <Compile Include="../ArcGISProMcp.AddIn/Bridge/SecurityTokens.cs" Link="AddIn/Bridge/SecurityTokens.cs" />
+    <Compile Include="../ArcGISProMcp.AddIn/Events/ProEventController.cs" Link="AddIn/Events/ProEventController.cs" />
+    <Compile Include="../ArcGISProMcp.AddIn/Jobs/GpJobController.cs" Link="AddIn/Jobs/GpJobController.cs" />
+    <Compile Include="../ArcGISProMcp.AddIn/Window/LiveWindowService.cs" Link="AddIn/Window/LiveWindowService.cs" />
+  </ItemGroup>
+</Project>

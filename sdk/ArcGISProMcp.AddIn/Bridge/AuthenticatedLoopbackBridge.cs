@@ -369,6 +369,29 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
                 throw new ApiException(403, "write_disabled", "ARCGIS_PRO_MCP_ALLOW_WRITE is not enabled.");
             }
 
+            if (path == "/v1/view/refresh")
+            {
+                var body = Deserialize<RefreshViewRequest>(request);
+                var (lease, afterDrawGeneration) = await WithMutationGateAsync(async () =>
+                {
+                    var activeLease = await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
+                    var drawGeneration = await _window.StartRefreshAsync(body).ConfigureAwait(false);
+                    return (activeLease, drawGeneration);
+                }, cancellationToken).ConfigureAwait(false);
+
+                var refreshResult = await _window.CompleteRefreshAsync(body, afterDrawGeneration, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!_leases.IsCurrent(lease))
+                {
+                    throw new ApiException(
+                        409,
+                        "mutation_context_changed",
+                        "The command may have completed, but its project lease changed; refresh state before retrying.");
+                }
+
+                return Ok(new { ok = true, view = refreshResult });
+            }
+
             return await WithMutationGateAsync(async () =>
             {
                 var lease = await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
@@ -377,10 +400,6 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
                     "/v1/view/camera" => await _window.SetCameraAsync(Deserialize<SetCameraRequest>(request))
                         .ConfigureAwait(false),
                     "/v1/view/zoom-layer" => await _window.ZoomLayerAsync(Deserialize<ZoomLayerRequest>(request))
-                        .ConfigureAwait(false),
-                    "/v1/view/refresh" => await _window.RefreshAsync(
-                            Deserialize<RefreshViewRequest>(request),
-                            cancellationToken)
                         .ConfigureAwait(false),
                     "/v1/view/time" => await _window.SetActiveTimeAsync(
                             Deserialize<SetActiveTimeRequest>(request))
@@ -518,8 +537,13 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
         }
     }
 
-    private async Task<HttpResponseData> WithMutationGateAsync(
+    private Task<HttpResponseData> WithMutationGateAsync(
         Func<Task<HttpResponseData>> action,
+        CancellationToken cancellationToken) =>
+        WithMutationGateAsync<HttpResponseData>(action, cancellationToken);
+
+    private async Task<T> WithMutationGateAsync<T>(
+        Func<Task<T>> action,
         CancellationToken cancellationToken)
     {
         if (!await _mutationGate.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false))
