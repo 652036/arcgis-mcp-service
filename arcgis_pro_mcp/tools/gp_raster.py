@@ -81,8 +81,10 @@ def arcgis_pro_gp_project_raster(in_raster: str, out_raster: str, out_wkid: int,
 @tool(name='arcgis_pro_gp_nibble')
 def arcgis_pro_gp_nibble(in_raster: str, in_mask_raster: str, out_raster: str) -> str:
     return call_gp_out('gp_raster', 'run_nibble', 'out_raster', out_raster, in_raster, in_mask_raster, out_raster)
-@tool(name='arcgis_pro_raster_info', description='读取栅格格式、波段、像元类型、范围、空间参考和基本统计属性。')
-def arcgis_pro_raster_info(raster_path: str) -> str:
+@tool(name='arcgis_pro_raster_info', description='读取栅格元数据。include_coverage=true 时分块统计单波段栅格的有效像元数和投影平面面积。')
+def arcgis_pro_raster_info(raster_path: str, include_coverage: bool = False) -> str:
+    if include_coverage:
+        return call_arcpy('raster_runtime', 'raster_info', raster_path, include_coverage=True)
     return call_arcpy('raster_runtime', 'raster_info', raster_path)
 @tool(name='arcgis_pro_raster_fill', description='在一次受控 Spatial Analyst 签出和局部环境中填洼，并核验输出栅格。')
 def arcgis_pro_raster_fill(in_surface_raster: str, out_surface_raster: str, z_limit: float | None=None, environment: dict[str, Any] | None=None) -> str:

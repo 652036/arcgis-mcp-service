@@ -147,7 +147,59 @@ def _raster_property(arcpy: Any, path: str, property_name: str) -> str | None:
         return None
     return None if value is None else str(value)
 
-def raster_info(arcpy: Any, raster_path: str) -> dict[str, Any]:
+_RASTER_COVERAGE_BLOCK_SIZE = 1024
+
+
+def _raster_coverage(arcpy: Any, path: str) -> dict[str, Any]:
+    import numpy as np
+
+    raster = arcpy.Raster(path)
+    if raster.bandCount != 1 or _safe_attr(raster, 'isMultidimensional'):
+        raise RuntimeError('覆盖面积统计仅支持单波段、非多维栅格')
+    cols, rows = int(raster.width), int(raster.height)
+    width = finite_number(raster.meanCellWidth, 'mean_cell_width', positive=True)
+    height = finite_number(raster.meanCellHeight, 'mean_cell_height', positive=True)
+    extent = raster.extent
+    if cols < 1 or rows < 1 or not (
+        math.isclose(extent.XMax - extent.XMin, cols * width, rel_tol=1e-9)
+        and math.isclose(extent.YMax - extent.YMin, rows * height, rel_tol=1e-9)
+    ):
+        raise RuntimeError('覆盖面积统计需要规则的矩形像元网格')
+
+    nodata = raster.noDataValue
+    valid_count = 0
+    block_size = _RASTER_COVERAGE_BLOCK_SIZE
+    for row in range(0, rows, block_size):
+        for col in range(0, cols, block_size):
+            nrows = min(block_size, rows - row)
+            ncols = min(block_size, cols - col)
+            lower_left = arcpy.Point(extent.XMin + col * width, extent.YMin + row * height)
+            pixels = arcpy.RasterToNumPyArray(raster, lower_left, ncols, nrows)
+            if pixels.shape != (nrows, ncols):
+                raise RuntimeError('读取到的像元块尺寸与原始网格不一致')
+            valid = np.isfinite(pixels)
+            if nodata is not None:
+                valid &= pixels != nodata
+            valid_count += int(np.count_nonzero(valid))
+
+    total_count = cols * rows
+    spatial_reference = raster.spatialReference
+    cell_area_m2 = None
+    if _safe_attr(spatial_reference, 'type') == 'Projected':
+        meters_per_unit = finite_number(spatial_reference.metersPerUnit, 'meters_per_unit', positive=True)
+        cell_area_m2 = width * height * meters_per_unit**2
+    return {
+        'total_pixel_count': total_count,
+        'valid_pixel_count': valid_count,
+        'invalid_pixel_count': total_count - valid_count,
+        'valid_fraction': valid_count / total_count,
+        'cell_area_m2': cell_area_m2,
+        'valid_area_km2': None if cell_area_m2 is None else valid_count * cell_area_m2 / 1_000_000,
+        'area_method': None if cell_area_m2 is None else 'projected_planar',
+    }
+
+
+def raster_info(arcpy: Any, raster_path: str, include_coverage: bool = False) -> dict[str, Any]:
     path = validate_input_path_optional(raster_path, 'raster_path')
     exists = getattr(arcpy, 'Exists', None)
     if callable(exists) and (not bool(exists(path))):
@@ -213,6 +265,8 @@ def raster_info(arcpy: Any, raster_path: str) -> dict[str, Any]:
         if value is not None:
             properties[key] = value
     payload['properties'] = properties
+    if include_coverage:
+        payload['coverage'] = _raster_coverage(arcpy, path)
     return payload
 
 def _prepare_output(path: str, label: str) -> str:
