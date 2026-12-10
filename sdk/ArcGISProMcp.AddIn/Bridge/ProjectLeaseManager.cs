@@ -29,7 +29,12 @@ internal sealed class ProjectLeaseManager
             throw new ApiException(400, "expected_project_required", "expectedProjectUri is required.");
         }
 
-        PathPolicy.ValidateProject(expected, _projectRoots);
+        // An HTTP(S) identity only binds the lease to the project already open in Pro.
+        // A configured filesystem root policy still requires a project under a local root.
+        if (_projectRoots.Count != 0 || ProjectIdentity.GetHttpUri(expected) is null)
+        {
+            PathPolicy.ValidateProject(request.ExpectedProjectUri, _projectRoots);
+        }
         var observedGeneration = ReadGeneration();
         var currentProjectUri = await ProContext.CaptureProjectUriAsync().ConfigureAwait(false);
         if (string.IsNullOrEmpty(currentProjectUri))

@@ -170,6 +170,12 @@ internal static class OidSelectionDigest
 
 internal static class ProjectIdentity
 {
+    internal static Uri? GetHttpUri(string value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+        (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+            ? uri
+            : null;
+
     internal static string Canonicalize(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -178,8 +184,7 @@ internal static class ProjectIdentity
         }
 
         var trimmed = value.Trim();
-        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
-            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+        if (GetHttpUri(trimmed) is { } uri)
         {
             if (!string.IsNullOrEmpty(uri.UserInfo))
             {

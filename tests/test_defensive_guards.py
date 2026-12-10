@@ -243,8 +243,7 @@ class AttributeRuleExpressionValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw_root:
             root = os.path.realpath(raw_root)
             dataset = str(Path(root, "data.gdb", "assets"))
-            bad_csv = Path(root, "bad_rules.csv")
-            bad_csv.write_text("NAME,SCRIPT_EXPRESSION\nBadRule,var x = 1; return x;\n", encoding="utf-8")
+            rules_csv = Path(root, "rules.csv")
             env = {
                 "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
                 "ARCGIS_PRO_MCP_ALLOW_DESTRUCTIVE": "1",
@@ -256,16 +255,21 @@ class AttributeRuleExpressionValidationTests(unittest.TestCase):
                 Describe=lambda _p: SimpleNamespace(attributeRules=[]),
                 management=SimpleNamespace(ImportAttributeRules=MagicMock()),
             )
-            with patch.dict(os.environ, env, clear=True):
-                with self.assertRaises(RuntimeError):
-                    data_integrity.import_attribute_rules(
-                        arcpy,
-                        dataset,
-                        [str(bad_csv)],
-                        ["BadRule"],
-                        expected_dataset=dataset,
-                        confirmation=data_integrity.SCHEMA_MUTATION_CONFIRMATION,
-                    )
+            for header in ("SCRIPTEXPRESSION", "SCRIPT_EXPRESSION"):
+                with self.subTest(header=header), patch.dict(os.environ, env, clear=True):
+                    rules_csv.write_text(f"NAME,{header}\nGoodRule,return $feature.PRESSURE > 0;\n", encoding="utf-8")
+                    self.assertEqual(data_integrity._csv_rule_names([str(rules_csv)]), ["GoodRule"])
+
+                    rules_csv.write_text(f"NAME,{header}\nBadRule,var x = 1; return x;\n", encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeError, "仅允许单一 Arcade 表达式"):
+                        data_integrity.import_attribute_rules(
+                            arcpy,
+                            dataset,
+                            [str(rules_csv)],
+                            ["BadRule"],
+                            expected_dataset=dataset,
+                            confirmation=data_integrity.SCHEMA_MUTATION_CONFIRMATION,
+                        )
             arcpy.management.ImportAttributeRules.assert_not_called()
 
 

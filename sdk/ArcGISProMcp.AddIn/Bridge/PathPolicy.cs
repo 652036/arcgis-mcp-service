@@ -59,21 +59,30 @@ internal static class PathPolicy
 
     internal static void ValidateProject(string value, IReadOnlyList<string> roots)
     {
+        if (roots.Count == 0)
+        {
+            RejectUnconfiguredProjectUnc(value);
+        }
+
         var path = NormalizeAbsoluteForRequest(value, "expectedProjectUri");
         if (roots.Count == 0)
         {
-            if (IsUncPath(value) || IsUncPath(path))
-            {
-                throw new ApiException(
-                    403,
-                    "unc_path_forbidden",
-                    "expectedProjectUri must not use a UNC path when ARCGIS_PRO_MCP_PROJECT_ROOTS is unset.");
-            }
-
+            RejectUnconfiguredProjectUnc(path);
             return;
         }
 
         RequireUnderAnyRoot(path, roots, "expectedProjectUri", "ARCGIS_PRO_MCP_PROJECT_ROOTS");
+    }
+
+    private static void RejectUnconfiguredProjectUnc(string path)
+    {
+        if (IsUncPath(path))
+        {
+            throw new ApiException(
+                403,
+                "unc_path_forbidden",
+                "expectedProjectUri must not use a UNC path when ARCGIS_PRO_MCP_PROJECT_ROOTS is unset.");
+        }
     }
 
     private static string NormalizeAbsoluteForRequest(string value, string label)

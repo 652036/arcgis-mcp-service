@@ -301,11 +301,16 @@ def _csv_rule_names(csv_files: list[str]) -> list[str]:
             name_header = next((header for header in fieldnames if str(header).strip().casefold() == 'name'), None)
             if name_header is None:
                 raise RuntimeError(f'csv_files[{file_index}] 缺少官方 NAME 列')
-            expr_header = next((header for header in fieldnames if str(header).strip().casefold() == 'script_expression'), None)
+            expr_headers = [
+                header for header in fieldnames
+                if header.strip().casefold() in {'scriptexpression', 'script_expression'}
+            ]
+            if len(set(expr_headers)) != len(expr_headers):
+                raise RuntimeError(f'csv_files[{file_index}] 包含重复的 SCRIPTEXPRESSION 列')
             for row_index, row in enumerate(reader, start=2):
                 raw_name = row.get(name_header)
                 values.append(_name(raw_name, f'csv_files[{file_index}] 第 {row_index} 行 NAME', maximum=64))
-                if expr_header is not None:
+                for expr_header in expr_headers:
                     raw_expr = str(row.get(expr_header) or '').strip()
                     if raw_expr:
                         validate_safe_attribute_rule_expression(raw_expr)

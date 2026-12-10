@@ -27,6 +27,7 @@ internal static class Program
             ("Regression_ActiveMapChangeDuringDrawWait", TestActiveMapChangeDuringDrawWaitAsync),
             ("Regression_DrawTimeoutReturnsDrawCompletedFalse", TestDrawTimeoutAsync),
             ("Security_PathPolicyConsistency", TestPathPolicyConsistencyAsync),
+            ("Regression_CloudProjectLeaseIdentity", TestCloudProjectLeaseIdentityAsync),
         };
 
         var passed = 0;
@@ -311,11 +312,11 @@ internal static class Program
             var uncThrew = false;
             try
             {
-                PathPolicy.ValidateProject("\\\\server\\share\\demo.aprx", Array.Empty<string>());
+                PathPolicy.ValidateProject("\\\\unconfigured.invalid\\share\\demo.aprx", Array.Empty<string>());
             }
             catch (ApiException ex)
             {
-                uncThrew = ex.StatusCode is 400 or 403;
+                uncThrew = ex.StatusCode == 403 && ex.Code == "unc_path_forbidden";
             }
 
             AssertTrue(uncThrew, "Expected ApiException for unconfigured UNC project path.");
@@ -329,6 +330,43 @@ internal static class Program
         }
 
         return Task.CompletedTask;
+    }
+
+    private static async Task TestCloudProjectLeaseIdentityAsync()
+    {
+        const string serverSessionId = "cloud-project-session";
+        const string projectUri = "https://portal.example.invalid/projects/sample";
+        var previousProject = Project.Current;
+        try
+        {
+            Project.Current = new Project { URI = projectUri + "?view=map", Name = "Example" };
+            var request = new AcquireLeaseRequest
+            {
+                ServerSessionId = serverSessionId,
+                ExpectedProjectUri = projectUri + "#overview",
+            };
+            var ttl = TimeSpan.FromSeconds(45);
+            var leases = new ProjectLeaseManager(serverSessionId, ttl, Array.Empty<string>());
+            var lease = await leases.AcquireAsync(request).ConfigureAwait(false);
+            AssertEqual(projectUri, lease.ProjectUri, "Cloud project should be matched by its canonical identity.");
+
+            var rootedLeases = new ProjectLeaseManager(serverSessionId, ttl, new[] { Path.GetTempPath() });
+            var rejected = false;
+            try
+            {
+                await rootedLeases.AcquireAsync(request).ConfigureAwait(false);
+            }
+            catch (ApiException ex)
+            {
+                rejected = ex.StatusCode == 400 && ex.Code == "absolute_path_required";
+            }
+
+            AssertTrue(rejected, "A configured filesystem root still requires a filesystem project.");
+        }
+        finally
+        {
+            Project.Current = previousProject;
+        }
     }
 
     private static bool? TryGetBool(JsonElement root, string section, string property)
