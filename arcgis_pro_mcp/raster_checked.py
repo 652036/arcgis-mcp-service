@@ -31,6 +31,7 @@ from arcgis_pro_mcp.paths import (
 from arcgis_pro_mcp.redaction import redact_sensitive, safe_error
 
 _LOCK = threading.RLock()
+_ORIGINAL_COPY2 = shutil.copy2
 _REQUIRED = {'grid', 'coverage', 'outside_aoi', 'values_preserved', 'input_versions', 'environment_restored'}
 _ASSET_KEYS = {'asset_id', 'path', 'role', 'identity_basis', 'vector_layer', 'fingerprint', 'files', 'metadata'}
 _ASSET_REQUIRED = {'asset_id', 'path', 'role', 'identity_basis', 'fingerprint'}
@@ -81,7 +82,220 @@ def _hash(path: Path) -> str:
             h.update(block)
     return h.hexdigest()
 
-def _file_version(path: Path) -> tuple[str, list[dict[str, Any]]]:
+def _copy_and_hash(src: Path, dst: Path) -> str:
+    h = hashlib.sha256()
+    with src.open('rb') as reader, dst.open('wb') as writer:
+        for block in iter(lambda: reader.read(1024 * 1024), b''):
+            h.update(block)
+            writer.write(block)
+    shutil.copystat(src, dst)
+    return h.hexdigest()
+
+class _RunHashCache:
+    """Stat-validated SHA-256 cache scoped strictly to a single invocation."""
+
+    def __init__(self) -> None:
+        self._digests: dict[tuple[str, int, int, int, int], str] = {}
+
+    @staticmethod
+    def _key(resolved_path: Path, st: os.stat_result) -> tuple[str, int, int, int, int]:
+        return (
+            os.path.normcase(str(resolved_path)),
+            st.st_dev,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime_ns,
+        )
+
+    def get(self, resolved_path: Path, st: os.stat_result) -> str | None:
+        return self._digests.get(self._key(resolved_path, st))
+
+    def put(self, resolved_path: Path, st: os.stat_result, digest: str) -> None:
+        self._digests[self._key(resolved_path, st)] = digest
+
+def _hash_file_with_stat(path: Path, hash_cache: _RunHashCache | None=None) -> tuple[str, dict[str, int]]:
+    resolved = path.resolve()
+    before = path.stat()
+    digest = hash_cache.get(resolved, before) if hash_cache is not None else None
+    if digest is None:
+        digest = _hash(path)
+    after = path.stat()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+        raise RuntimeError('ASSET_CHANGED_DURING_HASH')
+    if hash_cache is not None:
+        hash_cache.put(resolved, after, digest)
+    return (digest, {'st_size': after.st_size, 'st_mtime_ns': after.st_mtime_ns})
+
+def _norm_resolved_path(path: Path) -> str:
+    try:
+        return os.path.normcase(str(path.resolve()))
+    except OSError:
+        return os.path.normcase(str(path))
+
+def _parse_stat_meta(raw: Any) -> tuple[int, int] | None:
+    if isinstance(raw, dict):
+        size = raw.get('st_size')
+        mtime_ns = raw.get('st_mtime_ns')
+        if isinstance(size, int) and not isinstance(size, bool) and isinstance(mtime_ns, int) and not isinstance(mtime_ns, bool):
+            return (size, mtime_ns)
+    return None
+
+class _IndexedFileRecord:
+    __slots__ = ('raw_path', 'norm_path', 'sha256', 'stat_meta')
+
+    def __init__(self, raw_path: str, norm_path: str, sha256: str | None, stat_meta: tuple[int, int] | None) -> None:
+        self.raw_path = raw_path
+        self.norm_path = norm_path
+        self.sha256 = sha256
+        self.stat_meta = stat_meta
+
+class _ReportIndexEntry:
+    __slots__ = ('report_stat', 'run_id', 'report_digests', 'digests', 'paths', 'file_records')
+
+    def __init__(self, report_stat: tuple[int, int, int, int], run_id: str) -> None:
+        self.report_stat = report_stat
+        self.run_id = run_id
+        self.report_digests: set[str] = set()
+        self.digests: set[str] = set()
+        self.paths: set[str] = set()
+        self.file_records: dict[str, _IndexedFileRecord] = {}
+
+class _RootReportIndex:
+    """In-memory index of historical run reports under one _analysis_runs root."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, _ReportIndexEntry] = {}
+        self.by_digest: dict[str, set[str]] = {}
+        self.by_path: dict[str, set[str]] = {}
+
+    def _add_digest(self, digest: str, run_id: str) -> None:
+        bucket = self.by_digest.get(digest)
+        if bucket is None:
+            self.by_digest[digest] = {run_id}
+        else:
+            bucket.add(run_id)
+
+    def _remove_digest(self, digest: str, run_id: str) -> None:
+        bucket = self.by_digest.get(digest)
+        if bucket is not None:
+            bucket.discard(run_id)
+            if not bucket:
+                del self.by_digest[digest]
+
+    def _add_path(self, norm_path: str, run_id: str) -> None:
+        bucket = self.by_path.get(norm_path)
+        if bucket is None:
+            self.by_path[norm_path] = {run_id}
+        else:
+            bucket.add(run_id)
+
+    def _remove_path(self, norm_path: str, run_id: str) -> None:
+        bucket = self.by_path.get(norm_path)
+        if bucket is not None:
+            bucket.discard(run_id)
+            if not bucket:
+                del self.by_path[norm_path]
+
+    def _remove_entry(self, report_key: str) -> None:
+        entry = self.entries.pop(report_key, None)
+        if entry is None:
+            return
+        for digest in entry.digests:
+            self._remove_digest(digest, entry.run_id)
+        for norm_path in entry.paths:
+            self._remove_path(norm_path, entry.run_id)
+
+    def _insert_entry(self, report_key: str, entry: _ReportIndexEntry) -> None:
+        self.entries[report_key] = entry
+        for digest in entry.digests:
+            self._add_digest(digest, entry.run_id)
+        for norm_path in entry.paths:
+            self._add_path(norm_path, entry.run_id)
+
+    def _refresh_file_record(self, entry: _ReportIndexEntry, record: _IndexedFileRecord) -> None:
+        file_path = Path(record.raw_path)
+        try:
+            if not file_path.is_file():
+                return
+            st = file_path.stat()
+        except OSError:
+            return
+        current_meta = (st.st_size, st.st_mtime_ns)
+        if record.sha256 is not None and record.stat_meta == current_meta:
+            return
+        try:
+            digest = _hash(file_path)
+            after = file_path.stat()
+            after_meta = (after.st_size, after.st_mtime_ns)
+        except OSError:
+            return
+        old_digest = record.sha256
+        record.sha256 = digest
+        record.stat_meta = after_meta
+        if old_digest and old_digest != digest and old_digest not in entry.report_digests:
+            if not any(r.sha256 == old_digest for r in entry.file_records.values()):
+                entry.digests.discard(old_digest)
+                self._remove_digest(old_digest, entry.run_id)
+        if digest not in entry.digests:
+            entry.digests.add(digest)
+            self._add_digest(digest, entry.run_id)
+
+    def sync(self, root: Path) -> None:
+        if not root.is_dir():
+            self.entries.clear()
+            self.by_digest.clear()
+            self.by_path.clear()
+            return
+        seen_keys: set[str] = set()
+        for report_path in root.glob('*/report.json'):
+            report_key = os.path.normcase(str(report_path))
+            try:
+                st = report_path.lstat()
+            except OSError:
+                continue
+            stat_id = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+            seen_keys.add(report_key)
+            prev = self.entries.get(report_key)
+            if prev is None or prev.report_stat != stat_id:
+                self._remove_entry(report_key)
+                report = private_state.read_private_json(report_path, max_bytes=1048576)
+                if not report or not isinstance(report.get('run_id'), str):
+                    continue
+                entry = _ReportIndexEntry(stat_id, report['run_id'])
+                specs = (
+                    ('output_raster', report.get('output_main_sha256'), _parse_stat_meta(report.get('output_raster_stat'))),
+                    ('diagnostic_raster', report.get('diagnostic_main_sha256'), _parse_stat_meta(report.get('diagnostic_raster_stat'))),
+                )
+                for key, raw_digest, stat_meta in specs:
+                    digest_str = str(raw_digest) if raw_digest else None
+                    if digest_str:
+                        entry.report_digests.add(digest_str)
+                        entry.digests.add(digest_str)
+                    raw_path = report.get(key)
+                    if isinstance(raw_path, str) and raw_path:
+                        norm_p = _norm_resolved_path(Path(raw_path))
+                        entry.paths.add(norm_p)
+                        entry.file_records[key] = _IndexedFileRecord(raw_path, norm_p, digest_str, stat_meta)
+                self._insert_entry(report_key, entry)
+                prev = entry
+            for record in prev.file_records.values():
+                self._refresh_file_record(prev, record)
+        for stale_key in [k for k in self.entries if k not in seen_keys]:
+            self._remove_entry(stale_key)
+
+    def matching_run_ids(self, main_hash: str, norm_input_path: str) -> list[str]:
+        matched: set[str] = set()
+        by_digest = self.by_digest.get(main_hash)
+        if by_digest:
+            matched.update(by_digest)
+        by_path = self.by_path.get(norm_input_path)
+        if by_path:
+            matched.update(by_path)
+        return sorted(matched)
+
+_REPORT_INDEX: dict[str, _RootReportIndex] = {}
+
+def _file_version(path: Path, *, hash_cache: _RunHashCache | None=None) -> tuple[str, list[dict[str, Any]]]:
     if _is_reparse_point(path) or not path.is_file():
         raise RuntimeError('ASSET_NOT_LOCAL_FILE')
     ext = path.suffix.lower()
@@ -109,13 +323,20 @@ def _file_version(path: Path) -> tuple[str, list[dict[str, Any]]]:
     parent_real = os.path.normcase(str(path.parent.resolve()))
     records = []
     for key, p in sorted(files.items()):
-        if _is_reparse_point(p) or not p.is_file() or (not path_under_root(str(p), str(path.parent))) or (os.path.normcase(str(p.resolve().parent)) != parent_real):
+        if _is_reparse_point(p) or not p.is_file() or (not path_under_root(str(p), str(path.parent))):
+            raise RuntimeError('UNSAFE_ASSET_SIDECAR')
+        resolved_p = p.resolve()
+        if os.path.normcase(str(resolved_p.parent)) != parent_real:
             raise RuntimeError('UNSAFE_ASSET_SIDECAR')
         before = p.stat()
-        digest = _hash(p)
+        digest = hash_cache.get(resolved_p, before) if hash_cache is not None else None
+        if digest is None:
+            digest = _hash(p)
         after = p.stat()
-        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
             raise RuntimeError('ASSET_CHANGED_DURING_HASH')
+        if hash_cache is not None:
+            hash_cache.put(resolved_p, after, digest)
         records.append({'component': key, 'name': p.name, 'size': after.st_size, 'sha256': digest})
     identity = [{k: row[k] for k in ('component', 'size', 'sha256')} for row in records]
     return (_digest(identity), records)
@@ -203,7 +424,7 @@ def _vector(path: str, name: str):
     ex = layer.GetExtent()
     return (ds, layer, {'crs_wkt': sr.ExportToWkt(), 'feature_count': count, 'parts': parts, 'holes': rings, 'selection_mode': 'ALL_RECORDS', 'definition_query': None, 'fid_digest': ids.hexdigest(), 'bounds': [ex[0], ex[2], ex[1], ex[3]], 'layer_name': layer.GetName()})
 
-def asset_info(dataset_path: str, role: str, identity_basis: str, vector_layer: str='') -> dict[str, Any]:
+def _asset_info_with_cache(dataset_path: str, role: str, identity_basis: str, vector_layer: str='', *, hash_cache: _RunHashCache | None=None) -> dict[str, Any]:
     if role not in {'CONTINUOUS', 'CATEGORICAL', 'GRID_REFERENCE', 'REPORTING_AOI'}:
         raise RuntimeError('UNKNOWN_ASSET_ROLE')
     if not isinstance(identity_basis, str) or not identity_basis.strip() or len(identity_basis) > 1000:
@@ -211,18 +432,22 @@ def asset_info(dataset_path: str, role: str, identity_basis: str, vector_layer: 
     path = validate_input_path_optional(dataset_path, 'dataset_path')
     if not isinstance(path, str):
         raise RuntimeError('PHYSICAL_SNAPSHOT_REQUIRED: GUI selection references are unsupported here')
-    version, files = _file_version(Path(path))
+    cache = hash_cache if hash_cache is not None else _RunHashCache()
+    version, files = _file_version(Path(path), hash_cache=cache)
     if role == 'REPORTING_AOI':
         _ds, _layer, metadata = _vector(path, vector_layer)
     else:
         _ds, metadata = _raster(path)
     _ds = None
-    after, _files = _file_version(Path(path))
+    after, _files = _file_version(Path(path), hash_cache=cache)
     if after != version:
         raise RuntimeError('INPUT_CHANGED_DURING_INSPECTION')
     return {'asset_id': 'sha256:' + version, 'path': path, 'role': role, 'identity_basis': identity_basis, 'vector_layer': vector_layer, 'fingerprint': version, 'files': files, 'metadata': metadata}
 
-def _verify_asset(asset: dict[str, Any], roles: set[str]) -> dict[str, Any]:
+def asset_info(dataset_path: str, role: str, identity_basis: str, vector_layer: str='') -> dict[str, Any]:
+    return _asset_info_with_cache(dataset_path, role, identity_basis, vector_layer, hash_cache=_RunHashCache())
+
+def _verify_asset(asset: dict[str, Any], roles: set[str], *, hash_cache: _RunHashCache | None=None) -> dict[str, Any]:
     if not isinstance(asset, dict) or set(asset) - _ASSET_KEYS:
         raise RuntimeError('INVALID_ASSET_CONTRACT')
     missing = _ASSET_REQUIRED - set(asset)
@@ -234,7 +459,10 @@ def _verify_asset(asset: dict[str, Any], roles: set[str]) -> dict[str, Any]:
         raise RuntimeError('INVALID_ASSET_CONTRACT: vector_layer must be a string')
     if asset.get('role') not in roles:
         raise RuntimeError('ASSET_ROLE_MISMATCH')
-    fresh = asset_info(asset['path'], asset['role'], asset['identity_basis'], asset.get('vector_layer', ''))
+    if hash_cache is None:
+        fresh = asset_info(asset['path'], asset['role'], asset['identity_basis'], asset.get('vector_layer', ''))
+    else:
+        fresh = _asset_info_with_cache(asset['path'], asset['role'], asset['identity_basis'], asset.get('vector_layer', ''), hash_cache=hash_cache)
     if fresh['asset_id'] != asset.get('asset_id') or fresh['fingerprint'] != asset.get('fingerprint'):
         raise RuntimeError('ASSET_VERSION_MISMATCH')
     _require_known_output_eligible(fresh)
@@ -243,18 +471,17 @@ def _verify_asset(asset: dict[str, Any], roles: set[str]) -> dict[str, Any]:
 def _require_known_output_eligible(asset: dict[str, Any]) -> None:
     root = Path(require_gp_output_root_mandatory()) / '_analysis_runs'
     main_hash = next(item['sha256'] for item in asset['files'] if item['component'] == 'main')
-    for path in root.glob('*/report.json'):
-        report = private_state.read_private_json(path, max_bytes=1048576)
-        if not report:
-            continue
-        hashes: set[str] = set()
-        if report.get('output_main_sha256'):
-            hashes.add(str(report['output_main_sha256']))
-        for key in ('output_raster', 'diagnostic_raster'):
-            raw = report.get(key)
-            if raw and Path(raw).is_file():
-                hashes.add(_hash(Path(raw)))
-        if main_hash in hashes and (not result_status(report['run_id'])['eligible_for_downstream']):
+    norm_input_path = _norm_resolved_path(Path(asset['path']))
+    with _LOCK:
+        root_key = _norm_resolved_path(root)
+        index = _REPORT_INDEX.get(root_key)
+        if index is None:
+            index = _RootReportIndex()
+            _REPORT_INDEX[root_key] = index
+        index.sync(root)
+        matched_run_ids = index.matching_run_ids(main_hash, norm_input_path)
+    for run_id in matched_run_ids:
+        if not result_status(run_id)['eligible_for_downstream']:
             raise RuntimeError('INELIGIBLE_UPSTREAM_ASSET: known diagnostic output requires a new qualified run')
 
 def _validate_run_id(run_id: str) -> None:
@@ -275,7 +502,7 @@ def _run_dir(run_id: str) -> Path:
 def _store(path: Path, report: dict[str, Any]) -> None:
     private_state.write_private_json(path, report, temp_tag=uuid.uuid4().hex, max_bytes=1048576)
 
-def result_status(run_id: str) -> dict[str, Any]:
+def _result_status_with_cache(run_id: str, hash_cache: _RunHashCache | None) -> dict[str, Any]:
     _validate_run_id(run_id)
     root = Path(require_gp_output_root_mandatory())
     path = root / '_analysis_runs' / run_id / 'report.json'
@@ -295,10 +522,10 @@ def result_status(run_id: str) -> dict[str, Any]:
         status = 'UNKNOWN'
     if report.get('output_fingerprint'):
         try:
-            actual, _files = _file_version(Path(report['output_raster']))
+            actual, _files = _file_version(Path(report['output_raster']), hash_cache=hash_cache)
             unchanged = actual == report['output_fingerprint']
             for asset in report.get('assets', {}).values():
-                if _file_version(Path(asset['path']))[0] != asset['fingerprint']:
+                if _file_version(Path(asset['path']), hash_cache=hash_cache)[0] != asset['fingerprint']:
                     unchanged = False
         except (OSError, RuntimeError, KeyError, TypeError, AttributeError):
             unchanged = False
@@ -310,12 +537,17 @@ def result_status(run_id: str) -> dict[str, Any]:
     result['checks'] = evidence
     return redact_sensitive(result)
 
-def _snapshot(asset: dict[str, Any], folder: Path) -> str:
+def result_status(run_id: str) -> dict[str, Any]:
+    return _result_status_with_cache(run_id, None)
+
+def _snapshot(asset: dict[str, Any], folder: Path, *, hash_cache: _RunHashCache | None=None) -> str:
     folder.mkdir()
     src_main = Path(asset['path'])
     src_parent = src_main.parent
     src_parent_real = os.path.normcase(str(src_parent.resolve()))
     expected_names: set[str] = set()
+    snap_cache = hash_cache if hash_cache is not None else _RunHashCache()
+    copy2_patched = shutil.copy2 is not _ORIGINAL_COPY2
     for item in asset['files']:
         name = item['name']
         if Path(name).name != name:
@@ -323,15 +555,20 @@ def _snapshot(asset: dict[str, Any], folder: Path) -> str:
         src_file = src_parent / name
         if _is_reparse_point(src_file) or not src_file.is_file() or (not path_under_root(str(src_file), str(src_parent))) or (os.path.normcase(str(src_file.resolve().parent)) != src_parent_real):
             raise RuntimeError('UNSAFE_ASSET_SIDECAR')
-        shutil.copy2(src_file, folder / name)
+        dst_file = folder / name
+        if copy2_patched:
+            shutil.copy2(src_file, dst_file)
+        else:
+            digest = _copy_and_hash(src_file, dst_file)
+            snap_cache.put(dst_file.resolve(), dst_file.stat(), digest)
         expected_names.add(name)
     path = folder / src_main.name
-    snap_fp, _snap_files = _file_version(path)
+    snap_fp, _snap_files = _file_version(path, hash_cache=snap_cache)
     if snap_fp != asset['fingerprint']:
         raise RuntimeError('SNAPSHOT_VERSION_MISMATCH')
     if {p.name for p in folder.iterdir()} != expected_names:
         raise RuntimeError('SNAPSHOT_VERSION_MISMATCH')
-    if _file_version(src_main)[0] != asset['fingerprint']:
+    if _file_version(src_main, hash_cache=hash_cache)[0] != asset['fingerprint']:
         raise RuntimeError('INPUT_CHANGED_BEFORE_EXECUTION')
     return str(path)
 
@@ -500,14 +737,15 @@ def run_clip_checked(arcpy: Any, run_id: str, source_asset: dict[str, Any], grid
         folder.mkdir(parents=True, exist_ok=False)
         report: dict[str, Any] = {'run_id': run_id, 'plan_digest': plan_digest, 'plan': plan, 'execution_status': 'NOT_STARTED', 'checks': [], 'started_at': time.time()}
         _store(report_path, report)
+        hash_cache = _RunHashCache()
         try:
-            source = _verify_asset(source_asset, {'CONTINUOUS', 'CATEGORICAL'})
-            reference = _verify_asset(grid_asset, {'GRID_REFERENCE'})
+            source = _verify_asset(source_asset, {'CONTINUOUS', 'CATEGORICAL'}, hash_cache=hash_cache)
+            reference = _verify_asset(grid_asset, {'GRID_REFERENCE'}, hash_cache=hash_cache)
             assets = {'source': source, 'grid': reference}
             _same_crs(source['metadata']['grid']['crs_wkt'], reference['metadata']['grid']['crs_wkt'])
             qa.grid_offset(reference['metadata']['grid'], source['metadata']['grid'])
             if mode == 'POLYGON_MASK':
-                boundary = _verify_asset(boundary_asset, {'REPORTING_AOI'})
+                boundary = _verify_asset(boundary_asset, {'REPORTING_AOI'}, hash_cache=hash_cache)
                 assets['boundary'] = boundary
                 bounds = boundary['metadata']['bounds']
                 _same_crs(reference['metadata']['grid']['crs_wkt'], boundary['metadata']['crs_wkt'])
@@ -522,9 +760,9 @@ def run_clip_checked(arcpy: Any, run_id: str, source_asset: dict[str, Any], grid
             if shutil.disk_usage(folder).free < needed:
                 raise RuntimeError('INSUFFICIENT_SCRATCH_SPACE')
             report.update(assets=assets, expected_grid=grid, estimated_disk_bytes=needed)
-            snapshots = {k: _snapshot(a, folder / k) for k, a in assets.items()}
+            snapshots = {k: _snapshot(a, folder / k, hash_cache=hash_cache) for k, a in assets.items()}
             for a in assets.values():
-                if _file_version(Path(a['path']))[0] != a['fingerprint']:
+                if _file_version(Path(a['path']), hash_cache=hash_cache)[0] != a['fingerprint']:
                     raise RuntimeError('INPUT_CHANGED_BEFORE_EXECUTION')
             _source_ds = None
             layer = None
@@ -557,13 +795,13 @@ def run_clip_checked(arcpy: Any, run_id: str, source_asset: dict[str, Any], grid
                 report['checks'].append(qa.check('environment_restored', before == after))
             report['execution_status'] = 'SUCCEEDED'
             report['diagnostic_raster'] = str(folder / 'missing_cells.tif')
-            pre_qa_fp, _pre_files = _file_version(Path(output))
+            pre_qa_fp, _pre_files = _file_version(Path(output), hash_cache=hash_cache)
             checks, coverage = _validate_output(snapshots['source'], output, grid, layer, bounds, validity, minimum, report['diagnostic_raster'])
             report['checks'].extend(checks)
-            unchanged = all(_file_version(Path(a['path']))[0] == a['fingerprint'] for a in assets.values())
+            unchanged = all(_file_version(Path(a['path']), hash_cache=hash_cache)[0] == a['fingerprint'] for a in assets.values())
             report['checks'].append(qa.check('input_versions', unchanged))
             report['coverage'] = coverage
-            output_fp, output_files = _file_version(Path(output))
+            output_fp, output_files = _file_version(Path(output), hash_cache=hash_cache)
             if output_fp != pre_qa_fp:
                 raise RuntimeError('OUTPUT_CHANGED_DURING_VALIDATION')
             report['output_fingerprint'] = output_fp
@@ -580,7 +818,25 @@ def run_clip_checked(arcpy: Any, run_id: str, source_asset: dict[str, Any], grid
             report.update(qa.assess(report['execution_status'], report['checks'], _REQUIRED))
         report['finished_at'] = time.time()
         if report.get('output_raster') and Path(report['output_raster']).is_file():
-            report['output_main_sha256'] = _hash(Path(report['output_raster']))
+            output_path = Path(report['output_raster'])
+            output_main = next((item['sha256'] for item in report.get('output_files', []) if item.get('component') == 'main'), None)
+            if output_main is not None:
+                st = output_path.stat()
+                if hash_cache.get(output_path.resolve(), st) == output_main:
+                    report['output_main_sha256'] = output_main
+                    report['output_raster_stat'] = {'st_size': st.st_size, 'st_mtime_ns': st.st_mtime_ns}
+                else:
+                    digest, stat_meta = _hash_file_with_stat(output_path, hash_cache)
+                    report['output_main_sha256'] = digest
+                    report['output_raster_stat'] = stat_meta
+            else:
+                digest, stat_meta = _hash_file_with_stat(output_path, hash_cache)
+                report['output_main_sha256'] = digest
+                report['output_raster_stat'] = stat_meta
+        if report.get('diagnostic_raster') and Path(report['diagnostic_raster']).is_file():
+            diag_digest, diag_stat = _hash_file_with_stat(Path(report['diagnostic_raster']), hash_cache)
+            report['diagnostic_main_sha256'] = diag_digest
+            report['diagnostic_raster_stat'] = diag_stat
         report['arcgis_version'] = arcpy.GetInstallInfo().get('Version', 'UNKNOWN')
         _store(report_path, report)
-        return result_status(run_id)
+        return _result_status_with_cache(run_id, hash_cache)

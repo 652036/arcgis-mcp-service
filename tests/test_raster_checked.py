@@ -349,5 +349,234 @@ class CheckedRasterBackendTests(unittest.TestCase):
             checked._backend()
 
 
+class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
+    """Tests for per-run hash cache, streaming snapshot, and historical report index."""
+
+    def setUp(self) -> None:
+        self.contexts = ExitStack()
+        self.addCleanup(self.contexts.close)
+        temporary = self.contexts.enter_context(tempfile.TemporaryDirectory())
+        self.root = Path(temporary).resolve()
+        self.contexts.enter_context(patch.dict(os.environ, {
+            "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+            "ARCGIS_PRO_MCP_INPUT_ROOTS": str(self.root),
+            "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": str(self.root),
+        }, clear=True))
+        self.wkt = 'PROJCS["synthetic"]'
+        self.meta = {
+            "grid": {"x0": 0.0, "y0": 10.0, "dx": 1.0, "dy": 1.0, "cols": 10, "rows": 10, "crs_wkt": self.wkt},
+            "band_count": 1,
+            "pixel_type": "Float32",
+            "scale": 1,
+            "offset": 0,
+            "nodata": -9999.0,
+            "unit": "UNKNOWN",
+            "crs_name": "synthetic",
+            "validity": "GDAL mask AND finite values; real zero remains valid",
+        }
+        self.source = self.root / "source.tif"
+        self.source.write_bytes(b"source-raster-bytes-v1")
+        self.grid = self.root / "grid.tif"
+        self.grid.write_bytes(b"grid-raster-bytes-v1")
+
+    def _run_synthetic_clip(
+        self,
+        *,
+        source_asset: dict | None = None,
+        grid_asset: dict | None = None,
+        out_bytes: bytes = b"clip-output-bytes",
+        diag_bytes: bytes = b"clip-diag-bytes",
+        coverage_ok: bool = True,
+    ) -> dict:
+        arcpy = MagicMock()
+        arcpy.env = MagicMock()
+        arcpy.GetInstallInfo.return_value = {"Version": "3.6"}
+        arcpy.Exists.return_value = False
+
+        def fake_clip(_in_raster, _rect, out_raster, *_args, **_kwargs):
+            Path(out_raster).write_bytes(out_bytes)
+            res = MagicMock()
+            res.getMessages.return_value = "Clip succeeded"
+            return res
+
+        arcpy.management.Clip.side_effect = fake_clip
+
+        def fake_validate(_src, _out, _grid, _layer, _bounds, _validity, _minimum, diagnostic):
+            Path(diagnostic).write_bytes(diag_bytes)
+            checks = [
+                qa.check("grid", True),
+                qa.check("coverage", coverage_ok),
+                qa.check("outside_aoi", True),
+                qa.check("values_preserved", True),
+            ]
+            return (checks, 1.0 if coverage_ok else 0.5)
+
+        with patch.object(checked, "_raster", return_value=(None, self.meta)), patch.object(
+            checked, "_same_crs", return_value=None
+        ), patch.object(checked, "_validate_output", side_effect=fake_validate):
+            src = source_asset or checked.asset_info(str(self.source), "CONTINUOUS", "synthetic source")
+            grd = grid_asset or checked.asset_info(str(self.grid), "GRID_REFERENCE", "synthetic grid")
+            return checked.run_clip_checked(
+                arcpy,
+                run_id=str(uuid.uuid4()),
+                source_asset=src,
+                grid_asset=grd,
+                clip_mode="RECTANGLE",
+                minimum_coverage=1.0,
+                rectangle=[0.0, 0.0, 10.0, 10.0],
+                rectangle_crs=self.wkt,
+            )
+
+    def test_tampered_historical_output_and_diagnostic_fail_closed(self) -> None:
+        # 1) Eligible run whose output is later tampered in place, then copied to a new path.
+        ok_run = self._run_synthetic_clip(out_bytes=b"qualified-out-v1", diag_bytes=b"qualified-diag-v1")
+        self.assertTrue(ok_run["eligible_for_downstream"])
+        out_path = Path(ok_run["output_raster"])
+        out_path.write_bytes(b"tampered-output-payload-v2")
+
+        # Direct reuse of tampered historical output fails closed (path match + result_status).
+        with patch.object(checked, "_raster", return_value=(None, self.meta)):
+            tampered_direct = checked.asset_info(str(out_path), "CONTINUOUS", "direct tampered")
+            with self.assertRaisesRegex(RuntimeError, "INELIGIBLE_UPSTREAM_ASSET"):
+                checked._verify_asset(tampered_direct, {"CONTINUOUS"})
+
+            # Copied tampered output under a new filename also fails closed (stat mismatch rehash + digest match).
+            copied_tampered = self.root / "copied_tampered.tif"
+            copied_tampered.write_bytes(out_path.read_bytes())
+            tampered_copy_asset = checked.asset_info(str(copied_tampered), "CONTINUOUS", "copied tampered")
+            with self.assertRaisesRegex(RuntimeError, "INELIGIBLE_UPSTREAM_ASSET"):
+                checked._verify_asset(tampered_copy_asset, {"CONTINUOUS"})
+
+        # 2) Failed run's diagnostic raster copied under a new filename fails closed via diagnostic_main_sha256.
+        failed_run = self._run_synthetic_clip(
+            out_bytes=b"failed-out-bytes",
+            diag_bytes=b"failed-diag-bytes",
+            coverage_ok=False,
+        )
+        self.assertFalse(failed_run["eligible_for_downstream"])
+        copied_diag = self.root / "copied_diag.tif"
+        copied_diag.write_bytes(Path(failed_run["diagnostic_raster"]).read_bytes())
+        # Remove original diagnostic file to confirm persisted diagnostic_main_sha256 still blocks reuse.
+        Path(failed_run["diagnostic_raster"]).unlink()
+        with patch.object(checked, "_raster", return_value=(None, self.meta)):
+            diag_asset = checked.asset_info(str(copied_diag), "CONTINUOUS", "copied diagnostic")
+            with self.assertRaisesRegex(RuntimeError, "INELIGIBLE_UPSTREAM_ASSET"):
+                checked._verify_asset(diag_asset, {"CONTINUOUS"})
+
+    def test_legacy_report_without_stored_digests_hashes_on_demand_and_fails_closed(self) -> None:
+        failed_run = self._run_synthetic_clip(
+            out_bytes=b"legacy-failed-output",
+            diag_bytes=b"legacy-failed-diag",
+            coverage_ok=False,
+        )
+        run_id = failed_run["run_id"]
+        report_path = self.root / "_analysis_runs" / run_id / "report.json"
+        report = checked.private_state.read_private_json(report_path, max_bytes=1048576)
+        for key in ("output_main_sha256", "diagnostic_main_sha256", "output_raster_stat", "diagnostic_raster_stat"):
+            report.pop(key, None)
+        checked._store(report_path, report)
+
+        copied_diag = self.root / "legacy_copied_diag.tif"
+        copied_diag.write_bytes(Path(failed_run["diagnostic_raster"]).read_bytes())
+        with patch.object(checked, "_raster", return_value=(None, self.meta)):
+            diag_asset = checked.asset_info(str(copied_diag), "CONTINUOUS", "legacy diag copy")
+            with self.assertRaisesRegex(RuntimeError, "INELIGIBLE_UPSTREAM_ASSET"):
+                checked._verify_asset(diag_asset, {"CONTINUOUS"})
+
+            # After on-demand indexing, verifying an unrelated input does not rehash legacy historical files.
+            unrelated = checked.asset_info(str(self.source), "CONTINUOUS", "unrelated input")
+            real_hash = checked._hash
+            hashed_paths: list[str] = []
+
+            def track_hash(p: Path) -> str:
+                hashed_paths.append(str(p))
+                return real_hash(p)
+
+            with patch.object(checked, "_hash", side_effect=track_hash):
+                checked._require_known_output_eligible(unrelated)
+            self.assertEqual(hashed_paths, [])
+
+    def test_streaming_snapshot_detects_mid_copy_sidecar_injection(self) -> None:
+        raster = self.root / "stream_race.tif"
+        raster.write_bytes(b"stream race payload")
+        fp, files = checked._file_version(raster)
+        asset = {"path": str(raster), "fingerprint": fp, "files": files}
+        real_copy_and_hash = checked._copy_and_hash
+
+        def inject_sidecar(src: Path, dst: Path) -> str:
+            digest = real_copy_and_hash(src, dst)
+            Path(str(raster) + ".vat.dbf").write_bytes(b"mid-stream-sidecar")
+            return digest
+
+        cache = checked._RunHashCache()
+        # Prime cache with original file stat to prove sidecar discovery still runs on cached source.
+        checked._file_version(raster, hash_cache=cache)
+        with patch.object(checked, "_copy_and_hash", side_effect=inject_sidecar):
+            with self.assertRaisesRegex(RuntimeError, "INPUT_CHANGED_BEFORE_EXECUTION"):
+                checked._snapshot(asset, self.root / "snap_stream_race", hash_cache=cache)
+
+    def test_standalone_result_status_is_always_uncached(self) -> None:
+        ok_run = self._run_synthetic_clip(out_bytes=b"status-out-v1", diag_bytes=b"status-diag-v1")
+        self.assertTrue(ok_run["eligible_for_downstream"])
+        Path(ok_run["output_raster"]).write_bytes(b"status-out-tampered")
+        real_hash = checked._hash
+        calls: list[str] = []
+
+        def track_hash(p: Path) -> str:
+            calls.append(str(p))
+            return real_hash(p)
+
+        with patch.object(checked, "_hash", side_effect=track_hash):
+            status = checked.result_status(ok_run["run_id"])
+        self.assertFalse(status["eligible_for_downstream"])
+        self.assertGreaterEqual(len(calls), 1)
+
+    def test_run_clip_checked_performs_zero_historical_hashes_and_at_most_four_total_at_r20(self) -> None:
+        with patch.object(checked, "_raster", return_value=(None, self.meta)):
+            source_asset = checked.asset_info(str(self.source), "CONTINUOUS", "bench source")
+            grid_asset = checked.asset_info(str(self.grid), "GRID_REFERENCE", "bench grid")
+
+        for i in range(20):
+            res = self._run_synthetic_clip(
+                source_asset=source_asset,
+                grid_asset=grid_asset,
+                out_bytes=f"hist-out-{i}".encode(),
+                diag_bytes=f"hist-diag-{i}".encode(),
+            )
+            self.assertTrue(res["eligible_for_downstream"])
+
+        real_hash = checked._hash
+        hashed_paths: list[str] = []
+
+        def track_hash(p: Path) -> str:
+            hashed_paths.append(str(p.resolve()))
+            return real_hash(p)
+
+        with patch.object(checked, "_hash", side_effect=track_hash):
+            final_res = self._run_synthetic_clip(
+                source_asset=source_asset,
+                grid_asset=grid_asset,
+                out_bytes=b"current-out-payload",
+                diag_bytes=b"current-diag-payload",
+            )
+        self.assertTrue(final_res["eligible_for_downstream"])
+
+        current_run_dir = str((self.root / "_analysis_runs" / final_res["run_id"]).resolve())
+        historical_hashes = [
+            p for p in hashed_paths if "_analysis_runs" in p and not p.startswith(current_run_dir)
+        ]
+        self.assertEqual(historical_hashes, [])
+        self.assertLessEqual(len(hashed_paths), 4)
+
+        report_path = self.root / "_analysis_runs" / final_res["run_id"] / "report.json"
+        report = checked.private_state.read_private_json(report_path, max_bytes=1048576)
+        self.assertEqual(report["output_main_sha256"], real_hash(Path(final_res["output_raster"])))
+        self.assertEqual(report["diagnostic_main_sha256"], real_hash(Path(final_res["diagnostic_raster"])))
+        self.assertIn("st_size", report["output_raster_stat"])
+        self.assertIn("st_mtime_ns", report["output_raster_stat"])
+        self.assertIn("st_size", report["diagnostic_raster_stat"])
+        self.assertIn("st_mtime_ns", report["diagnostic_raster_stat"])
+
+
 if __name__ == "__main__":
     unittest.main()
