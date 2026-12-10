@@ -498,6 +498,31 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
                 checked._require_known_output_eligible(unrelated)
             self.assertIn(str(Path(failed_run["diagnostic_raster"])), hashed_paths)
 
+    def test_removing_a_report_copy_keeps_the_original_report_indexed(self) -> None:
+        first = self._run_synthetic_clip(out_bytes=b"same raster", diag_bytes=b"first diagnostic")
+        second = self._run_synthetic_clip(out_bytes=b"same raster", diag_bytes=b"second diagnostic")
+        runs = self.root / "_analysis_runs"
+        original_path = runs / first["run_id"] / "report.json"
+        copied_path = runs / "backup-copy" / "report.json"
+        report = checked.private_state.read_private_json(original_path)
+        checked._store(copied_path, report)
+
+        # Older reports still identify their output after its original file was archived.
+        output_path = Path(first["output_raster"])
+        output_path.unlink()
+        output_key = checked._norm_resolved_path(output_path)
+        output_digest = report["output_main_sha256"]
+        expected = sorted([first["run_id"], second["run_id"]])
+        index = checked._RootReportIndex()
+        index.sync(runs)
+        self.assertEqual(index.matching_run_ids(output_digest, ""), expected)
+        self.assertEqual(index.matching_run_ids("", output_key), [first["run_id"]])
+
+        copied_path.unlink()
+        index.sync(runs)
+        self.assertEqual(index.matching_run_ids(output_digest, ""), expected)
+        self.assertEqual(index.matching_run_ids("", output_key), [first["run_id"]])
+
     def test_inspection_reads_current_bytes_before_and_after_backend(self) -> None:
         real_hash = checked._hash
         operations: list[str] = []

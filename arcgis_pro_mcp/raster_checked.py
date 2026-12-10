@@ -141,52 +141,26 @@ class _RootReportIndex:
 
     def __init__(self) -> None:
         self.entries: dict[str, _ReportIndexEntry] = {}
+        # A run may have more than one on-disk report. Index each report separately.
         self.by_digest: dict[str, set[str]] = {}
         self.by_path: dict[str, set[str]] = {}
-
-    def _add_digest(self, digest: str, run_id: str) -> None:
-        bucket = self.by_digest.get(digest)
-        if bucket is None:
-            self.by_digest[digest] = {run_id}
-        else:
-            bucket.add(run_id)
-
-    def _remove_digest(self, digest: str, run_id: str) -> None:
-        bucket = self.by_digest.get(digest)
-        if bucket is not None:
-            bucket.discard(run_id)
-            if not bucket:
-                del self.by_digest[digest]
-
-    def _add_path(self, norm_path: str, run_id: str) -> None:
-        bucket = self.by_path.get(norm_path)
-        if bucket is None:
-            self.by_path[norm_path] = {run_id}
-        else:
-            bucket.add(run_id)
-
-    def _remove_path(self, norm_path: str, run_id: str) -> None:
-        bucket = self.by_path.get(norm_path)
-        if bucket is not None:
-            bucket.discard(run_id)
-            if not bucket:
-                del self.by_path[norm_path]
 
     def _remove_entry(self, report_key: str) -> None:
         entry = self.entries.pop(report_key, None)
         if entry is None:
             return
-        for digest in entry.digests:
-            self._remove_digest(digest, entry.run_id)
-        for norm_path in entry.paths:
-            self._remove_path(norm_path, entry.run_id)
+        for index, values in ((self.by_digest, entry.digests), (self.by_path, entry.paths)):
+            for value in values:
+                report_keys = index[value]
+                report_keys.remove(report_key)
+                if not report_keys:
+                    del index[value]
 
     def _insert_entry(self, report_key: str, entry: _ReportIndexEntry) -> None:
         self.entries[report_key] = entry
-        for digest in entry.digests:
-            self._add_digest(digest, entry.run_id)
-        for norm_path in entry.paths:
-            self._add_path(norm_path, entry.run_id)
+        for index, values in ((self.by_digest, entry.digests), (self.by_path, entry.paths)):
+            for value in values:
+                index.setdefault(value, set()).add(report_key)
 
     def sync(self, root: Path) -> None:
         if not root.is_dir():
@@ -228,13 +202,8 @@ class _RootReportIndex:
             self._remove_entry(stale_key)
 
     def matching_run_ids(self, main_hash: str, norm_input_path: str) -> list[str]:
-        matched: set[str] = set()
-        by_digest = self.by_digest.get(main_hash)
-        if by_digest:
-            matched.update(by_digest)
-        by_path = self.by_path.get(norm_input_path)
-        if by_path:
-            matched.update(by_path)
+        report_keys = self.by_digest.get(main_hash, set()) | self.by_path.get(norm_input_path, set())
+        matched = {self.entries[report_key].run_id for report_key in report_keys}
         # Check current artifact bytes before ruling out provenance from a prior run.
         for entry in self.entries.values():
             if entry.run_id not in matched and any(
