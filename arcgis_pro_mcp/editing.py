@@ -517,8 +517,9 @@ def _validate_geometry_value(arcpy: Any, token: str, raw_value: Any, profile: di
         return (canonical_json, False, digest)
     raise RuntimeError(f'{label} 不支持的几何 token：{token!r}')
 
-def _operation_plan(arcpy: Any, dataset: str, operations: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    fields = {field.name: field for field in arcpy.ListFields(dataset)}
+def _operation_plan(arcpy: Any, dataset: str, operations: list[dict[str, Any]], *, fields: dict[str, Any] | None=None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if fields is None:
+        fields = {field.name: field for field in arcpy.ListFields(dataset)}
     geom_profile: dict[str, Any] | None = None
     public_plan: list[dict[str, Any]] = []
     exec_plan: list[dict[str, Any]] = []
@@ -847,11 +848,14 @@ def _validated_workspace_operations(arcpy: Any, operations: list[dict[str, Any]]
 def _workspace_plans(arcpy: Any, operations: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     plans: list[dict[str, Any]] = []
     exec_plans: list[dict[str, Any]] = []
+    fields_by_dataset: dict[str, dict[str, Any]] = {}
     for operation in operations:
         dataset = operation['dataset_path']
+        if dataset not in fields_by_dataset:
+            fields_by_dataset[dataset] = {field.name: field for field in arcpy.ListFields(dataset)}
         payload = dict(operation)
         payload.pop('dataset_path', None)
-        plan_list, exec_list = _operation_plan(arcpy, dataset, [payload])
+        plan_list, exec_list = _operation_plan(arcpy, dataset, [payload], fields=fields_by_dataset[dataset])
         plan = plan_list[0]
         plans.append({'dataset_path': dataset, 'kind': plan['kind'], 'affected_count': plan['affected_count'], 'oid_digest': plan.get('oid_digest', ''), 'geometry_digest': plan.get('geometry_digest', ''), 'details': plan})
         exec_plans.append(exec_list[0])

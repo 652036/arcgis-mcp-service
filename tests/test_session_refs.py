@@ -337,6 +337,28 @@ class GpCommonAndDaReadTests(unittest.TestCase):
         self.assertEqual(distinct, ["alpha", "beta"])
         self.assertEqual(list_fields.call_count, 3)
 
+    def test_distinct_values_consumes_only_the_row_budget_in_source_order(self) -> None:
+        rows = MagicMock()
+        rows.__enter__.return_value = rows
+        rows.__iter__.side_effect = lambda: iter((("b",), ("b",), ("a",)))
+        arcpy = SimpleNamespace(
+            ListFields=lambda _path: [SimpleNamespace(name="NAME", type="String")],
+            da=SimpleNamespace(SearchCursor=MagicMock(return_value=rows)),
+        )
+        self.assertEqual(da_read.distinct_values(arcpy, "table", "NAME", max_rows_scanned=2), ["b"])
+        arcpy.da.SearchCursor.assert_called_once_with("table", ["NAME"], None)
+
+        def bounded_rows():
+            yield ("b",)
+            yield ("a",)
+            raise AssertionError("The cursor read beyond the row budget")
+
+        rows.__iter__.side_effect = bounded_rows
+        self.assertEqual(
+            da_read.distinct_values(arcpy, "table", "NAME", max_rows_scanned=2),
+            ["b", "a"],
+        )
+
     def test_da_read_records_per_row_and_top_level_truncation_flags(self) -> None:
         fields = [
             SimpleNamespace(name="OBJECTID", type="OID"),

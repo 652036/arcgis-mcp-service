@@ -322,12 +322,8 @@ def distinct_values(arcpy: Any, dataset_path: str, field_name: str, where_clause
         raise RuntimeError('不支持对几何/栅格字段做 distinct')
     seen: set[Any] = set()
     ordered: list[Any] = []
-    scanned = 0
     with arcpy.da.SearchCursor(dataset_path, [fn], w or None) as cur:
-        for row in cur:
-            scanned += 1
-            if scanned > mscan:
-                break
+        for row in itertools.islice(cur, mscan):
             v = row[0]
             if v in seen:
                 continue

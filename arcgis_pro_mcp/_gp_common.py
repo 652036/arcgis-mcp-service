@@ -138,7 +138,8 @@ def gp_io(in_path: Any, out_path: str, in_label: str='in_features', out_label: s
         validate_input_path_optional,
     )
     require_allow_write()
-    require_gp_output_root_mandatory()
+    # The output validator resolves the root when it compares the output path.
+    require_gp_output_root_mandatory(resolve=False)
     in_val = validate_input_path_optional(in_path, in_label)
     out_val = validate_gp_output_path(out_path, out_label)
     if not allow_existing_output:

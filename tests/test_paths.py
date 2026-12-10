@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from arcgis_pro_mcp import paths
+from arcgis_pro_mcp import _gp_common, paths
 
 
 def _create_dir_alias(alias: Path, target: Path) -> None:
@@ -31,6 +31,17 @@ def _remove_dir_alias(alias: Path) -> None:
 
 
 class ProjectPathValidationTests(unittest.TestCase):
+    def test_gp_io_resolves_the_required_output_root_once(self) -> None:
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            os.environ, {"ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root}, clear=True,
+        ):
+            source = str(Path(root) / "source.shp")
+            target = str(Path(root) / "target.shp")
+            expected = (os.path.realpath(source), os.path.realpath(target))
+            with patch.object(paths.os.path, "realpath", wraps=os.path.realpath) as realpath:
+                self.assertEqual(_gp_common.gp_io(source, target), expected)
+            self.assertEqual([call.args[0] for call in realpath.call_args_list], [source, root, target])
+
     def test_gp_output_does_not_create_catalog_directories_inside_gdb(self) -> None:
         with tempfile.TemporaryDirectory() as root, patch.dict(
             os.environ, {"ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root}, clear=True,

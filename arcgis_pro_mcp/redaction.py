@@ -76,14 +76,24 @@ def redact_sensitive(value: Any) -> Any:
         return [redact_sensitive(item) for item in value]
     return value
 
-def redact_text_values(value: Any) -> Any:
+def redact_text_values(value: Any, json_compatible: bool=False) -> Any:
     t = type(value)
     if t is str:
         return redact_text(value)
+    if value is None or t is int or t is float or t is bool:
+        return value
     if t is dict or isinstance(value, dict):
-        return {key if type(key) is str else str(key): redact_text_values(item) for key, item in value.items()}
+        return {
+            key if type(key) is str else str(key): redact_text_values(item, json_compatible)
+            for key, item in value.items()
+        }
     if t is list or isinstance(value, (list, tuple, set)):
-        return [redact_text_values(item) for item in value]
+        return [redact_text_values(item, json_compatible) for item in value]
+    if json_compatible:
+        if isinstance(value, frozenset):
+            return [redact_text_values(item, json_compatible) for item in value]
+        if not isinstance(value, (str, int, float, bool)):
+            return redact_text(value)
     return value
 
 def safe_error(value: Any, limit: int=1000) -> str:

@@ -554,6 +554,14 @@ def _clear_layer_selection(arcpy: Any, lyr: Any) -> bool:
     return not remaining
 
 
+def _layer_has_no_selection(arcpy: Any, lyr: Any) -> bool:
+    try:
+        # FIDSet is None for no selection and [] for an applied selection with no matches.
+        return arcpy.da.Describe(lyr)['FIDSet'] is None
+    except Exception:
+        return False
+
+
 @tool(name='arcgis_pro_clear_map_selection', description='清除指定图层或地图全部要素图层的选择，并确认实际选择集为空。')
 def arcgis_pro_clear_map_selection(aprx_path: str, map_name: str, scope: str='all_layers', layer_name: str='') -> str:
     arcpy, project, path, m = open_map(aprx_path, map_name, write=True)
@@ -576,9 +584,10 @@ def arcgis_pro_clear_map_selection(aprx_path: str, map_name: str, scope: str='al
                 continue
             if getattr(lyr, 'isFeatureLayer', False):
                 try:
-                    if not _clear_layer_selection(arcpy, lyr):
-                        raise RuntimeError('清除后仍有选中要素')
-                    _srv._refresh_layer_after_window_change(arcpy, aprx_path, lyr)
+                    if not _layer_has_no_selection(arcpy, lyr):
+                        if not _clear_layer_selection(arcpy, lyr):
+                            raise RuntimeError('清除后仍有选中要素')
+                        _srv._refresh_layer_after_window_change(arcpy, aprx_path, lyr)
                 except Exception as exc:
                     layer_label = str(getattr(lyr, 'longName', None) or getattr(lyr, 'name', ''))
                     raise RuntimeError(f'清除图层 {layer_label!r} 的选择失败；此前已清除 {cleared} 个图层：{_srv._safe_error(exc, 300)}') from exc

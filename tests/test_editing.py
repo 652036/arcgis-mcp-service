@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from arcgis_pro_mcp import editing
 
@@ -360,6 +360,21 @@ class EditingTests(unittest.TestCase):
         )
         self.assertEqual(result["changed_count"], 2)
         self.assertEqual(len(self.arcpy.editors), 1)
+
+    def test_workspace_preflight_reuses_fields_within_each_dataset(self):
+        operations = [
+            {"dataset_path": self.first, "kind": "update", "where_clause": "OID = 1", "updates": {"NAME": "A2"}},
+            {"dataset_path": self.second, "kind": "update", "where_clause": "OID = 5", "updates": {"NAME": "C2"}},
+            {"dataset_path": self.first, "kind": "update", "where_clause": "OID = 2", "updates": {"NAME": "B2"}},
+        ]
+        with patch.object(self.arcpy, "ListFields", wraps=self.arcpy.ListFields) as fields:
+            preflight = editing.workspace_edit_preflight(self.arcpy, operations)
+        self.assertEqual(fields.call_args_list, [call(self.first), call(self.second)])
+        self.assertEqual(
+            [entry["details"]["oid_sample"] for entry in preflight["plan"]], [[1], [5], [2]]
+        )
+        applied = editing.workspace_edit_apply(self.arcpy, operations, preflight["edit_token"])
+        self.assertEqual(applied["changed_count"], 3)
 
     def test_geometry_update_rejects_missing_oid_before_opening_editor(self):
         operations = [{

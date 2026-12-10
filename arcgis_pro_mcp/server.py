@@ -100,10 +100,9 @@ DEFAULT_MAX_PROJECT_CACHE = 16
 
 def _json_dumps(data: Any) -> Any:
     """Redact once and return pre-redacted object inside MCP calls or indented JSON string."""
-    redacted = _redact_text_values(data)
     if tool_protocol.is_in_structured_tool():
-        return tool_protocol.pre_redacted_payload(redacted)
-    return json.dumps(redacted, ensure_ascii=False, indent=2, default=str)
+        return tool_protocol.pre_redacted_payload(_redact_text_values(data, json_compatible=True))
+    return json.dumps(_redact_text_values(data), ensure_ascii=False, indent=2, default=str)
 
 def _parse_iso_datetime(value: str, label: str) -> datetime:
     text = (value or "").strip()
