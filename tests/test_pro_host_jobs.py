@@ -497,6 +497,170 @@ class ProHostJobProtocolTests(unittest.TestCase):
             self.assertEqual(poll_result[0][0], 200)
             self.assertFalse(poll_result[0][1]["changed"])
 
+    def test_idle_host_without_event_subscribers_skips_polling_refreshes(self) -> None:
+        refresh_count = 0
+        original_refresh = pro_host._refresh_live_context
+
+        def counted_refresh() -> None:
+            nonlocal refresh_count
+            refresh_count += 1
+            original_refresh()
+
+        def invoke_tool(*args: Any, **kwargs: Any) -> str:
+            del args, kwargs
+            return "{}"
+
+        with (
+            patch.object(pro_host, "_refresh_live_context", side_effect=counted_refresh),
+            _running_host(invoke_tool) as host,
+        ):
+            self.assertEqual(refresh_count, 1)
+            time.sleep(1.5)
+            self.assertEqual(refresh_count, 1)
+
+            status, health = _request_json(host.base, "/health", token=host.token)
+            self.assertEqual(status, 200)
+            self.assertTrue(health["ok"])
+            deadline = time.monotonic() + 2.0
+            while refresh_count < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(refresh_count, 2)
+
+    def test_call_replies_before_slow_refresh_live_context_finishes(self) -> None:
+        refresh_calls = 0
+        refresh_started = threading.Event()
+        release_refresh = threading.Event()
+        refresh_finished = threading.Event()
+        original_refresh = pro_host._refresh_live_context
+
+        def slow_after_startup_refresh() -> None:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            if refresh_calls >= 2:
+                refresh_started.set()
+                release_refresh.wait(timeout=3.0)
+            original_refresh()
+            if refresh_calls >= 2:
+                refresh_finished.set()
+
+        def invoke_tool(*args: Any, **kwargs: Any) -> str:
+            del args, kwargs
+            return json.dumps({"fast": True})
+
+        try:
+            with (
+                patch.object(
+                    pro_host, "_refresh_live_context", side_effect=slow_after_startup_refresh
+                ),
+                _running_host(invoke_tool) as host,
+            ):
+                status, body = _request_json(
+                    host.base,
+                    "/call",
+                    token=host.token,
+                    payload=_call_payload(host, "decoupled-call", "fast"),
+                )
+                self.assertEqual(status, 200)
+                self.assertTrue(body["ok"])
+                self.assertEqual(json.loads(body["result"]), {"fast": True})
+                self.assertFalse(refresh_finished.is_set())
+                self.assertTrue(refresh_started.wait(timeout=2.0))
+                self.assertFalse(refresh_finished.is_set())
+                release_refresh.set()
+                self.assertTrue(refresh_finished.wait(timeout=2.0))
+        finally:
+            release_refresh.set()
+
+    def test_slow_call_triggers_one_deferred_refresh_and_queued_burst_drains_first(self) -> None:
+        events: list[str] = []
+        refresh_count = 0
+        blocker_started = threading.Event()
+        release_blocker = threading.Event()
+        original_refresh = pro_host._refresh_live_context
+
+        def tracked_refresh() -> None:
+            nonlocal refresh_count
+            refresh_count += 1
+            if refresh_count > 1:
+                events.append("refresh")
+            original_refresh()
+
+        def invoke_tool(
+            name: str,
+            arguments: dict[str, Any],
+            environment: dict[str, Any] | None = None,
+            current_project: Any | None = None,
+            current_project_path: str = "",
+        ) -> str:
+            del arguments, environment, current_project, current_project_path
+            if name == "slow":
+                time.sleep(1.1)
+                return json.dumps({"tool": name})
+            if name == "burst-blocker":
+                blocker_started.set()
+                if not release_blocker.wait(timeout=3.0):
+                    raise RuntimeError("test did not release burst blocker")
+            events.append(f"tool:{name}")
+            return json.dumps({"tool": name})
+
+        try:
+            with (
+                patch.object(pro_host, "_refresh_live_context", side_effect=tracked_refresh),
+                _running_host(invoke_tool, job_timeout=5.0) as host,
+            ):
+                self.assertEqual(refresh_count, 1)
+                status, body = _request_json(
+                    host.base,
+                    "/call",
+                    token=host.token,
+                    payload=_call_payload(host, "slow-1-1s", "slow"),
+                    timeout=5.0,
+                )
+                self.assertEqual(status, 200)
+                self.assertTrue(body["ok"])
+
+                deadline = time.monotonic() + 2.0
+                while refresh_count < 2 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(refresh_count, 2)
+                time.sleep(0.4)
+                self.assertEqual(refresh_count, 2)
+
+                events.clear()
+                status, _ = _request_json(
+                    host.base,
+                    "/jobs/submit",
+                    token=host.token,
+                    payload=_call_payload(host, "burst-1", "burst-blocker"),
+                )
+                self.assertEqual(status, 202)
+                self.assertTrue(blocker_started.wait(timeout=2.0))
+
+                for req_id, tool_name in (("burst-2", "burst-2"), ("burst-3", "burst-3")):
+                    status, _ = _request_json(
+                        host.base,
+                        "/jobs/submit",
+                        token=host.token,
+                        payload=_call_payload(host, req_id, tool_name),
+                    )
+                    self.assertEqual(status, 202)
+
+                refreshes_before_burst = refresh_count
+                release_blocker.set()
+                finished = _poll_job(host, "burst-3")
+                self.assertEqual(finished["state"], "SUCCEEDED")
+
+                deadline = time.monotonic() + 2.0
+                while refresh_count < refreshes_before_burst + 1 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(refresh_count, refreshes_before_burst + 1)
+                self.assertEqual(
+                    events,
+                    ["tool:burst-blocker", "tool:burst-2", "tool:burst-3", "refresh"],
+                )
+        finally:
+            release_blocker.set()
+
 
 if __name__ == "__main__":
     unittest.main()
