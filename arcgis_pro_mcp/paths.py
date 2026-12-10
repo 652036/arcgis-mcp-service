@@ -251,13 +251,13 @@ def validate_gp_output_path(output_path: str, label: str, *, create_parent: bool
         os.makedirs(parent, exist_ok=True)
     return canonical
 
-def require_gp_output_root_mandatory() -> str:
+def require_gp_output_root_mandatory(*, resolve: bool=True) -> str:
     root_raw = os.environ.get('ARCGIS_PRO_MCP_GP_OUTPUT_ROOT', '').strip().strip('"')
     if not root_raw:
         raise RuntimeError('写入型地理处理必须设置环境变量 ARCGIS_PRO_MCP_GP_OUTPUT_ROOT（绝对路径），且输出要素类路径须位于该目录下。')
     root = _validate_path_string(root_raw, 'ARCGIS_PRO_MCP_GP_OUTPUT_ROOT')
     require_absolute(root, 'ARCGIS_PRO_MCP_GP_OUTPUT_ROOT')
-    return _canonicalize_path(root)
+    return _canonicalize_path(root) if resolve else root
 
 def _validate_under_roots(raw_path: str, p: str, label: str, roots: list[str], env_desc: str, unc_msg: str) -> str:
     if not roots:

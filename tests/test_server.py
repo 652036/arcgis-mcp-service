@@ -461,6 +461,30 @@ class ServerToolTests(unittest.TestCase):
         clear.assert_called_once_with(layer, "CLEAR_SELECTION", "")
         fake_arcpy.RefreshLayer.assert_not_called()
 
+    def test_clear_map_selection_skips_only_layers_without_an_applied_selection(self) -> None:
+        selected = {3}
+        active = SimpleNamespace(name="Roads", isFeatureLayer=True, getSelectionSet=lambda: selected)
+        inactive = SimpleNamespace(name="Parcels", isFeatureLayer=True, getSelectionSet=lambda: set())
+        empty_selection = SimpleNamespace(name="Signs", isFeatureLayer=True, getSelectionSet=lambda: set())
+        non_feature = SimpleNamespace(name="Elevation", isFeatureLayer=False)
+        clear = MagicMock(side_effect=lambda *_args: selected.clear())
+        fake_arcpy = SimpleNamespace(
+            da=SimpleNamespace(Describe=lambda layer: {"FIDSet": {"Roads": [3], "Parcels": None, "Signs": []}[layer.name]}),
+            management=SimpleNamespace(SelectLayerByAttribute=clear), RefreshLayer=MagicMock(),
+        )
+        fake_map = SimpleNamespace(listLayers=lambda: [inactive, active, empty_selection, non_feature])
+        with patch.dict(os.environ, {"ARCGIS_PRO_MCP_ALLOW_WRITE": "1"}, clear=True), patch.object(
+            server, "_open_project", return_value=(fake_arcpy, object(), r"C:\live.aprx")
+        ), patch.object(server, "_get_map", return_value=fake_map):
+            payload = json.loads(server.arcgis_pro_clear_map_selection("CURRENT", "Map"))
+
+        self.assertEqual([invocation.args for invocation in clear.call_args_list], [
+            (active, "CLEAR_SELECTION", ""), (empty_selection, "CLEAR_SELECTION", ""),
+        ])
+        self.assertEqual([invocation.args for invocation in fake_arcpy.RefreshLayer.call_args_list], [("Roads",), ("Signs",)])
+        self.assertEqual(payload["layers_cleared"], 3)
+        self.assertIs(payload["selection_verified"], True)
+
     def test_selection_readers_use_exact_layer_selection_set(self) -> None:
         layer = SimpleNamespace(name="Roads", getSelectionSet=lambda: {25, 1, 9})
         with patch.object(

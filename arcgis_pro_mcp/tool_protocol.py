@@ -13,7 +13,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from arcgis_pro_mcp.redaction import redact_text, redact_text_values, safe_error
+from arcgis_pro_mcp.redaction import redact_text_values, safe_error
 
 _IN_STRUCTURED_TOOL: ContextVar[bool] = ContextVar('arcgis_pro_in_structured_tool', default=False)
 _SHARED_OUTPUT_MODEL: Any = None
@@ -31,34 +31,8 @@ class _PreRedactedPayload:
 def is_in_structured_tool() -> bool:
     return _IN_STRUCTURED_TOOL.get()
 
-def _coerce_json_leaves(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, dict):
-        changed = False
-        normalized: dict[str, Any] = {}
-        for key, item in value.items():
-            str_key = key if isinstance(key, str) else str(key)
-            new_item = _coerce_json_leaves(item)
-            if str_key is not key or new_item is not item:
-                changed = True
-            normalized[str_key] = new_item
-        return normalized if changed else value
-    if isinstance(value, list):
-        changed = False
-        items = []
-        for item in value:
-            new_item = _coerce_json_leaves(item)
-            if new_item is not item:
-                changed = True
-            items.append(new_item)
-        return items if changed else value
-    if isinstance(value, (tuple, set, frozenset)):
-        return [_coerce_json_leaves(item) for item in value]
-    return redact_text(value)
-
 def pre_redacted_payload(value: Any) -> _PreRedactedPayload:
-    return _PreRedactedPayload(_coerce_json_leaves(value))
+    return _PreRedactedPayload(value)
 _ACTION_LABELS: dict[str, str] = {'add': '添加', 'alter': '修改', 'apply': '应用', 'check': '检查', 'clear': '清除', 'clip': '裁剪', 'close': '关闭', 'copy': '复制', 'create': '创建', 'delete': '删除', 'describe': '描述', 'detach': '断开', 'distinct': '读取唯一值', 'duplicate': '复制', 'enable': '启用', 'environment': '读取环境', 'exists': '检查存在性', 'export': '导出', 'get': '读取', 'import': '导入', 'insert': '插入', 'list': '列出', 'make': '创建', 'move': '移动', 'open': '打开', 'pan': '平移', 'properties': '读取属性', 'query': '查询', 'refresh': '刷新', 'release': '释放', 'reload': '重新加载', 'remove': '移除', 'rename': '重命名', 'repair': '修复', 'run': '运行', 'save': '保存', 'select': '选择', 'set': '设置', 'solve': '求解', 'stage': '暂存', 'status': '读取状态', 'summary': '读取摘要', 'submit': '提交', 'toggle': '切换', 'truncate': '清空', 'update': '更新', 'validate': '验证', 'verify': '核验', 'wait': '等待', 'zoom': '缩放'}
 _OBJECT_LABELS: dict[str, str] = {'active_view': '活动视图', 'bookmark': '书签', 'bookmarks': '书签', 'capabilities': '服务能力', 'chart': '图表', 'cim': 'CIM 定义', 'dataset': '数据集', 'domain': '属性域', 'environment': '地理处理环境', 'extension': '扩展许可', 'feature': '要素', 'features': '要素', 'field': '字段', 'fields': '字段', 'job': '任务', 'label': '标注', 'layer': '图层', 'layout': '布局', 'map': '地图', 'mapframe': '地图框', 'map_series': '地图系列', 'metadata': '元数据', 'portal': 'Portal', 'project': '工程', 'raster': '栅格', 'report': '报表', 'selection': '选择集', 'service': '服务', 'subtype': '子类型', 'table': '表', 'time': '时间范围', 'tool': '工具', 'topology': '拓扑', 'travel_modes': '出行模式', 'view': '视图', 'workspace': '工作空间'}
 _OBJECT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple((re.compile(f'(?:^|_){re.escape(k)}(?:_|$)'), _OBJECT_LABELS[k]) for k in sorted(_OBJECT_LABELS, key=len, reverse=True))

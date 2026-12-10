@@ -81,7 +81,141 @@ def _hash(path: Path) -> str:
             h.update(block)
     return h.hexdigest()
 
-def _file_version(path: Path) -> tuple[str, list[dict[str, Any]]]:
+def _copy_and_hash(src: Path, dst: Path) -> str:
+    h = hashlib.sha256()
+    with src.open('rb') as reader, dst.open('wb') as writer:
+        for block in iter(lambda: reader.read(1024 * 1024), b''):
+            h.update(block)
+            writer.write(block)
+    shutil.copystat(src, dst)
+    return h.hexdigest()
+
+class _SnapshotHashCache:
+    """Remember the bytes written while building one new private snapshot."""
+
+    def __init__(self) -> None:
+        self._digests: dict[tuple[str, int, int, int, int], str] = {}
+
+    @staticmethod
+    def _key(resolved_path: Path, st: os.stat_result) -> tuple[str, int, int, int, int]:
+        return (
+            os.path.normcase(str(resolved_path)),
+            st.st_dev,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime_ns,
+        )
+
+    def get(self, resolved_path: Path, st: os.stat_result) -> str | None:
+        return self._digests.get(self._key(resolved_path, st))
+
+    def put(self, resolved_path: Path, st: os.stat_result, digest: str) -> None:
+        self._digests[self._key(resolved_path, st)] = digest
+
+def _hash_file_with_stat(path: Path) -> tuple[str, dict[str, int]]:
+    before = path.stat()
+    digest = _hash(path)
+    after = path.stat()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+        raise RuntimeError('ASSET_CHANGED_DURING_HASH')
+    return (digest, {'st_size': after.st_size, 'st_mtime_ns': after.st_mtime_ns})
+
+def _norm_resolved_path(path: Path) -> str:
+    try:
+        return os.path.normcase(str(path.resolve()))
+    except OSError:
+        return os.path.normcase(str(path))
+
+class _ReportIndexEntry:
+    __slots__ = ('report_stat', 'run_id', 'digests', 'paths', 'artifact_paths')
+
+    def __init__(self, report_stat: tuple[int, int, int, int], run_id: str) -> None:
+        self.report_stat = report_stat
+        self.run_id = run_id
+        self.digests: set[str] = set()
+        self.paths: set[str] = set()
+        self.artifact_paths: list[Path] = []
+
+class _RootReportIndex:
+    """In-memory index of historical run reports under one _analysis_runs root."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, _ReportIndexEntry] = {}
+        # A run may have more than one on-disk report. Index each report separately.
+        self.by_digest: dict[str, set[str]] = {}
+        self.by_path: dict[str, set[str]] = {}
+
+    def _remove_entry(self, report_key: str) -> None:
+        entry = self.entries.pop(report_key, None)
+        if entry is None:
+            return
+        for index, values in ((self.by_digest, entry.digests), (self.by_path, entry.paths)):
+            for value in values:
+                report_keys = index[value]
+                report_keys.remove(report_key)
+                if not report_keys:
+                    del index[value]
+
+    def _insert_entry(self, report_key: str, entry: _ReportIndexEntry) -> None:
+        self.entries[report_key] = entry
+        for index, values in ((self.by_digest, entry.digests), (self.by_path, entry.paths)):
+            for value in values:
+                index.setdefault(value, set()).add(report_key)
+
+    def sync(self, root: Path) -> None:
+        if not root.is_dir():
+            self.entries.clear()
+            self.by_digest.clear()
+            self.by_path.clear()
+            return
+        seen_keys: set[str] = set()
+        for report_path in root.glob('*/report.json'):
+            report_key = os.path.normcase(str(report_path))
+            try:
+                st = report_path.lstat()
+            except OSError:
+                continue
+            stat_id = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+            seen_keys.add(report_key)
+            prev = self.entries.get(report_key)
+            if prev is None or prev.report_stat != stat_id:
+                self._remove_entry(report_key)
+                report = private_state.read_private_json(report_path, max_bytes=1048576)
+                if not report or not isinstance(report.get('run_id'), str):
+                    continue
+                entry = _ReportIndexEntry(stat_id, report['run_id'])
+                specs = (
+                    ('output_raster', report.get('output_main_sha256')),
+                    ('diagnostic_raster', report.get('diagnostic_main_sha256')),
+                )
+                for key, raw_digest in specs:
+                    digest_str = str(raw_digest) if raw_digest else None
+                    if digest_str:
+                        entry.digests.add(digest_str)
+                    raw_path = report.get(key)
+                    if isinstance(raw_path, str) and raw_path:
+                        file_path = Path(raw_path)
+                        entry.paths.add(_norm_resolved_path(file_path))
+                        entry.artifact_paths.append(file_path)
+                self._insert_entry(report_key, entry)
+        for stale_key in [k for k in self.entries if k not in seen_keys]:
+            self._remove_entry(stale_key)
+
+    def matching_run_ids(self, main_hash: str, norm_input_path: str) -> list[str]:
+        report_keys = self.by_digest.get(main_hash, set()) | self.by_path.get(norm_input_path, set())
+        matched = {self.entries[report_key].run_id for report_key in report_keys}
+        # Check current artifact bytes before ruling out provenance from a prior run.
+        for entry in self.entries.values():
+            if entry.run_id not in matched and any(
+                path.is_file() and _hash_file_with_stat(path)[0] == main_hash
+                for path in entry.artifact_paths
+            ):
+                matched.add(entry.run_id)
+        return sorted(matched)
+
+_REPORT_INDEX: dict[str, _RootReportIndex] = {}
+
+def _file_version(path: Path, *, snapshot_cache: _SnapshotHashCache | None=None) -> tuple[str, list[dict[str, Any]]]:
     if _is_reparse_point(path) or not path.is_file():
         raise RuntimeError('ASSET_NOT_LOCAL_FILE')
     ext = path.suffix.lower()
@@ -109,12 +243,17 @@ def _file_version(path: Path) -> tuple[str, list[dict[str, Any]]]:
     parent_real = os.path.normcase(str(path.parent.resolve()))
     records = []
     for key, p in sorted(files.items()):
-        if _is_reparse_point(p) or not p.is_file() or (not path_under_root(str(p), str(path.parent))) or (os.path.normcase(str(p.resolve().parent)) != parent_real):
+        if _is_reparse_point(p) or not p.is_file() or (not path_under_root(str(p), str(path.parent))):
+            raise RuntimeError('UNSAFE_ASSET_SIDECAR')
+        resolved_p = p.resolve()
+        if os.path.normcase(str(resolved_p.parent)) != parent_real:
             raise RuntimeError('UNSAFE_ASSET_SIDECAR')
         before = p.stat()
-        digest = _hash(p)
+        digest = snapshot_cache.get(resolved_p, before) if snapshot_cache is not None else None
+        if digest is None:
+            digest = _hash(p)
         after = p.stat()
-        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
             raise RuntimeError('ASSET_CHANGED_DURING_HASH')
         records.append({'component': key, 'name': p.name, 'size': after.st_size, 'sha256': digest})
     identity = [{k: row[k] for k in ('component', 'size', 'sha256')} for row in records]
@@ -243,18 +382,17 @@ def _verify_asset(asset: dict[str, Any], roles: set[str]) -> dict[str, Any]:
 def _require_known_output_eligible(asset: dict[str, Any]) -> None:
     root = Path(require_gp_output_root_mandatory()) / '_analysis_runs'
     main_hash = next(item['sha256'] for item in asset['files'] if item['component'] == 'main')
-    for path in root.glob('*/report.json'):
-        report = private_state.read_private_json(path, max_bytes=1048576)
-        if not report:
-            continue
-        hashes: set[str] = set()
-        if report.get('output_main_sha256'):
-            hashes.add(str(report['output_main_sha256']))
-        for key in ('output_raster', 'diagnostic_raster'):
-            raw = report.get(key)
-            if raw and Path(raw).is_file():
-                hashes.add(_hash(Path(raw)))
-        if main_hash in hashes and (not result_status(report['run_id'])['eligible_for_downstream']):
+    norm_input_path = _norm_resolved_path(Path(asset['path']))
+    with _LOCK:
+        root_key = _norm_resolved_path(root)
+        index = _REPORT_INDEX.get(root_key)
+        if index is None:
+            index = _RootReportIndex()
+            _REPORT_INDEX[root_key] = index
+        index.sync(root)
+        matched_run_ids = index.matching_run_ids(main_hash, norm_input_path)
+    for run_id in matched_run_ids:
+        if not result_status(run_id)['eligible_for_downstream']:
             raise RuntimeError('INELIGIBLE_UPSTREAM_ASSET: known diagnostic output requires a new qualified run')
 
 def _validate_run_id(run_id: str) -> None:
@@ -316,6 +454,7 @@ def _snapshot(asset: dict[str, Any], folder: Path) -> str:
     src_parent = src_main.parent
     src_parent_real = os.path.normcase(str(src_parent.resolve()))
     expected_names: set[str] = set()
+    snap_cache = _SnapshotHashCache()
     for item in asset['files']:
         name = item['name']
         if Path(name).name != name:
@@ -323,10 +462,12 @@ def _snapshot(asset: dict[str, Any], folder: Path) -> str:
         src_file = src_parent / name
         if _is_reparse_point(src_file) or not src_file.is_file() or (not path_under_root(str(src_file), str(src_parent))) or (os.path.normcase(str(src_file.resolve().parent)) != src_parent_real):
             raise RuntimeError('UNSAFE_ASSET_SIDECAR')
-        shutil.copy2(src_file, folder / name)
+        dst_file = folder / name
+        digest = _copy_and_hash(src_file, dst_file)
+        snap_cache.put(dst_file.resolve(), dst_file.stat(), digest)
         expected_names.add(name)
     path = folder / src_main.name
-    snap_fp, _snap_files = _file_version(path)
+    snap_fp, _snap_files = _file_version(path, snapshot_cache=snap_cache)
     if snap_fp != asset['fingerprint']:
         raise RuntimeError('SNAPSHOT_VERSION_MISMATCH')
     if {p.name for p in folder.iterdir()} != expected_names:
@@ -568,19 +709,40 @@ def run_clip_checked(arcpy: Any, run_id: str, source_asset: dict[str, Any], grid
                 raise RuntimeError('OUTPUT_CHANGED_DURING_VALIDATION')
             report['output_fingerprint'] = output_fp
             report['output_files'] = output_files
-            report.update(qa.assess('SUCCEEDED', report['checks'], _REQUIRED))
-            if report['eligible_for_downstream']:
-                _store(folder / 'qualified_asset.json', {'run_id': run_id, 'plan_digest': plan_digest, 'fingerprint': report['output_fingerprint'], 'checker_version': qa.CHECKER_VERSION})
             _source_ds = None
         except Exception as exc:
             if report['execution_status'] == 'RUNNING':
                 report['execution_status'] = 'FAILED'
             report['error'] = safe_error(exc)
             report['checks'].append(qa.check('adapter_completed', False, error=safe_error(exc)))
-            report.update(qa.assess(report['execution_status'], report['checks'], _REQUIRED))
+        output_main = next((item['sha256'] for item in report.get('output_files', []) if item['component'] == 'main'), None)
+        artifacts_required = 'coverage' in report
+        for artifact in ('output', 'diagnostic'):
+            raster_path = report.get(f'{artifact}_raster')
+            if not raster_path:
+                continue
+            try:
+                path = Path(raster_path)
+                if not path.is_file() and not artifacts_required:
+                    continue
+                digest, stat_meta = _hash_file_with_stat(path)
+                report[f'{artifact}_main_sha256'] = digest
+                report[f'{artifact}_raster_stat'] = stat_meta
+                if artifact == 'output' and output_main is not None and digest != output_main:
+                    raise RuntimeError('OUTPUT_CHANGED_DURING_FINALIZATION')
+            except (OSError, RuntimeError) as exc:
+                message = safe_error(exc)
+                report.setdefault('error', message)
+                report['checks'].append(qa.check(f'{artifact}_artifact_hash', False, error=message))
+        report.update(qa.assess(report['execution_status'], report['checks'], _REQUIRED))
+        if report['eligible_for_downstream']:
+            try:
+                _store(folder / 'qualified_asset.json', {'run_id': run_id, 'plan_digest': plan_digest, 'fingerprint': report['output_fingerprint'], 'checker_version': qa.CHECKER_VERSION})
+            except (OSError, RuntimeError) as exc:
+                report['error'] = safe_error(exc)
+                report['checks'].append(qa.check('adapter_completed', False, error=report['error']))
+                report.update(qa.assess(report['execution_status'], report['checks'], _REQUIRED))
         report['finished_at'] = time.time()
-        if report.get('output_raster') and Path(report['output_raster']).is_file():
-            report['output_main_sha256'] = _hash(Path(report['output_raster']))
         report['arcgis_version'] = arcpy.GetInstallInfo().get('Version', 'UNKNOWN')
         _store(report_path, report)
         return result_status(run_id)

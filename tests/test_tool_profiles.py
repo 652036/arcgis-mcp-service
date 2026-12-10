@@ -244,6 +244,14 @@ class ZeroCopyRedactionHotPathTests(unittest.TestCase):
         self.assertNotIn("abc123", repr(result))
         self.assertIsInstance(result["custom_obj"], str)
 
+    def test_structured_payload_normalizes_nested_collections_while_redacting(self) -> None:
+        from arcgis_pro_mcp import server
+
+        wrapped = tool_protocol._structured_callable(
+            lambda: server._json_dumps({1: [("roads", frozenset({"token=sample-value"})), (None, True, 42)]})
+        )
+        self.assertEqual(wrapped(), {"1": [["roads", ["token=[REDACTED]"]], [None, True, 42]]})
+
     def test_non_json_dumps_returns_still_redact_in_structured_wrapper(self) -> None:
         raw_str_fn = tool_protocol._structured_callable(
             lambda: '{"secret_msg": "Bearer super_secret_token_999"}'
