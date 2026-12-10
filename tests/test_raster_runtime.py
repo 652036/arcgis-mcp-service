@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -243,6 +244,55 @@ class RasterRuntimeTests(unittest.TestCase):
             unknown = raster_runtime.raster_info(_FastArcpy("UNKNOWN", {}), path)
             self.assertEqual(gp_calls, ["VALUETYPE"])
             self.assertEqual(unknown["properties"]["valuetype"], "999")
+
+    @unittest.skipUnless(find_spec("numpy"), "NumPy is supplied by ArcGIS Pro")
+    def test_raster_coverage_counts_native_blocks_and_preserves_zero(self) -> None:
+        import numpy as np
+
+        arcpy = _Arcpy()
+        extent = SimpleNamespace(XMin=100, YMin=200, XMax=130, YMax=260)
+        raster = SimpleNamespace(
+            bandCount=1, width=3, height=3, meanCellWidth=10.0, meanCellHeight=20.0,
+            noDataValue=-9999.0, extent=extent,
+            spatialReference=SimpleNamespace(type="Projected", metersPerUnit=0.3048),
+        )
+        data = np.array([[0, -9999, 1], [np.nan, 2, 3], [np.inf, 4, 5]], dtype=np.float32)
+        arcpy.Raster = lambda _path: raster
+        arcpy.Point = lambda x, y: (x, y)
+        calls = []
+
+        def read_block(source, lower_left, ncols, nrows):
+            self.assertIs(source, raster)
+            x, y = lower_left
+            col = int((x - extent.XMin) / 10)
+            row = int((y - extent.YMin) / 20)
+            calls.append((col, row, ncols, nrows))
+            return data[3 - row - nrows:3 - row, col:col + ncols]
+
+        arcpy.RasterToNumPyArray = read_block
+        with tempfile.TemporaryDirectory() as root, patch.object(raster_runtime, "_RASTER_COVERAGE_BLOCK_SIZE", 2):
+            path = str(Path(root) / "coverage.tif")
+            self.assertNotIn("coverage", raster_runtime.raster_info(arcpy, path))
+            self.assertEqual(calls, [])
+            coverage = raster_runtime.raster_info(arcpy, path, include_coverage=True)["coverage"]
+            raster.spatialReference.type = "Geographic"
+            geographic = raster_runtime.raster_info(arcpy, path, include_coverage=True)["coverage"]
+        self.assertEqual(calls[:4], [(0, 0, 2, 2), (2, 0, 1, 2), (0, 2, 2, 1), (2, 2, 1, 1)])
+        self.assertEqual(coverage["total_pixel_count"], 9)
+        self.assertEqual(coverage["valid_pixel_count"], 6)
+        self.assertEqual(coverage["invalid_pixel_count"], 3)
+        self.assertAlmostEqual(coverage["valid_fraction"], 6 / 9)
+        self.assertAlmostEqual(coverage["valid_area_km2"], 6 * 200 * 0.3048**2 / 1_000_000)
+        self.assertEqual(coverage["area_method"], "projected_planar")
+        self.assertEqual(geographic["valid_pixel_count"], 6)
+        self.assertIsNone(geographic["valid_area_km2"])
+
+    @unittest.skipUnless(find_spec("numpy"), "NumPy is supplied by ArcGIS Pro")
+    def test_raster_coverage_rejects_ambiguous_multiband_input(self) -> None:
+        arcpy = _Arcpy()
+        arcpy.Raster = lambda _path: SimpleNamespace(bandCount=2)
+        with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(RuntimeError, "单波段"):
+            raster_runtime.raster_info(arcpy, str(Path(root) / "imagery.tif"), include_coverage=True)
 
     def test_hydrology_minimum_chain_uses_scoped_license_env_and_output_root(self) -> None:
         arcpy = _Arcpy()

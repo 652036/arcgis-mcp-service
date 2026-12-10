@@ -88,6 +88,8 @@ Suggested pattern:
 
 Core raster wrappers include properties/cell values, slope/aspect/hillshade, reclassification, extract/mask, density/interpolation, raster calculator, raster/vector conversion, clip/resample/project, mosaic-to-new-raster, and hydrology.
 
+Use `arcgis_pro_raster_info(raster_path, include_coverage=true)` to scan a single-band raster in blocks at its native resolution. The `coverage` result excludes NoData and non-finite pixels, reports counts and the valid fraction, and returns planar area in km² for projected rasters. Geographic and unknown coordinate systems return counts with a null area. The default metadata request does not scan pixels.
+
 Advanced typed tools include:
 
 - in-place/new raster: `arcgis_pro_raster_calculate_statistics`, `arcgis_pro_raster_build_pyramids`, `arcgis_pro_raster_set_nodata`, `arcgis_pro_raster_copy`
