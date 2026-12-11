@@ -4,6 +4,7 @@ from __future__ import annotations
 import ntpath
 import os
 import re
+import stat
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from arcgis_pro_mcp import session_refs
 
 _REALPATH_CACHE_MAXSIZE = 512
 _REALPATH_CACHE_LOCK = threading.RLock()
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,10 @@ def _lstat_signature(path: str) -> tuple[int, int, int, int, int] | None:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
 
 
+def _is_reparse_point_stat(st: os.stat_result) -> bool:
+    return bool(getattr(st, 'st_file_attributes', 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def _deepest_existing_ancestor(path: str) -> tuple[str | None, tuple[int, int, int, int, int] | None, str | None]:
     current = path
     first_missing: str | None = None
@@ -56,19 +62,26 @@ def _deepest_existing_ancestor(path: str) -> tuple[str | None, tuple[int, int, i
         current = parent
 
 
-def _collect_symlink_checks(path: str) -> tuple[tuple[str, tuple[int, int, int, int, int]], ...]:
+def _collect_link_checks(path: str) -> tuple[tuple[tuple[str, tuple[int, int, int, int, int]], ...], bool]:
     checks: list[tuple[str, tuple[int, int, int, int, int]]] = []
+    has_non_symlink_reparse = False
+    isjunction = getattr(os.path, 'isjunction', None)
     current = path
     while True:
-        if os.path.islink(current):
-            sig = _lstat_signature(current)
-            if sig is not None:
-                checks.append((current, sig))
+        try:
+            st = os.lstat(current)
+        except OSError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode):
+                checks.append((current, (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_mode)))
+            elif _is_reparse_point_stat(st) or (callable(isjunction) and isjunction(current)):
+                has_non_symlink_reparse = True
         parent = os.path.dirname(current)
         if not parent or parent == current:
             break
         current = parent
-    return tuple(checks)
+    return (tuple(checks), has_non_symlink_reparse)
 
 
 def _entry_is_fresh(entry: _RealpathCacheEntry, realpath_fn: Any) -> bool:
@@ -104,9 +117,11 @@ def _cached_realpath(path: str) -> str:
         return canonical
     symlink_checks: tuple[tuple[str, tuple[int, int, int, int, int]], ...] = ()
     if os.path.normcase(canonical) != os.path.normcase(norm_expanded):
-        symlink_checks = _collect_symlink_checks(norm_expanded)
-        if not symlink_checks:
-            # Windows junctions or subst mounts may not report islink(); skip caching to avoid staleness.
+        if os.path.splitdrive(norm_expanded)[0].lower() != os.path.splitdrive(canonical)[0].lower():
+            return canonical
+        symlink_checks, has_non_symlink_reparse = _collect_link_checks(norm_expanded)
+        if has_non_symlink_reparse:
+            # Windows junctions or mount points may change target in place; skip caching to avoid staleness.
             return canonical
     new_entry = _RealpathCacheEntry(
         canonical=canonical,

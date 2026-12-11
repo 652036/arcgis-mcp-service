@@ -492,3 +492,40 @@ class ProjectPathValidationTests(unittest.TestCase):
             for idx in range(paths._REALPATH_CACHE_MAXSIZE + 25):
                 paths._cached_realpath(str(root / f"item_{idx}.shp"))
             self.assertLessEqual(len(paths._REALPATH_CACHE), paths._REALPATH_CACHE_MAXSIZE)
+
+    def test_realpath_cache_handles_short_paths_and_skips_reparse_points(self) -> None:
+        paths.clear_path_cache()
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            file_a = root / "roads.shp"
+            file_a.touch()
+
+            real_realpath = os.path.realpath
+            real_root = real_realpath(raw_root)
+
+            def _short_path_realpath(p: str) -> str:
+                return real_realpath(p).replace(real_root, real_root + "_LONGNAME")
+
+            # Simulated Windows 8.3 short-path expansion (no symlinks/reparse points, same drive) is cached.
+            with patch.dict(
+                os.environ,
+                {"ARCGIS_PRO_MCP_INPUT_ROOTS": str(root)},
+                clear=True,
+            ), patch.object(paths.os.path, "realpath", side_effect=_short_path_realpath) as rp:
+                first = paths.validate_input_path_optional(str(file_a), "in_path")
+                second = paths.validate_input_path_optional(str(file_a), "in_path")
+            self.assertEqual(first, second)
+            self.assertEqual([call.args[0] for call in rp.call_args_list], [str(root), str(file_a)])
+
+            # Non-symlink reparse point (e.g. Windows junction) is never cached.
+            paths.clear_path_cache()
+            with patch.dict(
+                os.environ,
+                {"ARCGIS_PRO_MCP_INPUT_ROOTS": str(root)},
+                clear=True,
+            ), patch.object(paths, "_is_reparse_point_stat", return_value=True), patch.object(
+                paths.os.path, "realpath", side_effect=_short_path_realpath
+            ) as rp_junction:
+                paths.validate_input_path_optional(str(file_a), "in_path")
+                paths.validate_input_path_optional(str(file_a), "in_path")
+            self.assertEqual(len(rp_junction.call_args_list), 4)
