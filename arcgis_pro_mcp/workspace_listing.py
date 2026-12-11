@@ -66,6 +66,28 @@ def list_feature_datasets(arcpy: Any, workspace_path: str, wild_card: str='*', m
         names = arcpy.ListDatasets(wc, 'Feature') or []
     return [str(n) for n in names[:cap]]
 
+def list_sde_catalog(arcpy: Any, workspace_path: str, wild_card: str='*', max_items: int=200) -> tuple[list[str], list[str]]:
+    cap = max(1, min(int(max_items), 2000))
+    wc = _sanitize_wildcard(wild_card)
+    with _workspace_ctx(arcpy, workspace_path):
+        fcs = [str(n) for n in (arcpy.ListFeatureClasses(wc, None, None) or [])[:cap]]
+        seen_fcs = set(fcs)
+        if len(fcs) < max_items:
+            fds = [str(n) for n in (arcpy.ListDatasets(wc, 'Feature') or [])[:cap]]
+            for fd in fds:
+                remaining = max_items - len(fcs)
+                if remaining <= 0:
+                    break
+                nested = arcpy.ListFeatureClasses(wc, None, fd.strip() or None) or []
+                for raw_name in nested[:min(remaining, 2000)]:
+                    name = str(raw_name)
+                    qualified = name if '/' in name or '\\' in name else f'{fd}/{name}'
+                    if qualified not in seen_fcs:
+                        seen_fcs.add(qualified)
+                        fcs.append(qualified)
+        tables = [str(n) for n in (arcpy.ListTables(wc) or [])[:cap]]
+    return (fcs[:max_items], tables)
+
 def list_domains(arcpy: Any, workspace_path: str, wild_card: str='*', max_items: int=200) -> list[dict[str, Any]]:
     cap = max(1, min(int(max_items), 2000))
     wc = _sanitize_wildcard(wild_card)

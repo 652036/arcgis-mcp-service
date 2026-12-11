@@ -647,6 +647,112 @@ class EditingTests(unittest.TestCase):
             ],
         )
 
+    def test_edit_apply_reuses_metadata_and_scans_once_for_batch_updates(self):
+        self.arcpy.rows[self.first] = [
+            {"OID": i, "NAME": f"R{i}", "SHAPE@WKT": f"POINT ({i} {i})"}
+            for i in range(1, 21)
+        ]
+        operations = [
+            {"kind": "update", "where_clause": f"OID = {i}", "updates": {"NAME": f"U{i}"}}
+            for i in range(1, 21)
+        ]
+        preflight = editing.edit_preflight(self.arcpy, self.first, operations)
+        with (
+            patch.object(self.arcpy, "Describe", wraps=self.arcpy.Describe) as desc_mock,
+            patch.object(self.arcpy, "ListFields", wraps=self.arcpy.ListFields) as fields_mock,
+            patch.object(self.arcpy.da, "SearchCursor", wraps=self.arcpy.da.SearchCursor) as search_mock,
+        ):
+            result = editing.edit_apply(
+                self.arcpy, self.first, operations, preflight["edit_token"]
+            )
+        self.assertTrue(result["committed"])
+        self.assertEqual(result["changed_count"], 20)
+        self.assertLessEqual(desc_mock.call_count, 2)
+        self.assertEqual(fields_mock.call_count, 1)
+        self.assertEqual(search_mock.call_count, 20)
+        self.assertEqual(
+            [row["NAME"] for row in self.arcpy.rows[self.first]],
+            [f"U{i}" for i in range(1, 21)],
+        )
+
+        # Duplicate where_clause within one planning pass is memoized.
+        dup_ops = [
+            {"kind": "update", "where_clause": "OID = 1", "updates": {"NAME": "D1"}},
+            {"kind": "update", "where_clause": "OID = 1", "updates": {"NAME": "D2"}},
+        ]
+        dup_preflight = editing.edit_preflight(self.arcpy, self.first, dup_ops)
+        with patch.object(self.arcpy.da, "SearchCursor", wraps=self.arcpy.da.SearchCursor) as dup_search:
+            dup_result = editing.edit_apply(
+                self.arcpy, self.first, dup_ops, dup_preflight["edit_token"]
+            )
+        self.assertEqual(dup_result["changed_count"], 2)
+        self.assertEqual(dup_search.call_count, 1)
+        self.assertEqual(self.arcpy.rows[self.first][0]["NAME"], "D2")
+
+    def test_workspace_edit_apply_reuses_metadata_and_scans_once_across_datasets(self):
+        self.arcpy.rows[self.first] = [
+            {"OID": i, "NAME": f"F{i}", "SHAPE@WKT": f"POINT ({i} 0)"}
+            for i in range(1, 11)
+        ]
+        self.arcpy.rows[self.second] = [
+            {"OID": i, "NAME": f"S{i}", "SHAPE@WKT": f"POINT (0 {i})"}
+            for i in range(1, 11)
+        ]
+        operations = []
+        for i in range(1, 11):
+            operations.append({
+                "dataset_path": self.first,
+                "kind": "update",
+                "where_clause": f"OID = {i}",
+                "updates": {"NAME": f"FU{i}"},
+            })
+            operations.append({
+                "dataset_path": self.second,
+                "kind": "update",
+                "where_clause": f"OID = {i}",
+                "updates": {"NAME": f"SU{i}"},
+            })
+        preflight = editing.workspace_edit_preflight(self.arcpy, operations)
+        with (
+            patch.object(self.arcpy, "Describe", wraps=self.arcpy.Describe) as desc_mock,
+            patch.object(self.arcpy, "ListFields", wraps=self.arcpy.ListFields) as fields_mock,
+            patch.object(self.arcpy.da, "SearchCursor", wraps=self.arcpy.da.SearchCursor) as search_mock,
+        ):
+            result = editing.workspace_edit_apply(
+                self.arcpy, operations, preflight["edit_token"]
+            )
+        self.assertTrue(result["committed"])
+        self.assertEqual(result["changed_count"], 20)
+        self.assertLessEqual(desc_mock.call_count, 3)
+        self.assertEqual(fields_mock.call_count, 2)
+        self.assertEqual(search_mock.call_count, 20)
+
+    def test_workspace_edit_detects_concurrent_row_swap_and_rolls_back(self):
+        operations = [
+            {
+                "dataset_path": self.first,
+                "kind": "update",
+                "where_clause": "NAME = 'A'",
+                "updates": {"NAME": "UPDATED"},
+            },
+        ]
+        preflight = editing.workspace_edit_preflight(self.arcpy, operations)
+
+        def concurrent_swap():
+            self.arcpy.rows[self.first] = [
+                {"OID": 2, "NAME": "B", "SHAPE@WKT": "POINT (1 1)"},
+                {"OID": 3, "NAME": "A", "SHAPE@WKT": "POINT (3 3)"},
+            ]
+
+        self.arcpy.on_start_operation = concurrent_swap
+        with self.assertRaisesRegex(RuntimeError, "漂移|回滚"):
+            editing.workspace_edit_apply(
+                self.arcpy, operations, preflight["edit_token"]
+            )
+        self.assertIn(("abortOperation",), self.arcpy.editors[-1].calls)
+        self.assertIn(("stopEditing", False), self.arcpy.editors[-1].calls)
+        self.assertEqual(self.arcpy.rows[self.first][1]["NAME"], "A")
+
 
 if __name__ == "__main__":
     unittest.main()
