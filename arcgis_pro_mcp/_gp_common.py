@@ -228,6 +228,8 @@ class _PooledHTTPResponse:
         key: tuple[str, int],
         conn: http.client.HTTPConnection,
         resp: http.client.HTTPResponse,
+        *,
+        reusable: bool,
     ) -> None:
         self._pool = pool
         self._key = key
@@ -235,6 +237,7 @@ class _PooledHTTPResponse:
         self._resp = resp
         self._closed = False
         self._drained = False
+        self._reusable = reusable
         self.status = resp.status
         self.code = resp.status
         self.reason = resp.reason
@@ -263,7 +266,7 @@ class _PooledHTTPResponse:
         if self._closed:
             return
         self._closed = True
-        reusable = self._drained and not self._resp.will_close and self._conn.sock is not None
+        reusable = self._reusable and self._drained and not self._resp.will_close and self._conn.sock is not None
         with suppress(Exception):
             self._resp.close()
         if reusable:
@@ -345,11 +348,22 @@ class LoopbackHTTPConnectionPool:
         key = (host, port)
         method_upper = (method or 'GET').upper()
         req_headers = dict(headers)
-        if not any(k.lower() == 'connection' for k in req_headers):
+        allow_reuse = method_upper == 'GET' and not any(
+            key.lower() == 'connection' and 'close' in value.lower() for key, value in req_headers.items()
+        )
+        if not allow_reuse:
+            # Never borrow an idle socket for a potentially mutating call.
+            # Once sent, an ambiguous failure must not cause a replay.
+            req_headers = {key: value for key, value in req_headers.items() if key.lower() != 'connection'}
+            req_headers['Connection'] = 'close'
+        elif not any(key.lower() == 'connection' for key in req_headers):
             req_headers['Connection'] = 'keep-alive'
         attempt = 0
         while True:
-            conn, reused = self._acquire(key, timeout)
+            if allow_reuse:
+                conn, reused = self._acquire(key, timeout)
+            else:
+                conn, reused = http.client.HTTPConnection(host, port, timeout=timeout), False
             try:
                 conn.request(method_upper, target, body=body, headers=req_headers)
                 resp = conn.getresponse()
@@ -393,7 +407,7 @@ class LoopbackHTTPConnectionPool:
                 except Exception:
                     err_body = b''
                 finally:
-                    reusable_err = not resp.will_close and resp.isclosed() and conn.sock is not None
+                    reusable_err = allow_reuse and not resp.will_close and resp.isclosed() and conn.sock is not None
                     with suppress(Exception):
                         resp.close()
                     if reusable_err:
@@ -408,7 +422,7 @@ class LoopbackHTTPConnectionPool:
                     resp.headers,
                     io.BytesIO(err_body),
                 )
-            return _PooledHTTPResponse(self, key, conn, resp)
+            return _PooledHTTPResponse(self, key, conn, resp, reusable=allow_reuse)
 
 
 _SHARED_LOOPBACK_POOL = LoopbackHTTPConnectionPool()

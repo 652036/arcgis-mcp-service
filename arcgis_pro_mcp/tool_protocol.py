@@ -435,7 +435,13 @@ async def _call_with_strict_validation_and_offload(
     arguments_parsed_dict |= arguments_to_pass_directly or {}
     if fn_is_async:
         return await fn(**arguments_parsed_dict)
-    return await anyio.to_thread.run_sync(partial(fn, **arguments_parsed_dict))
+    # In-process tools can share cached ArcPy objects and environment state.
+    # Keep them on the server thread; only an explicitly routed IPC call is
+    # safe to run on a worker, since ArcPy stays in the Pro host process.
+    offload = getattr(fn, '__arcgis_should_offload__', None)
+    if offload is not None and offload(arguments_parsed_dict):
+        return await anyio.to_thread.run_sync(partial(fn, **arguments_parsed_dict))
+    return fn(**arguments_parsed_dict)
 
 
 def _convert_structured_result(real_metadata: Any, result: Any) -> Any:

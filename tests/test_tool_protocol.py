@@ -568,34 +568,123 @@ class ToolProtocolTests(unittest.TestCase):
         self.assertEqual(len(converted.structuredContent["items"]), 500)
         self.assertLess(len(converted.content[0].text.encode("utf-8")), 1024)
 
-    def test_blocking_sync_tool_offloads_to_worker_thread_without_stalling_event_loop(self) -> None:
+    def test_current_proxy_offloads_without_stalling_event_loop(self) -> None:
         import asyncio
-        import time
+        import threading
+        from unittest.mock import patch
 
         from mcp.server.fastmcp import FastMCP
 
-        from arcgis_pro_mcp import tool_protocol
+        from arcgis_pro_mcp import pro_attach, tool_protocol
 
         local_mcp = FastMCP("offload-test")
+        entered = threading.Event()
+        release = threading.Event()
+        thread_ids: list[int] = []
 
-        def slow_blocking_tool(delay_seconds: float = 0.5) -> dict[str, Any]:
-            time.sleep(delay_seconds)
-            return {"ok": True, "slept": delay_seconds}
+        def project_tool(aprx_path: str) -> dict[str, Any]:
+            raise AssertionError(f"CURRENT must not execute locally: {aprx_path}")
 
-        tool_protocol.register_structured_tool(local_mcp, slow_blocking_tool, name="slow_blocking_tool")
+        def host_call(*args: Any) -> str:
+            thread_ids.append(threading.get_ident())
+            entered.set()
+            if not release.wait(2):
+                raise AssertionError("event loop did not run while waiting on the window host")
+            return '{"ok": true}'
 
-        async def _run() -> float:
-            slow_task = asyncio.create_task(local_mcp.call_tool("slow_blocking_tool", {"delay_seconds": 0.4}))
-            await asyncio.sleep(0.05)
-            t0 = time.monotonic()
-            listed = await local_mcp.list_tools()
-            elapsed = time.monotonic() - t0
-            self.assertEqual(len(listed), 1)
-            await slow_task
-            return elapsed
+        tool_protocol.register_structured_tool(local_mcp, project_tool)
+        health = {"ok": True, "ready": True}
+        with (
+            patch.object(pro_attach, "in_pro_host", return_value=False),
+            patch.object(pro_attach, "host_health", return_value=health),
+            patch.object(pro_attach, "_cached_confirmed_snapshot", return_value=None),
+            patch.object(pro_attach, "host_call", side_effect=host_call),
+        ):
+            self.assertEqual(pro_attach.install_stdio_proxy(local_mcp), 1)
 
-        elapsed = asyncio.run(_run())
-        self.assertLess(elapsed, 0.1)
+            async def run() -> None:
+                pending = asyncio.create_task(local_mcp.call_tool("project_tool", {"aprx_path": "CURRENT"}))
+                try:
+                    for _ in range(200):
+                        if entered.is_set():
+                            break
+                        await asyncio.sleep(0.005)
+                    self.assertTrue(entered.is_set())
+                    self.assertFalse(pending.done())
+                    self.assertEqual(len(await local_mcp.list_tools()), 1)
+                    self.assertNotEqual(thread_ids, [threading.get_ident()])
+                finally:
+                    release.set()
+                    await pending
+
+            asyncio.run(run())
+
+    def test_cached_file_project_save_and_copy_stay_on_server_thread(self) -> None:
+        import asyncio
+        import os
+        import tempfile
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from mcp.server.fastmcp import FastMCP
+
+        from arcgis_pro_mcp import pro_attach, server, tool_protocol
+
+        owner_thread = threading.get_ident()
+        calls: list[str] = []
+
+        class FakeProject:
+            def __init__(self, _path: str) -> None:
+                self.check_thread()
+                calls.append("open")
+
+            def check_thread(self) -> None:
+                if threading.get_ident() != owner_thread:
+                    raise AssertionError("ArcPy project touched outside its owning server thread")
+
+            def save(self) -> None:
+                self.check_thread()
+                calls.append("save")
+
+            def saveACopy(self, _out_path: str) -> None:
+                self.check_thread()
+                calls.append("copy")
+
+        local_mcp = FastMCP("project-owner-test")
+        for fn in (server.arcgis_pro_save_project, server.arcgis_pro_save_project_copy):
+            tool_protocol.register_structured_tool(local_mcp, fn, name=fn.__name__)
+
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(pro_attach, "in_pro_host", return_value=False),
+            patch.object(server, "_arcpy", return_value=SimpleNamespace(mp=SimpleNamespace(ArcGISProject=FakeProject))),
+            patch.dict(os.environ, clear=True),
+        ):
+            self.assertEqual(pro_attach.install_stdio_proxy(local_mcp), 2)
+            os.environ.update({
+                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                "ARCGIS_PRO_MCP_PROJECT_ROOTS": root,
+                "ARCGIS_PRO_MCP_EXPORT_ROOT": root,
+            })
+            aprx = Path(root) / "mock.aprx"
+            aprx.touch()
+            server.clear_project_cache()
+            try:
+                async def run() -> None:
+                    await asyncio.gather(
+                        local_mcp.call_tool("arcgis_pro_save_project", {"aprx_path": str(aprx)}),
+                        local_mcp.call_tool(
+                            "arcgis_pro_save_project_copy",
+                            {"aprx_path": str(aprx), "output_aprx_path": str(Path(root) / "mock-copy.aprx")},
+                        ),
+                    )
+
+                asyncio.run(run())
+                self.assertEqual(server.project_cache_stats()["size"], 1)
+            finally:
+                server.clear_project_cache()
+        self.assertEqual(calls, ["open", "save", "copy"])
 
     def test_twelve_tools_return_preredacted_payload_inside_structured_context(self) -> None:
         import importlib

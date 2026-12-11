@@ -1,16 +1,18 @@
 """Tests for runtime offload, HTTP/1.1 loopback pooling, probe executors, bounds, and lazy imports."""
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import subprocess
 import sys
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from arcgis_pro_mcp import _gp_common, pro_attach, sdk_bridge, server, workspace_listing
 
@@ -81,6 +83,32 @@ class RuntimeHardeningTests(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             thread.join(timeout=2)
+
+    def test_mutating_request_cannot_borrow_idle_connection_or_replay(self) -> None:
+        pool = _gp_common.LoopbackHTTPConnectionPool()
+        stale_idle = Mock()
+        pool._release(("127.0.0.1", 4321), stale_idle)
+        fresh = Mock()
+        fresh.getresponse.side_effect = http.client.RemoteDisconnected()
+        with (
+            patch.object(_gp_common.http.client, "HTTPConnection", return_value=fresh) as create,
+            self.assertRaises(urllib.error.URLError),
+        ):
+            pool.request(
+                host="127.0.0.1",
+                port=4321,
+                method="POST",
+                target="/call",
+                url="http://127.0.0.1:4321/call",
+                headers={"Connection": "keep-alive"},
+                body=b"{}",
+                timeout=2,
+            )
+        stale_idle.request.assert_not_called()
+        create.assert_called_once_with("127.0.0.1", 4321, timeout=2)
+        fresh.request.assert_called_once_with("POST", "/call", body=b"{}", headers={"Connection": "close"})
+        fresh.close.assert_called_once()
+        pool.close_all()
 
     def test_shared_probe_executors_reused_in_pro_attach_and_sdk_bridge(self) -> None:
         pool_a1 = pro_attach._get_probe_executor()

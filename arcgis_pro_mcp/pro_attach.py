@@ -1031,6 +1031,7 @@ def install_stdio_proxy(mcp: Any) -> int:
             proxy.__name__ = getattr(original, '__name__', tool_name)
             proxy.__doc__ = getattr(original, '__doc__', None)
             proxy.__arcgis_raw_fn__ = getattr(original, '__arcgis_raw_fn__', original)
+            proxy.__arcgis_should_offload__ = should_forward_to_host
             return proxy
         proxy_fn = make_proxy(name, orig)
         try:

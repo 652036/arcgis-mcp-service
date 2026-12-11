@@ -328,6 +328,17 @@ def _invoke_tool(name: str, arguments: dict[str, Any], environment: dict[str, An
                 result = tool.fn(**validated_args)
     if isinstance(result, str):
         return result
+    from mcp.types import CallToolResult
+
+    if isinstance(result, CallToolResult):
+        # Carry the tool payload, not Pydantic's display string. The stdio
+        # proxy restores the MCP error flag from the JSON error payload.
+        payload = result.structuredContent
+        if payload is None:
+            payload = {'ok': not result.isError, 'result': [item.model_dump(mode='json') for item in result.content]}
+        elif result.isError and payload.get('ok') is not False and 'error' not in payload:
+            payload = {**payload, 'ok': False}
+        result = payload
     return json.dumps(result, ensure_ascii=False, default=str)
 
 class _Job:
