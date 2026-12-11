@@ -461,14 +461,24 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
                     throw new ApiException(409, "lease_changed", "The project lease changed.");
                 }
 
-                _ = path switch
+                switch (path)
                 {
-                    "/v1/edit/undo" => await _edits.UndoAsync(body).ConfigureAwait(false),
-                    "/v1/edit/redo" => await _edits.RedoAsync(body).ConfigureAwait(false),
-                    "/v1/edit/save" => await _edits.SaveAsync(body).ConfigureAwait(false),
-                    "/v1/edit/discard" => await _edits.DiscardAsync(body).ConfigureAwait(false),
-                    _ => throw new ApiException(404, "route_not_found", "Bridge route was not found."),
-                };
+                    case "/v1/edit/undo":
+                        await _edits.UndoAsync(body).ConfigureAwait(false);
+                        break;
+                    case "/v1/edit/redo":
+                        await _edits.RedoAsync(body).ConfigureAwait(false);
+                        break;
+                    case "/v1/edit/save":
+                        await _edits.SaveAsync(body).ConfigureAwait(false);
+                        break;
+                    case "/v1/edit/discard":
+                        await _edits.DiscardAsync(body).ConfigureAwait(false);
+                        break;
+                    default:
+                        throw new ApiException(404, "route_not_found", "Bridge route was not found.");
+                }
+
                 if (!_leases.IsCurrent(lease))
                 {
                     throw new ApiException(

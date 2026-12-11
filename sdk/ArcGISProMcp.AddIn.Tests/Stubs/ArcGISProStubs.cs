@@ -8,6 +8,32 @@ namespace ArcGIS.Desktop.Core
         public string URI { get; set; } = string.Empty;
         public string Name { get; set; } = string.Empty;
         public bool ReadOnly { get; set; }
+        public bool IsEditingEnabled { get; set; } = true;
+        public bool HasEdits { get; set; }
+        public Func<Task<bool>>? OnSaveEdits { get; set; }
+        public Func<Task<bool>>? OnDiscardEdits { get; set; }
+
+        public Task<bool> SaveEditsAsync()
+        {
+            if (OnSaveEdits is not null)
+            {
+                return OnSaveEdits();
+            }
+
+            HasEdits = false;
+            return Task.FromResult(true);
+        }
+
+        public Task<bool> DiscardEditsAsync()
+        {
+            if (OnDiscardEdits is not null)
+            {
+                return OnDiscardEdits();
+            }
+
+            HasEdits = false;
+            return Task.FromResult(true);
+        }
     }
 }
 
@@ -123,6 +149,17 @@ namespace ArcGIS.Desktop.Framework
         eAllRecords,
     }
 
+    public sealed class OperationManager
+    {
+        public bool CanUndo { get; set; }
+        public bool CanRedo { get; set; }
+        public Func<Task>? OnUndo { get; set; }
+        public Func<Task>? OnRedo { get; set; }
+
+        public Task UndoAsync() => OnUndo is not null ? OnUndo() : Task.CompletedTask;
+        public Task RedoAsync() => OnRedo is not null ? OnRedo() : Task.CompletedTask;
+    }
+
     public static class FrameworkApplication
     {
         public static FakeApplication Current { get; } = new();
@@ -151,8 +188,23 @@ namespace ArcGIS.Desktop.Framework.Threading.Tasks
 {
     public static class QueuedTask
     {
-        public static Task<T> Run<T>(Func<T> action) => Task.Run(action);
-        public static Task Run(Action action) => Task.Run(action);
+        private static int _runCount;
+
+        public static int RunCount => Volatile.Read(ref _runCount);
+
+        public static void ResetRunCount() => Interlocked.Exchange(ref _runCount, 0);
+
+        public static Task<T> Run<T>(Func<T> action)
+        {
+            Interlocked.Increment(ref _runCount);
+            return Task.Run(action);
+        }
+
+        public static Task Run(Action action)
+        {
+            Interlocked.Increment(ref _runCount);
+            return Task.Run(action);
+        }
     }
 }
 
@@ -240,6 +292,7 @@ namespace ArcGIS.Desktop.Mapping
     {
         public string URI { get; set; } = string.Empty;
         public string Name { get; set; } = "Map";
+        public ArcGIS.Desktop.Framework.OperationManager OperationManager { get; set; } = new();
 
         public IReadOnlyList<Layer> GetLayersAsFlattenedList() => Array.Empty<Layer>();
         public IReadOnlyList<StandaloneTable> GetStandaloneTablesAsFlattenedList() => Array.Empty<StandaloneTable>();
