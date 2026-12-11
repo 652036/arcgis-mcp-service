@@ -456,6 +456,11 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
             return await WithMutationGateAsync(async () =>
             {
                 var lease = await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
+                if (!_leases.IsCurrent(lease))
+                {
+                    throw new ApiException(409, "lease_changed", "The project lease changed.");
+                }
+
                 switch (path)
                 {
                     case "/v1/edit/undo":
