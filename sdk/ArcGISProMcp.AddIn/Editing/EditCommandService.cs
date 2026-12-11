@@ -47,7 +47,7 @@ internal sealed class EditCommandService
         throw new ApiException(409, "edit_context_busy", "The active edit context changed; retry status.");
     }
 
-    internal async Task<EditStatusSnapshot> UndoAsync(ConfirmedCommandRequest request)
+    internal async Task UndoAsync(ConfirmedCommandRequest request)
     {
         var expectedGeneration = RequireExpectedGeneration(request);
         var manager = await GetOperationManagerAsync(request, expectedGeneration).ConfigureAwait(false);
@@ -58,10 +58,9 @@ internal sealed class EditCommandService
 
         RequireGeneration(expectedGeneration);
         await manager.UndoAsync().ConfigureAwait(false);
-        return await GetStatusAsync().ConfigureAwait(false);
     }
 
-    internal async Task<EditStatusSnapshot> RedoAsync(ConfirmedCommandRequest request)
+    internal async Task RedoAsync(ConfirmedCommandRequest request)
     {
         var expectedGeneration = RequireExpectedGeneration(request);
         var manager = await GetOperationManagerAsync(request, expectedGeneration).ConfigureAwait(false);
@@ -72,10 +71,9 @@ internal sealed class EditCommandService
 
         RequireGeneration(expectedGeneration);
         await manager.RedoAsync().ConfigureAwait(false);
-        return await GetStatusAsync().ConfigureAwait(false);
     }
 
-    internal async Task<EditStatusSnapshot> SaveAsync(ConfirmedCommandRequest request)
+    internal async Task SaveAsync(ConfirmedCommandRequest request)
     {
         var expectedGeneration = RequireExpectedGeneration(request);
         RequireGeneration(expectedGeneration);
@@ -86,11 +84,9 @@ internal sealed class EditCommandService
         {
             throw new ApiException(409, "save_edits_failed", "ArcGIS Pro did not save the pending edits.");
         }
-
-        return await GetStatusAsync().ConfigureAwait(false);
     }
 
-    internal async Task<EditStatusSnapshot> DiscardAsync(ConfirmedCommandRequest request)
+    internal async Task DiscardAsync(ConfirmedCommandRequest request)
     {
         if (!request.ConfirmDiscardAll)
         {
@@ -109,8 +105,6 @@ internal sealed class EditCommandService
         {
             throw new ApiException(409, "discard_edits_failed", "ArcGIS Pro did not discard the pending edits.");
         }
-
-        return await GetStatusAsync().ConfigureAwait(false);
     }
 
     private async Task<OperationManager> GetOperationManagerAsync(

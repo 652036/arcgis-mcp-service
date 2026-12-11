@@ -80,6 +80,10 @@ internal sealed class ProjectLeaseManager
         lock (_gate)
         {
             candidate = RequireCurrentLeaseLocked(leaseId);
+            if (!renew)
+            {
+                return candidate;
+            }
         }
 
         var currentProjectUri = await ProContext.CaptureProjectUriAsync().ConfigureAwait(false);
@@ -98,12 +102,8 @@ internal sealed class ProjectLeaseManager
                 throw new ApiException(409, "project_changed", "The open project changed; acquire a new lease.");
             }
 
-            if (renew)
-            {
-                _lease = latest with { ExpiresAtUtc = DateTimeOffset.UtcNow.Add(_defaultTtl) };
-            }
-
-            return _lease ?? latest;
+            _lease = latest with { ExpiresAtUtc = DateTimeOffset.UtcNow.Add(_defaultTtl) };
+            return _lease;
         }
     }
 

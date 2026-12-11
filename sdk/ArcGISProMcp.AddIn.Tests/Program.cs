@@ -3,7 +3,9 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using ArcGIS.Desktop.Core;
+using ArcGIS.Desktop.Core.Events;
 using ArcGIS.Desktop.Core.Geoprocessing;
+using ArcGIS.Desktop.Framework.Threading.Tasks;
 using ArcGIS.Desktop.Mapping;
 using ArcGIS.Desktop.Mapping.Events;
 using ArcGISProMcp.AddIn.Bridge;
@@ -28,6 +30,9 @@ internal static class Program
             ("Regression_DrawTimeoutReturnsDrawCompletedFalse", TestDrawTimeoutAsync),
             ("Security_PathPolicyConsistency", TestPathPolicyConsistencyAsync),
             ("Regression_CloudProjectLeaseIdentity", TestCloudProjectLeaseIdentityAsync),
+            ("Perf_QueuedTaskHopCountsForReadsMutationsAndEdits", TestQueuedTaskHopCountsAsync),
+            ("Regression_LeaseValidationErrorCodesAndProjectChanged", TestLeaseValidationErrorCodesAndProjectChangedAsync),
+            ("Regression_EditCommandLeaseInvalidationMidOperation", TestEditCommandLeaseInvalidationMidOperationAsync),
         };
 
         var passed = 0;
@@ -369,6 +374,262 @@ internal static class Program
         }
     }
 
+    private static async Task TestQueuedTaskHopCountsAsync()
+    {
+        await using var harness = await BridgeTestHarness.StartAsync().ConfigureAwait(false);
+        var project = Project.Current!;
+        var activeView = MapView.Active!;
+        activeView.Map.OperationManager.CanUndo = true;
+        activeView.Map.OperationManager.CanRedo = true;
+
+        QueuedTask.ResetRunCount();
+        var lease = await harness.AcquireLeaseAsync().ConfigureAwait(false);
+        var acquireHops = QueuedTask.RunCount;
+        AssertEqual(1, acquireHops, "POST /v1/lease/acquire should run 1 QueuedTask hop.");
+
+        QueuedTask.ResetRunCount();
+        var renewResponse = await harness.PostAsync("/v1/lease/renew", null, lease).ConfigureAwait(false);
+        AssertEqual(200, renewResponse.StatusCode, $"lease renew failed: {renewResponse.Body}");
+        var renewHops = QueuedTask.RunCount;
+        AssertEqual(1, renewHops, "POST /v1/lease/renew should run 1 QueuedTask hop.");
+
+        QueuedTask.ResetRunCount();
+        var eventsResponse = await harness.GetAsync("/v1/events", lease).ConfigureAwait(false);
+        AssertEqual(200, eventsResponse.StatusCode, $"events failed: {eventsResponse.Body}");
+        var eventsHops = QueuedTask.RunCount;
+        AssertEqual(0, eventsHops, "GET /v1/events should run 0 QueuedTask hops.");
+
+        QueuedTask.ResetRunCount();
+        var contextResponse = await harness.GetAsync("/v1/context", lease).ConfigureAwait(false);
+        AssertEqual(200, contextResponse.StatusCode, $"context failed: {contextResponse.Body}");
+        var contextHops = QueuedTask.RunCount;
+        AssertEqual(1, contextHops, "GET /v1/context should run 1 QueuedTask hop (0 lease hops).");
+
+        QueuedTask.ResetRunCount();
+        var editStatusResponse = await harness.GetAsync("/v1/edit/status", lease).ConfigureAwait(false);
+        AssertEqual(200, editStatusResponse.StatusCode, $"edit status failed: {editStatusResponse.Body}");
+        var editStatusHops = QueuedTask.RunCount;
+        AssertEqual(1, editStatusHops, "GET /v1/edit/status should run 1 QueuedTask hop (0 lease hops).");
+
+        var jobRelease = new TaskCompletionSource<IGPResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Geoprocessing.ExecuteToolHandler = async (_, _, _, ct, _, _) =>
+        {
+            using var reg = ct.Register(() => jobRelease.TrySetResult(new FakeGPResult { IsCanceled = true }));
+            return await jobRelease.Task.ConfigureAwait(false);
+        };
+
+        QueuedTask.ResetRunCount();
+        var startJobResponse = await harness.PostAsync(
+            "/v1/jobs",
+            new
+            {
+                toolName = "management.CopyFeatures",
+                parameters = new[] { harness.InputFilePath, harness.OutputFilePath },
+                confirm = true,
+            },
+            lease).ConfigureAwait(false);
+        AssertEqual(200, startJobResponse.StatusCode, $"start job failed: {startJobResponse.Body}");
+        var startJobHops = QueuedTask.RunCount;
+        AssertEqual(0, startJobHops, "POST /v1/jobs should run 0 QueuedTask hops.");
+        var jobId = startJobResponse.Json.GetProperty("job").GetProperty("jobId").GetString()!;
+
+        QueuedTask.ResetRunCount();
+        var getJobResponse = await harness.GetAsync($"/v1/jobs/{jobId}", lease).ConfigureAwait(false);
+        AssertEqual(200, getJobResponse.StatusCode, $"get job failed: {getJobResponse.Body}");
+        var getJobHops = QueuedTask.RunCount;
+        AssertEqual(0, getJobHops, "GET /v1/jobs/{id} should run 0 QueuedTask hops.");
+
+        QueuedTask.ResetRunCount();
+        var cancelJobResponse = await harness.PostAsync($"/v1/jobs/{jobId}/cancel", new { confirm = true }, lease)
+            .ConfigureAwait(false);
+        AssertEqual(200, cancelJobResponse.StatusCode, $"cancel job failed: {cancelJobResponse.Body}");
+        var cancelJobHops = QueuedTask.RunCount;
+        AssertEqual(0, cancelJobHops, "POST /v1/jobs/{id}/cancel should run 0 QueuedTask hops.");
+
+        // Wait briefly for the canceled GP job to exit so HasRunningJob is false before edit commands.
+        for (var attempt = 0; attempt < 50; attempt++)
+        {
+            var poll = await harness.GetAsync($"/v1/jobs/{jobId}", lease).ConfigureAwait(false);
+            var status = poll.Json.GetProperty("job").GetProperty("status").GetString();
+            if (status is "canceled" or "canceledBeforeStart" or "succeeded" or "failed")
+            {
+                break;
+            }
+
+            await Task.Delay(20).ConfigureAwait(false);
+        }
+
+        // POST /v1/edit/undo -> 2 hops (GetOperationManagerAsync + final GetStatusAsync), EditGeneration + 1
+        var genBeforeUndo = harness.Events.EditGeneration;
+        QueuedTask.ResetRunCount();
+        var undoResponse = await harness.PostAsync(
+            "/v1/edit/undo",
+            new
+            {
+                confirm = true,
+                expectedMapUri = activeView.Map.URI,
+                expectedEditGeneration = genBeforeUndo,
+            },
+            lease).ConfigureAwait(false);
+        AssertEqual(200, undoResponse.StatusCode, $"undo failed: {undoResponse.Body}");
+        var undoHops = QueuedTask.RunCount;
+        AssertEqual(2, undoHops, "POST /v1/edit/undo should run 2 QueuedTask hops.");
+        AssertEqual(genBeforeUndo + 1, undoResponse.Json.GetProperty("edit").GetProperty("editGeneration").GetInt64(),
+            "POST /v1/edit/undo should return incremented editGeneration.");
+
+        // POST /v1/edit/redo -> 2 hops (GetOperationManagerAsync + final GetStatusAsync), EditGeneration + 1
+        var genBeforeRedo = harness.Events.EditGeneration;
+        QueuedTask.ResetRunCount();
+        var redoResponse = await harness.PostAsync(
+            "/v1/edit/redo",
+            new
+            {
+                confirm = true,
+                expectedMapUri = activeView.Map.URI,
+                expectedEditGeneration = genBeforeRedo,
+            },
+            lease).ConfigureAwait(false);
+        AssertEqual(200, redoResponse.StatusCode, $"redo failed: {redoResponse.Body}");
+        var redoHops = QueuedTask.RunCount;
+        AssertEqual(2, redoHops, "POST /v1/edit/redo should run 2 QueuedTask hops.");
+        AssertEqual(genBeforeRedo + 1, redoResponse.Json.GetProperty("edit").GetProperty("editGeneration").GetInt64(),
+            "POST /v1/edit/redo should return incremented editGeneration.");
+
+        // POST /v1/edit/save -> 1 hop (final GetStatusAsync), EditGeneration + 1
+        project.HasEdits = true;
+        var genBeforeSave = harness.Events.EditGeneration;
+        QueuedTask.ResetRunCount();
+        var saveResponse = await harness.PostAsync(
+            "/v1/edit/save",
+            new
+            {
+                confirm = true,
+                expectedEditGeneration = genBeforeSave,
+            },
+            lease).ConfigureAwait(false);
+        AssertEqual(200, saveResponse.StatusCode, $"save failed: {saveResponse.Body}");
+        var saveHops = QueuedTask.RunCount;
+        AssertEqual(1, saveHops, "POST /v1/edit/save should run 1 QueuedTask hop.");
+        AssertEqual(genBeforeSave + 1, saveResponse.Json.GetProperty("edit").GetProperty("editGeneration").GetInt64(),
+            "POST /v1/edit/save should return incremented editGeneration.");
+
+        // POST /v1/edit/discard -> 1 hop (final GetStatusAsync), EditGeneration + 1
+        project.HasEdits = true;
+        var genBeforeDiscard = harness.Events.EditGeneration;
+        QueuedTask.ResetRunCount();
+        var discardResponse = await harness.PostAsync(
+            "/v1/edit/discard",
+            new
+            {
+                confirm = true,
+                confirmDiscardAll = true,
+                expectedEditGeneration = genBeforeDiscard,
+            },
+            lease).ConfigureAwait(false);
+        AssertEqual(200, discardResponse.StatusCode, $"discard failed: {discardResponse.Body}");
+        var discardHops = QueuedTask.RunCount;
+        AssertEqual(1, discardHops, "POST /v1/edit/discard should run 1 QueuedTask hop.");
+        AssertEqual(genBeforeDiscard + 1, discardResponse.Json.GetProperty("edit").GetProperty("editGeneration").GetInt64(),
+            "POST /v1/edit/discard should return incremented editGeneration.");
+
+        Console.WriteLine(
+            $"  Hop counts: acquire={acquireHops}, renew={renewHops}, events={eventsHops}, context={contextHops}, " +
+            $"editStatus={editStatusHops}, startJob={startJobHops}, getJob={getJobHops}, cancelJob={cancelJobHops}, " +
+            $"undo={undoHops}, redo={redoHops}, save={saveHops}, discard={discardHops}");
+    }
+
+    private static async Task TestLeaseValidationErrorCodesAndProjectChangedAsync()
+    {
+        await using var harness = await BridgeTestHarness.StartAsync().ConfigureAwait(false);
+        var lease = await harness.AcquireLeaseAsync().ConfigureAwait(false);
+
+        // 1. invalid_lease without MCT hop
+        QueuedTask.ResetRunCount();
+        var invalidLeaseResponse = await harness.GetAsync("/v1/events", "bogus-lease-id").ConfigureAwait(false);
+        AssertEqual(409, invalidLeaseResponse.StatusCode, $"Expected 409 for invalid lease: {invalidLeaseResponse.Body}");
+        AssertEqual("invalid_lease", invalidLeaseResponse.ErrorCode, $"Expected invalid_lease: {invalidLeaseResponse.Body}");
+        AssertEqual(0, QueuedTask.RunCount, "invalid_lease rejection should run 0 QueuedTask hops.");
+
+        // 2. lease_expired without MCT hop (using a short-lived ProjectLeaseManager)
+        var expiringLeases = new ProjectLeaseManager("exp-session", TimeSpan.FromMilliseconds(1), Array.Empty<string>());
+        var expLease = await expiringLeases.AcquireAsync(new AcquireLeaseRequest
+        {
+            ServerSessionId = "exp-session",
+            ExpectedProjectUri = harness.ProjectPath,
+            TtlSeconds = 10,
+        }).ConfigureAwait(false);
+        // Renew with 1 ms default TTL so it expires immediately.
+        await expiringLeases.ValidateAsync("exp-session", expLease.LeaseId, renew: true).ConfigureAwait(false);
+        await Task.Delay(25).ConfigureAwait(false);
+        QueuedTask.ResetRunCount();
+        string? expiredCode = null;
+        try
+        {
+            await expiringLeases.ValidateAsync("exp-session", expLease.LeaseId, renew: false).ConfigureAwait(false);
+        }
+        catch (ApiException ex)
+        {
+            AssertEqual(409, ex.StatusCode, "lease_expired should return 409.");
+            expiredCode = ex.Code;
+        }
+        AssertEqual("lease_expired", expiredCode, "Expected lease_expired error code.");
+        AssertEqual(0, QueuedTask.RunCount, "lease_expired rejection (renew=false) should run 0 QueuedTask hops.");
+
+        // 3. project_changed on renew when Project.Current.URI changes silently (e.g. Save As)
+        var originalUri = Project.Current!.URI;
+        Project.Current.URI = Path.Combine(Path.GetDirectoryName(originalUri)!, "SavedAs.aprx");
+        QueuedTask.ResetRunCount();
+        var renewMismatch = await harness.PostAsync("/v1/lease/renew", null, lease).ConfigureAwait(false);
+        AssertEqual(409, renewMismatch.StatusCode, $"Expected 409 on project_changed: {renewMismatch.Body}");
+        AssertEqual("project_changed", renewMismatch.ErrorCode, $"Expected project_changed: {renewMismatch.Body}");
+        AssertEqual(1, QueuedTask.RunCount, "POST /v1/lease/renew should run 1 QueuedTask hop to verify project URI.");
+
+        // Restore URI and acquire a fresh lease to test OnProjectChanged invalidation.
+        Project.Current.URI = originalUri;
+        var freshLease = await harness.AcquireLeaseAsync().ConfigureAwait(false);
+        ProjectClosedEvent.Publish(new ProjectEventArgs());
+
+        QueuedTask.ResetRunCount();
+        var afterCloseResponse = await harness.GetAsync("/v1/events", freshLease).ConfigureAwait(false);
+        AssertEqual(409, afterCloseResponse.StatusCode, $"Expected 409 after ProjectClosedEvent: {afterCloseResponse.Body}");
+        AssertEqual("invalid_lease", afterCloseResponse.ErrorCode, $"Expected invalid_lease after ProjectClosedEvent: {afterCloseResponse.Body}");
+        AssertEqual(0, QueuedTask.RunCount, "Post-invalidation read should run 0 QueuedTask hops.");
+    }
+
+    private static async Task TestEditCommandLeaseInvalidationMidOperationAsync()
+    {
+        await using var harness = await BridgeTestHarness.StartAsync().ConfigureAwait(false);
+        var lease = await harness.AcquireLeaseAsync().ConfigureAwait(false);
+        var activeView = MapView.Active!;
+        activeView.Map.OperationManager.CanUndo = true;
+        activeView.Map.OperationManager.OnUndo = () =>
+        {
+            // Simulate project change firing while the edit command executes.
+            ProjectClosedEvent.Publish(new ProjectEventArgs());
+            return Task.CompletedTask;
+        };
+
+        var genBefore = harness.Events.EditGeneration;
+        QueuedTask.ResetRunCount();
+        var response = await harness.PostAsync(
+            "/v1/edit/undo",
+            new
+            {
+                confirm = true,
+                expectedMapUri = activeView.Map.URI,
+                expectedEditGeneration = genBefore,
+            },
+            lease).ConfigureAwait(false);
+
+        AssertEqual(409, response.StatusCode, $"Expected 409 mutation_context_changed: {response.Body}");
+        AssertEqual("mutation_context_changed", response.ErrorCode, $"Expected mutation_context_changed: {response.Body}");
+        // Only 1 hop (GetOperationManagerAsync); final GetStatusAsync must NOT have been called.
+        AssertEqual(1, QueuedTask.RunCount, "Mid-command invalidation should reject before GetStatusAsync (1 hop total).");
+        // EditGeneration incremented once by ProjectClosedEvent, NOT a second time by MarkEditContextChanged.
+        AssertEqual(genBefore + 1, harness.Events.EditGeneration,
+            "Mid-command invalidation should reject before MarkEditContextChanged.");
+    }
+
     private static bool? TryGetBool(JsonElement root, string section, string property)
     {
         if (root.ValueKind == JsonValueKind.Object &&
@@ -416,6 +677,7 @@ internal static class Program
         private readonly string _discoveryPath;
         private readonly AuthenticatedLoopbackBridge _bridge;
         private readonly GpJobController _jobs;
+        private readonly Action _onProjectChanged;
         private readonly HttpClient _http;
         private readonly int _port;
         private readonly string _token;
@@ -429,6 +691,7 @@ internal static class Program
             string discoveryPath,
             ProEventController events,
             GpJobController jobs,
+            Action onProjectChanged,
             AuthenticatedLoopbackBridge bridge,
             int port,
             string token,
@@ -441,6 +704,7 @@ internal static class Program
             _discoveryPath = discoveryPath;
             Events = events;
             _jobs = jobs;
+            _onProjectChanged = onProjectChanged;
             _bridge = bridge;
             _port = port;
             _token = token;
@@ -474,6 +738,9 @@ internal static class Program
             Geoprocessing.ExecuteToolHandler = null;
 
             Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_ALLOW_WRITE", "1");
+            Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_SDK_ALLOW_EDIT_COMMANDS", "1");
+            Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_SDK_ALLOW_DISCARD_EDITS", "1");
+            Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_ALLOW_DESTRUCTIVE", "1");
             Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_INPUT_ROOTS", tempRoot);
             Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_PROJECT_ROOTS", tempRoot);
             Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_GP_OUTPUT_ROOT", outputDir);
@@ -482,9 +749,15 @@ internal static class Program
             var options = BridgeOptions.FromEnvironment();
             var serverSessionId = SecurityTokens.Create();
             var events = new ProEventController(options.EventCapacity);
-            events.Start();
             var leases = new ProjectLeaseManager(serverSessionId, options.LeaseTtl, options.ProjectRoots);
             var jobs = new GpJobController(options, events);
+            Action onProjectChanged = () =>
+            {
+                leases.Invalidate();
+                jobs.CancelAll();
+            };
+            events.ProjectChanged += onProjectChanged;
+            events.Start();
             var edits = new EditCommandService(() => events.EditGeneration);
             var featureEdits = new FeatureEditService(events);
             var window = new LiveWindowService(events);
@@ -512,6 +785,7 @@ internal static class Program
                 discoveryPath,
                 events,
                 jobs,
+                onProjectChanged,
                 bridge,
                 discovery.Port,
                 discovery.Token,
@@ -531,6 +805,28 @@ internal static class Program
                 leaseId: null).ConfigureAwait(false);
             AssertEqual(200, response.StatusCode, $"acquire lease failed: {response.Body}");
             return response.Json.GetProperty("lease").GetProperty("leaseId").GetString()!;
+        }
+
+        public async Task<HttpCallResult> GetAsync(string path, string? leaseId)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{_port}{path}")
+            {
+                Version = HttpVersion.Version11,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            request.Headers.Host = $"127.0.0.1:{_port}";
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+            request.Headers.ConnectionClose = true;
+            if (leaseId is not null)
+            {
+                request.Headers.TryAddWithoutValidation("X-ArcGIS-Pro-Session", _serverSessionId);
+                request.Headers.TryAddWithoutValidation("X-ArcGIS-Pro-Lease", leaseId);
+            }
+
+            using var response = await _http.SendAsync(request).ConfigureAwait(false);
+            var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(text);
+            return new HttpCallResult((int)response.StatusCode, text, doc.RootElement.Clone());
         }
 
         public async Task<HttpCallResult> PostAsync(string path, object? body, string? leaseId)
@@ -574,6 +870,7 @@ internal static class Program
         {
             _http.Dispose();
             await _bridge.DisposeAsync().ConfigureAwait(false);
+            Events.ProjectChanged -= _onProjectChanged;
             Events.Dispose();
             await _jobs.DisposeAsync().ConfigureAwait(false);
             Geoprocessing.ExecuteToolHandler = null;
