@@ -5,14 +5,31 @@ can inject ArcPy or fakes for unit testing outside ArcGIS Pro.
 """
 from __future__ import annotations
 
+import atexit
+import http.client
+import io
 import os
+import socket
+import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Collection, Mapping
 from contextlib import contextmanager, suppress
 from typing import Any
 
 from arcgis_pro_mcp.redaction import redact_text
+
+_ARCPY_EXEC_LOCK = threading.RLock()
+
+
+@contextmanager
+def arcpy_execution_lock():
+    """Serialize in-process ArcPy operations that mutate arcpy.env or shared COM state."""
+    with _ARCPY_EXEC_LOCK:
+        yield
 
 
 def gp_messages(result_or_arcpy: Any) -> list[str]:
@@ -113,7 +130,7 @@ def overwrite_disabled(arcpy_mod: Any, **env_kwargs: Any):
         raise RuntimeError('当前 ArcPy 缺少 EnvManager，无法强制 overwriteOutput=False')
     params = dict(env_kwargs)
     params['overwriteOutput'] = False
-    with manager(**params):
+    with arcpy_execution_lock(), manager(**params):
         yield
 
 def output_target_exists(arcpy_mod: Any, path: str) -> bool:
@@ -193,5 +210,258 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, f"unexpected HTTP {code} redirect", headers, fp)
 
 
+_STALE_KEEPALIVE_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    ConnectionResetError,
+    BrokenPipeError,
+)
+
+
+class _PooledHTTPResponse:
+    """Context-managed wrapper over http.client.HTTPResponse that returns clean sockets to the pool."""
+
+    def __init__(
+        self,
+        pool: LoopbackHTTPConnectionPool,
+        key: tuple[str, int],
+        conn: http.client.HTTPConnection,
+        resp: http.client.HTTPResponse,
+    ) -> None:
+        self._pool = pool
+        self._key = key
+        self._conn = conn
+        self._resp = resp
+        self._closed = False
+        self._drained = False
+        self.status = resp.status
+        self.code = resp.status
+        self.reason = resp.reason
+        self.headers = resp.headers
+
+    def read(self, amt: int | None = None) -> bytes:
+        try:
+            data = self._resp.read() if amt is None else self._resp.read(amt)
+        except Exception:
+            self._close_poisoned()
+            raise
+        if amt is None or self._resp.isclosed() or self._resp.length == 0:
+            self._drained = True
+        return data
+
+    def _close_poisoned(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with suppress(Exception):
+            self._resp.close()
+        with suppress(Exception):
+            self._conn.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        reusable = self._drained and not self._resp.will_close and self._conn.sock is not None
+        with suppress(Exception):
+            self._resp.close()
+        if reusable:
+            self._pool._release(self._key, self._conn)
+        else:
+            with suppress(Exception):
+                self._conn.close()
+
+    def __enter__(self) -> _PooledHTTPResponse:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None:
+            self._close_poisoned()
+        else:
+            self.close()
+
+
+class LoopbackHTTPConnectionPool:
+    """Thread-safe stdlib HTTP/1.1 connection pool for loopback (127.0.0.1/localhost) endpoints."""
+
+    def __init__(self, *, max_idle_per_host: int = 8, idle_ttl_seconds: float = 60.0) -> None:
+        self._max_idle_per_host = max(1, int(max_idle_per_host))
+        self._idle_ttl_seconds = max(1.0, float(idle_ttl_seconds))
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[str, int], deque[tuple[http.client.HTTPConnection, float]]] = {}
+
+    def _acquire(self, key: tuple[str, int], timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._idle.get(key)
+            while bucket:
+                conn, stored_at = bucket.pop()
+                if now - stored_at > self._idle_ttl_seconds or conn.sock is None:
+                    with suppress(Exception):
+                        conn.close()
+                    continue
+                conn.timeout = timeout
+                with suppress(Exception):
+                    conn.sock.settimeout(timeout)
+                return conn, True
+        return http.client.HTTPConnection(key[0], key[1], timeout=timeout), False
+
+    def _release(self, key: tuple[str, int], conn: http.client.HTTPConnection) -> None:
+        if conn.sock is None:
+            with suppress(Exception):
+                conn.close()
+            return
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._idle.setdefault(key, deque())
+            if len(bucket) >= self._max_idle_per_host:
+                old_conn, _ = bucket.popleft()
+                with suppress(Exception):
+                    old_conn.close()
+            bucket.append((conn, now))
+
+    def close_all(self) -> None:
+        with self._lock:
+            buckets = list(self._idle.values())
+            self._idle.clear()
+        for bucket in buckets:
+            for conn, _ in bucket:
+                with suppress(Exception):
+                    conn.close()
+
+    def request(
+        self,
+        *,
+        host: str,
+        port: int,
+        method: str,
+        target: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> _PooledHTTPResponse:
+        key = (host, port)
+        method_upper = (method or 'GET').upper()
+        req_headers = dict(headers)
+        if not any(k.lower() == 'connection' for k in req_headers):
+            req_headers['Connection'] = 'keep-alive'
+        attempt = 0
+        while True:
+            conn, reused = self._acquire(key, timeout)
+            try:
+                conn.request(method_upper, target, body=body, headers=req_headers)
+                resp = conn.getresponse()
+            except TimeoutError:
+                with suppress(Exception):
+                    conn.close()
+                raise
+            except _STALE_KEEPALIVE_ERRORS as exc:
+                with suppress(Exception):
+                    conn.close()
+                if reused and method_upper == 'GET' and attempt == 0:
+                    attempt += 1
+                    continue
+                raise urllib.error.URLError(exc) from exc
+            except (OSError, http.client.HTTPException) as exc:
+                with suppress(Exception):
+                    conn.close()
+                raise urllib.error.URLError(exc) from exc
+
+            status = int(resp.status)
+            if 300 <= status < 400:
+                try:
+                    err_body = resp.read(65536)
+                except Exception:
+                    err_body = b''
+                finally:
+                    with suppress(Exception):
+                        resp.close()
+                    with suppress(Exception):
+                        conn.close()
+                raise urllib.error.HTTPError(
+                    url,
+                    status,
+                    f'unexpected HTTP {status} redirect',
+                    resp.headers,
+                    io.BytesIO(err_body),
+                )
+            if status >= 400:
+                try:
+                    err_body = resp.read(8 * 1024 * 1024 + 1)
+                except Exception:
+                    err_body = b''
+                finally:
+                    reusable_err = not resp.will_close and resp.isclosed() and conn.sock is not None
+                    with suppress(Exception):
+                        resp.close()
+                    if reusable_err:
+                        self._release(key, conn)
+                    else:
+                        with suppress(Exception):
+                            conn.close()
+                raise urllib.error.HTTPError(
+                    url,
+                    status,
+                    resp.reason or f'HTTP {status}',
+                    resp.headers,
+                    io.BytesIO(err_body),
+                )
+            return _PooledHTTPResponse(self, key, conn, resp)
+
+
+_SHARED_LOOPBACK_POOL = LoopbackHTTPConnectionPool()
+atexit.register(_SHARED_LOOPBACK_POOL.close_all)
+
+
+class _PooledLoopbackOpener:
+    """OpenerDirector-compatible wrapper routing loopback HTTP requests through LoopbackHTTPConnectionPool."""
+
+    def __init__(self, pool: LoopbackHTTPConnectionPool | None = None) -> None:
+        self._fallback = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler())
+        self._pool = pool or _SHARED_LOOPBACK_POOL
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fallback, name)
+
+    def open(
+        self,
+        fullurl: Any,
+        data: bytes | None = None,
+        timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+    ) -> Any:
+        if isinstance(fullurl, urllib.request.Request):
+            url = fullurl.full_url
+            method = fullurl.get_method()
+            body = fullurl.data if data is None else data
+            headers = dict(fullurl.header_items())
+        elif isinstance(fullurl, str):
+            url = fullurl
+            method = 'POST' if data is not None else 'GET'
+            body = data
+            headers = {}
+        else:
+            return self._fallback.open(fullurl, data=data, timeout=timeout)
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != 'http' or parsed.hostname not in ('127.0.0.1', 'localhost'):
+            return self._fallback.open(fullurl, data=data, timeout=timeout)
+        port = parsed.port or 80
+        target = parsed.path or '/'
+        if parsed.query:
+            target = f'{target}?{parsed.query}'
+        effective_timeout = 30.0 if timeout is socket._GLOBAL_DEFAULT_TIMEOUT or timeout is None else float(timeout)
+        return self._pool.request(
+            host=parsed.hostname,
+            port=port,
+            method=method,
+            target=target,
+            url=url,
+            headers=headers,
+            body=body,
+            timeout=effective_timeout,
+        )
+
+
 def make_loopback_no_redirect_opener() -> Any:
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler())
+    return _PooledLoopbackOpener(_SHARED_LOOPBACK_POOL)

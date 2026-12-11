@@ -6,17 +6,20 @@ import re
 from contextlib import contextmanager
 from typing import Any
 
+from arcgis_pro_mcp._gp_common import arcpy_execution_lock
+
 _WILD_RE = re.compile('^[\\w\\*\\?.\\\\/-]+$')
 _FEATURE_TYPES = frozenset({'', 'All', 'Point', 'Polyline', 'Polygon', 'Multipoint', 'Annotation', 'Dimension'})
 
 @contextmanager
 def _workspace_ctx(arcpy: Any, workspace: str):
-    old = arcpy.env.workspace
-    arcpy.env.workspace = workspace
-    try:
-        yield
-    finally:
-        arcpy.env.workspace = old
+    with arcpy_execution_lock():
+        old = arcpy.env.workspace
+        arcpy.env.workspace = workspace
+        try:
+            yield
+        finally:
+            arcpy.env.workspace = old
 
 def _sanitize_wildcard(w: str, max_len: int=120) -> str:
     s = w.strip()
@@ -67,15 +70,17 @@ def list_feature_datasets(arcpy: Any, workspace_path: str, wild_card: str='*', m
     return [str(n) for n in names[:cap]]
 
 def list_sde_catalog(arcpy: Any, workspace_path: str, wild_card: str='*', max_items: int=200) -> tuple[list[str], list[str]]:
-    cap = max(1, min(int(max_items), 2000))
+    raw_limit = int(max_items)
+    cap = max(1, min(raw_limit, 2000))
+    fc_cap = max(0, min(raw_limit, 2000))
     wc = _sanitize_wildcard(wild_card)
     with _workspace_ctx(arcpy, workspace_path):
         fcs = [str(n) for n in (arcpy.ListFeatureClasses(wc, None, None) or [])[:cap]]
         seen_fcs = set(fcs)
-        if len(fcs) < max_items:
+        if len(fcs) < fc_cap:
             fds = [str(n) for n in (arcpy.ListDatasets(wc, 'Feature') or [])[:cap]]
             for fd in fds:
-                remaining = max_items - len(fcs)
+                remaining = fc_cap - len(fcs)
                 if remaining <= 0:
                     break
                 nested = arcpy.ListFeatureClasses(wc, None, fd.strip() or None) or []
@@ -86,7 +91,7 @@ def list_sde_catalog(arcpy: Any, workspace_path: str, wild_card: str='*', max_it
                         seen_fcs.add(qualified)
                         fcs.append(qualified)
         tables = [str(n) for n in (arcpy.ListTables(wc) or [])[:cap]]
-    return (fcs[:max_items], tables)
+    return (fcs[:fc_cap], tables)
 
 def list_domains(arcpy: Any, workspace_path: str, wild_card: str='*', max_items: int=200) -> list[dict[str, Any]]:
     cap = max(1, min(int(max_items), 2000))

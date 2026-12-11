@@ -111,14 +111,17 @@ def parse_tool_profile(raw_profile: str | None=None) -> ResolvedToolProfile:
     return ResolvedToolProfile(','.join(normalized), False, frozenset(selected_domains), CORE_PROFILE_TOOLS if include_core else frozenset())
 
 def call_arcpy(mod_name: str, fn_name: str, *args: Any, **kwargs: Any) -> str:
-    return SERVER_PROXY._json_dumps(getattr(getattr(SERVER_PROXY, mod_name), fn_name)(SERVER_PROXY._arcpy(), *args, **kwargs))
+    with SERVER_PROXY.arcpy_execution_lock():
+        return SERVER_PROXY._json_dumps(getattr(getattr(SERVER_PROXY, mod_name), fn_name)(SERVER_PROXY._arcpy(), *args, **kwargs))
 
 def call_gp_out(mod_name: str, fn_name: str, out_key: str, out_val: str, *args: Any, **kwargs: Any) -> str:
-    getattr(getattr(SERVER_PROXY, mod_name), fn_name)(SERVER_PROXY._arcpy(), *args, **kwargs)
+    with SERVER_PROXY.arcpy_execution_lock():
+        getattr(getattr(SERVER_PROXY, mod_name), fn_name)(SERVER_PROXY._arcpy(), *args, **kwargs)
     return SERVER_PROXY._json_dumps({'ok': True, out_key: SERVER_PROXY.normalize_path(out_val)})
 
 def call_gp_msgs(mod_name: str, fn_name: str, out_key: str | None, out_val: str | None, *args: Any, **kwargs: Any) -> str:
-    msgs = getattr(getattr(SERVER_PROXY, mod_name), fn_name)(SERVER_PROXY._arcpy(), *args, **kwargs)
+    with SERVER_PROXY.arcpy_execution_lock():
+        msgs = getattr(getattr(SERVER_PROXY, mod_name), fn_name)(SERVER_PROXY._arcpy(), *args, **kwargs)
     payload: dict[str, Any] = {'ok': True}
     if out_key is not None and out_val is not None:
         payload[out_key] = SERVER_PROXY.normalize_path(out_val)

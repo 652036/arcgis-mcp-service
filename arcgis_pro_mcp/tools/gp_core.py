@@ -258,20 +258,29 @@ def arcgis_pro_gp_run_tool(tool_name: str, parameters: dict[str, Any] | None=Non
     msgs = _srv.gp_generic.run_tool(arcpy, tool_name, parameters)
     return _srv._json_dumps({'ok': True, 'tool_name': tool_name, 'messages': msgs})
 @tool(name='arcgis_pro_gp_get_messages')
-def arcgis_pro_gp_get_messages() -> str:
+def arcgis_pro_gp_get_messages(max_items: int=200) -> str:
+    cap = max(1, min(int(max_items), 2000))
     arcpy = _srv._arcpy()
-    msgs = _srv.gp_generic.get_messages(arcpy)
-    return _srv._json_dumps({'messages': msgs})
+    all_msgs = _srv.gp_generic.get_messages(arcpy)
+    total_count = len(all_msgs)
+    msgs = all_msgs[:cap]
+    return _srv._json_dumps({'messages': msgs, 'count': len(msgs), 'total_count': total_count, 'truncated': total_count > len(msgs)})
 @tool(name='arcgis_pro_gp_list_toolboxes')
-def arcgis_pro_gp_list_toolboxes() -> str:
+def arcgis_pro_gp_list_toolboxes(max_items: int=200) -> str:
+    cap = max(1, min(int(max_items), 2000))
     arcpy = _srv._arcpy()
-    toolboxes = _srv.gp_generic.list_toolboxes(arcpy)
-    return _srv._json_dumps({'toolboxes': toolboxes, 'count': len(toolboxes)})
+    all_toolboxes = _srv.gp_generic.list_toolboxes(arcpy)
+    total_count = len(all_toolboxes)
+    toolboxes = all_toolboxes[:cap]
+    return _srv._json_dumps({'toolboxes': toolboxes, 'count': len(toolboxes), 'total_count': total_count, 'truncated': total_count > len(toolboxes)})
 @tool(name='arcgis_pro_gp_list_tools_in_toolbox')
-def arcgis_pro_gp_list_tools_in_toolbox(toolbox: str) -> str:
+def arcgis_pro_gp_list_tools_in_toolbox(toolbox: str, max_items: int=200) -> str:
+    cap = max(1, min(int(max_items), 2000))
     arcpy = _srv._arcpy()
-    tools = _srv.gp_generic.list_tools_in_toolbox(arcpy, toolbox)
-    return _srv._json_dumps({'toolbox': toolbox, 'tools': tools, 'count': len(tools)})
+    all_tools = _srv.gp_generic.list_tools_in_toolbox(arcpy, toolbox)
+    total_count = len(all_tools)
+    tools = all_tools[:cap]
+    return _srv._json_dumps({'toolbox': toolbox, 'tools': tools, 'count': len(tools), 'total_count': total_count, 'truncated': total_count > len(tools)})
 @tool(name='arcgis_pro_gp_table_to_table')
 def arcgis_pro_gp_table_to_table(in_rows: str, out_path: str, out_name: str) -> str:
     arcpy = _srv._arcpy()

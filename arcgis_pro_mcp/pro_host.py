@@ -510,6 +510,7 @@ def _run_host_main() -> None:
                 return ('admitted', candidate, '')
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
         timeout = SOCKET_IO_TIMEOUT
 
         def log_message(self, fmt: str, *args: object) -> None:

@@ -383,27 +383,39 @@ def run_tool(arcpy: Any, tool_name: str, parameters: dict[str, Any] | None=None)
             msgs.append(redact_text(result))
     return '\n'.join(msgs) if msgs else 'OK'
 
-def get_messages(arcpy: Any) -> list[str]:
+def _clamp_list_cap(max_items: int | None) -> int | None:
+    if max_items is None:
+        return None
+    return max(1, min(int(max_items), 2000))
+
+
+def get_messages(arcpy: Any, max_items: int | None=None) -> list[str]:
+    cap = _clamp_list_cap(max_items)
     msgs: list[str] = []
     try:
-        count = arcpy.GetMessageCount()
-        for i in range(count):
+        count = int(arcpy.GetMessageCount())
+        limit = count if cap is None else min(count, cap)
+        for i in range(limit):
             msgs.append(redact_text(arcpy.GetMessage(i)))
     except Exception as ex:
         msgs.append(f'获取消息失败: {redact_text(ex)}')
     return msgs
 
-def list_toolboxes(arcpy: Any) -> list[str]:
+def list_toolboxes(arcpy: Any, max_items: int | None=None) -> list[str]:
+    cap = _clamp_list_cap(max_items)
     try:
-        return [str(t) for t in arcpy.ListToolboxes() or []]
+        items = [str(t) for t in arcpy.ListToolboxes() or []]
+        return items if cap is None else items[:cap]
     except Exception as ex:
         raise RuntimeError(f'列出工具箱失败: {redact_text(ex)}') from ex
 
-def list_tools_in_toolbox(arcpy: Any, toolbox: str) -> list[str]:
+def list_tools_in_toolbox(arcpy: Any, toolbox: str, max_items: int | None=None) -> list[str]:
     tb = toolbox.strip()
     if not tb:
         raise RuntimeError('toolbox 不能为空')
+    cap = _clamp_list_cap(max_items)
     try:
-        return [str(t) for t in arcpy.ListTools(f'*_{tb}') or []]
+        items = [str(t) for t in arcpy.ListTools(f'*_{tb}') or []]
+        return items if cap is None else items[:cap]
     except Exception as ex:
         raise RuntimeError(f'列出工具失败: {redact_text(ex)}') from ex

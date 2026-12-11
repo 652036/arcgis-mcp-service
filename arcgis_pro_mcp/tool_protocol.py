@@ -8,12 +8,21 @@ import types
 import typing
 from contextlib import suppress
 from contextvars import ContextVar
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from typing import Any
 
-from mcp.types import ToolAnnotations
+import anyio
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
+from arcgis_pro_mcp._tool_catalog import (
+    TOOL_DESCRIPTIONS,
+    describe_parameter,
+)
 from arcgis_pro_mcp.redaction import redact_text_values, safe_error
+
+_LARGE_RESULT_TEXT_BYTES = 16 * 1024
+_TOOL_INFO_DEFAULT_LIMIT = 50
+_TOOL_INFO_MAX_LIMIT = 200
 
 _IN_STRUCTURED_TOOL: ContextVar[bool] = ContextVar('arcgis_pro_in_structured_tool', default=False)
 _SHARED_OUTPUT_MODEL: Any = None
@@ -154,6 +163,47 @@ def _coerce_structured_result(value: Any) -> dict[str, Any]:
         return redacted if isinstance(redacted, dict) else {'ok': True, 'result': redacted}
     return {'ok': True} if value is None else {'ok': True, 'result': redact_text_values(value)}
 
+def _is_structured_error_payload(payload: Any) -> bool:
+    return isinstance(payload, dict) and (payload.get('ok') is False or 'error' in payload)
+
+
+def _compact_summary_text(payload: dict[str, Any], payload_bytes: int) -> str:
+    summary: dict[str, Any] = {
+        'ok': payload.get('ok', True),
+        'summary': 'Structured payload exceeds 16 KB text threshold; full data is in structuredContent.',
+        'payload_bytes': payload_bytes,
+    }
+    for key in (
+        'status',
+        'reason',
+        'error',
+        'aprx_path',
+        'tool_count',
+        'total_count',
+        'count',
+        'offset',
+        'limit',
+        'has_more',
+        'registered_tool_count',
+        'compact',
+    ):
+        if key in payload and isinstance(payload[key], (str, int, float, bool, type(None))):
+            summary[key] = payload[key]
+    summary['keys'] = list(payload.keys())[:24]
+    return json.dumps(summary, ensure_ascii=False, separators=(',', ':'), default=str)
+
+
+def _error_call_tool_result(payload: dict[str, Any]) -> CallToolResult:
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), default=str)
+    byte_len = len(serialized.encode('utf-8'))
+    text = serialized if byte_len <= _LARGE_RESULT_TEXT_BYTES else _compact_summary_text(payload, byte_len)
+    return CallToolResult(
+        content=[TextContent(type='text', text=text)],
+        structuredContent=payload,
+        isError=True,
+    )
+
+
 def _structured_callable(fn: Any) -> Any:
     if getattr(fn, '__arcgis_structured_output__', False):
         return fn
@@ -163,10 +213,13 @@ def _structured_callable(fn: Any) -> Any:
     if inspect.iscoroutinefunction(fn):
 
         @wraps(fn)
-        async def async_wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
             token = _IN_STRUCTURED_TOOL.set(True)
             try:
-                return _coerce_structured_result(await fn(*args, **kwargs))
+                coerced = _coerce_structured_result(await fn(*args, **kwargs))
+                if _is_structured_error_payload(coerced):
+                    return _error_call_tool_result(coerced)
+                return coerced
             except Exception as exc:
                 raise RuntimeError(safe_error(exc, 2000)) from exc
             finally:
@@ -175,10 +228,13 @@ def _structured_callable(fn: Any) -> Any:
     else:
 
         @wraps(fn)
-        def sync_wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
             token = _IN_STRUCTURED_TOOL.set(True)
             try:
-                return _coerce_structured_result(fn(*args, **kwargs))
+                coerced = _coerce_structured_result(fn(*args, **kwargs))
+                if _is_structured_error_payload(coerced):
+                    return _error_call_tool_result(coerced)
+                return coerced
             except Exception as exc:
                 raise RuntimeError(safe_error(exc, 2000)) from exc
             finally:
@@ -193,7 +249,38 @@ def _structured_callable(fn: Any) -> Any:
         fn.__arcgis_structured_wrapper__ = wrapper
     return wrapper
 _PRIMITIVE_SCHEMAS: dict[Any, dict[str, Any]] = {str: {'type': 'string'}, int: {'type': 'integer'}, float: {'type': 'number'}, bool: {'type': 'boolean'}}
-_STR_ANNOTATION_SCHEMAS: dict[str, dict[str, Any]] = {'str': {'type': 'string'}, 'int': {'type': 'integer'}, 'float': {'type': 'number'}, 'bool': {'type': 'boolean'}, 'Any': {}, 'str | None': {'anyOf': [{'type': 'string'}, {'type': 'null'}]}, 'int | None': {'anyOf': [{'type': 'integer'}, {'type': 'null'}]}, 'float | None': {'anyOf': [{'type': 'number'}, {'type': 'null'}]}, 'bool | None': {'anyOf': [{'type': 'boolean'}, {'type': 'null'}]}, 'list[str]': {'items': {'type': 'string'}, 'type': 'array'}, 'list[str] | None': {'anyOf': [{'items': {'type': 'string'}, 'type': 'array'}, {'type': 'null'}]}, 'list[int]': {'items': {'type': 'integer'}, 'type': 'array'}, 'list[int] | None': {'anyOf': [{'items': {'type': 'integer'}, 'type': 'array'}, {'type': 'null'}]}, 'list[float]': {'items': {'type': 'number'}, 'type': 'array'}, 'list[float] | None': {'anyOf': [{'items': {'type': 'number'}, 'type': 'array'}, {'type': 'null'}]}, 'list[Any]': {'items': {}, 'type': 'array'}, 'dict[str, Any]': {'additionalProperties': True, 'type': 'object'}, 'dict[str, Any] | None': {'anyOf': [{'additionalProperties': True, 'type': 'object'}, {'type': 'null'}]}, 'dict[str, str] | None': {'anyOf': [{'additionalProperties': {'type': 'string'}, 'type': 'object'}, {'type': 'null'}]}, 'list[dict[str, Any]]': {'items': {'additionalProperties': True, 'type': 'object'}, 'type': 'array'}, 'list[dict[str, Any]] | None': {'anyOf': [{'items': {'additionalProperties': True, 'type': 'object'}, 'type': 'array'}, {'type': 'null'}]}}
+_STR_ANNOTATION_SCHEMAS: dict[str, dict[str, Any]] = {
+    'str': {'type': 'string'},
+    'int': {'type': 'integer'},
+    'float': {'type': 'number'},
+    'bool': {'type': 'boolean'},
+    'Any': {},
+    'str | None': {'anyOf': [{'type': 'string'}, {'type': 'null'}]},
+    'int | None': {'anyOf': [{'type': 'integer'}, {'type': 'null'}]},
+    'float | None': {'anyOf': [{'type': 'number'}, {'type': 'null'}]},
+    'bool | None': {'anyOf': [{'type': 'boolean'}, {'type': 'null'}]},
+    'int | float': {'anyOf': [{'type': 'integer'}, {'type': 'number'}]},
+    'int | float | None': {'anyOf': [{'type': 'integer'}, {'type': 'number'}, {'type': 'null'}]},
+    'int | str': {'anyOf': [{'type': 'integer'}, {'type': 'string'}]},
+    'float | str | None': {'anyOf': [{'type': 'number'}, {'type': 'string'}, {'type': 'null'}]},
+    'str | int | float': {'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'number'}]},
+    'str | int | float | None': {'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'number'}, {'type': 'null'}]},
+    'str | float | int | None': {'anyOf': [{'type': 'string'}, {'type': 'number'}, {'type': 'integer'}, {'type': 'null'}]},
+    'list[str]': {'items': {'type': 'string'}, 'type': 'array'},
+    'list[str] | None': {'anyOf': [{'items': {'type': 'string'}, 'type': 'array'}, {'type': 'null'}]},
+    'list[int]': {'items': {'type': 'integer'}, 'type': 'array'},
+    'list[int] | None': {'anyOf': [{'items': {'type': 'integer'}, 'type': 'array'}, {'type': 'null'}]},
+    'list[float]': {'items': {'type': 'number'}, 'type': 'array'},
+    'list[float] | None': {'anyOf': [{'items': {'type': 'number'}, 'type': 'array'}, {'type': 'null'}]},
+    'list[str | int | float]': {'items': {'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'number'}]}, 'type': 'array'},
+    'list[str | int | float] | None': {'anyOf': [{'items': {'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'number'}]}, 'type': 'array'}, {'type': 'null'}]},
+    'list[Any]': {'items': {}, 'type': 'array'},
+    'dict[str, Any]': {'additionalProperties': True, 'type': 'object'},
+    'dict[str, Any] | None': {'anyOf': [{'additionalProperties': True, 'type': 'object'}, {'type': 'null'}]},
+    'dict[str, str] | None': {'anyOf': [{'additionalProperties': {'type': 'string'}, 'type': 'object'}, {'type': 'null'}]},
+    'list[dict[str, Any]]': {'items': {'additionalProperties': True, 'type': 'object'}, 'type': 'array'},
+    'list[dict[str, Any]] | None': {'anyOf': [{'items': {'additionalProperties': True, 'type': 'object'}, 'type': 'array'}, {'type': 'null'}]},
+}
 
 def _type_to_json_schema(tp: Any) -> dict[str, Any]:
     if tp is Any or tp is inspect._empty:
@@ -226,11 +313,12 @@ def _type_to_json_schema(tp: Any) -> dict[str, Any]:
         return {'additionalProperties': True, 'type': 'object'}
     raise TypeError(f'Unsupported fast schema annotation: {tp!r}')
 
-def _fast_parameters_schema(fn: Any) -> dict[str, Any] | None:
+def _fast_parameters_schema(fn: Any, *, tool_name: str = '') -> dict[str, Any] | None:
     raw = getattr(fn, '__arcgis_raw_fn__', fn)
     code = getattr(raw, '__code__', None)
     if code is None or code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS):
         return None
+    resolved_tool_name = tool_name or getattr(raw, '__name__', '')
     nargs = code.co_argcount + code.co_kwonlyargcount
     varnames = code.co_varnames[:nargs]
     pos_count = code.co_argcount
@@ -269,11 +357,57 @@ def _fast_parameters_schema(fn: Any) -> dict[str, Any] | None:
         else:
             required.append(param_name)
         schema['title'] = param_name.replace('_', ' ').title()
+        if not (isinstance(schema.get('description'), str) and schema['description'].strip()):
+            schema['description'] = describe_parameter(resolved_tool_name, param_name)
         props[param_name] = schema
-    out: dict[str, Any] = {'properties': props, 'title': f'{raw.__name__}Arguments', 'type': 'object'}
+    out: dict[str, Any] = {
+        'additionalProperties': False,
+        'properties': props,
+        'title': f'{raw.__name__}Arguments',
+        'type': 'object',
+    }
     if required:
         out['required'] = required
     return out
+
+
+def _documented_output_schema(raw_name: str) -> dict[str, Any]:
+    return {
+        'type': 'object',
+        'title': f'{raw_name}DictOutput',
+        'description': 'Structured JSON response from ArcGIS Pro MCP tool.',
+        'properties': {
+            'ok': {'type': 'boolean', 'description': 'Operation success flag.'},
+            'status': {'type': 'string', 'description': 'Execution status.'},
+            'reason': {'type': 'string', 'description': 'Diagnostic detail.'},
+            'messages': {'type': 'array', 'items': {'type': 'string'}, 'description': 'GP messages.'},
+        },
+        'additionalProperties': True,
+    }
+
+
+def _fn_accepts_var_kwargs(fn: Any) -> bool:
+    raw = getattr(fn, '__arcgis_raw_fn__', fn)
+    try:
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in inspect.signature(raw).parameters.values())
+    except (TypeError, ValueError):
+        return False
+
+
+def _forbid_extra_arg_model(arg_model: Any, fn: Any) -> Any:
+    if arg_model is None or _fn_accepts_var_kwargs(fn):
+        return arg_model
+    try:
+        from pydantic import ConfigDict
+
+        class _StrictArgModel(arg_model):  # type: ignore[valid-type, misc]
+            model_config = ConfigDict(extra='forbid', arbitrary_types_allowed=True)
+
+        _StrictArgModel.__name__ = getattr(arg_model, '__name__', 'StrictArgModel')
+        return _StrictArgModel
+    except Exception:
+        return arg_model
+
 
 def _shared_output_model() -> Any:
     global _SHARED_OUTPUT_MODEL
@@ -282,19 +416,102 @@ def _shared_output_model() -> Any:
         _SHARED_OUTPUT_MODEL = RootModel[dict[str, Any]]
     return _SHARED_OUTPUT_MODEL
 
+
+async def _call_with_strict_validation_and_offload(
+    real_metadata: Any,
+    fn: Any,
+    fn_is_async: bool,
+    arguments_to_validate: dict[str, Any],
+    arguments_to_pass_directly: dict[str, Any] | None,
+) -> Any:
+    if isinstance(arguments_to_validate, dict) and not _fn_accepts_var_kwargs(fn):
+        model_fields = getattr(real_metadata.arg_model, 'model_fields', {})
+        unknown = sorted(set(arguments_to_validate) - set(model_fields))
+        if unknown:
+            raise ValueError(f'Unknown argument(s): {", ".join(unknown)}')
+    arguments_pre_parsed = real_metadata.pre_parse_json(arguments_to_validate)
+    arguments_parsed_model = real_metadata.arg_model.model_validate(arguments_pre_parsed)
+    arguments_parsed_dict = arguments_parsed_model.model_dump_one_level()
+    arguments_parsed_dict |= arguments_to_pass_directly or {}
+    if fn_is_async:
+        return await fn(**arguments_parsed_dict)
+    return await anyio.to_thread.run_sync(partial(fn, **arguments_parsed_dict))
+
+
+def _convert_structured_result(real_metadata: Any, result: Any) -> Any:
+    if isinstance(result, CallToolResult):
+        if real_metadata.output_schema is not None and result.structuredContent is not None:
+            assert real_metadata.output_model is not None
+            real_metadata.output_model.model_validate(result.structuredContent)
+        return result
+    if isinstance(result, dict):
+        if _is_structured_error_payload(result):
+            validated = real_metadata.output_model.model_validate(result).model_dump(mode='json', by_alias=True)
+            return _error_call_tool_result(validated)
+        serialized = json.dumps(result, ensure_ascii=False, separators=(',', ':'), default=str)
+        byte_len = len(serialized.encode('utf-8'))
+        if byte_len > _LARGE_RESULT_TEXT_BYTES:
+            validated = real_metadata.output_model.model_validate(result).model_dump(mode='json', by_alias=True)
+            return CallToolResult(
+                content=[TextContent(type='text', text=_compact_summary_text(validated, byte_len))],
+                structuredContent=validated,
+                isError=False,
+            )
+    return real_metadata.convert_result(result)
+
+
+class _RuntimeFuncMetadataAdapter:
+    __slots__ = ('_real', '_fn', 'output_schema', 'wrap_output')
+
+    def __init__(self, real: Any, fn: Any, raw_name: str) -> None:
+        self._fn = fn
+        self.output_schema = _documented_output_schema(raw_name)
+        self.wrap_output = False
+        real.arg_model = _forbid_extra_arg_model(getattr(real, 'arg_model', None), fn)
+        real.output_schema = self.output_schema
+        real.output_model = _shared_output_model()
+        self._real = real
+
+    @property
+    def arg_model(self) -> Any:
+        return self._real.arg_model
+
+    @property
+    def output_model(self) -> Any:
+        return self._real.output_model
+
+    def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
+        return self._real.pre_parse_json(data)
+
+    async def call_fn_with_arg_validation(
+        self,
+        fn: Any,
+        fn_is_async: bool,
+        arguments_to_validate: dict[str, Any],
+        arguments_to_pass_directly: dict[str, Any] | None,
+    ) -> Any:
+        return await _call_with_strict_validation_and_offload(
+            self._real, fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly
+        )
+
+    def convert_result(self, result: Any) -> Any:
+        return _convert_structured_result(self._real, result)
+
+
 class _LazyFuncMetadata:
     __slots__ = ('_fn', '_real', 'output_schema', 'wrap_output')
 
     def __init__(self, fn: Any, raw_name: str) -> None:
         self._fn = fn
         self._real: Any = None
-        self.output_schema = {'additionalProperties': True, 'title': f'{raw_name}DictOutput', 'type': 'object'}
+        self.output_schema = _documented_output_schema(raw_name)
         self.wrap_output = False
 
     def _ensure_real(self) -> Any:
         if self._real is None:
             from mcp.server.fastmcp.utilities.func_metadata import func_metadata
             real = func_metadata(self._fn, skip_names=[], structured_output=False)
+            real.arg_model = _forbid_extra_arg_model(real.arg_model, self._fn)
             real.output_schema = self.output_schema
             real.output_model = _shared_output_model()
             self._real = real
@@ -308,16 +525,21 @@ class _LazyFuncMetadata:
     def output_model(self) -> Any:
         return _shared_output_model()
 
+    def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
+        return self._ensure_real().pre_parse_json(data)
+
     async def call_fn_with_arg_validation(self, fn: Any, fn_is_async: bool, arguments_to_validate: dict[str, Any], arguments_to_pass_directly: dict[str, Any] | None) -> Any:
-        return await self._ensure_real().call_fn_with_arg_validation(fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly)
+        return await _call_with_strict_validation_and_offload(
+            self._ensure_real(), fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly
+        )
 
     def convert_result(self, result: Any) -> Any:
-        return self._ensure_real().convert_result(result)
+        return _convert_structured_result(self._ensure_real(), result)
 
 @lru_cache(maxsize=1024)
 def _cached_tool_metadata(name: str, title: str | None, description: str | None) -> tuple[str, str, ToolAnnotations, dict[str, Any]]:
     ro, dest, idem, ow, req_cur, req_sdk, gates, _ = _tool_policy_cached(name)
-    resolved_description = (description or '').strip() or generated_description(name)
+    resolved_description = (description or '').strip() or TOOL_DESCRIPTIONS.get(name, '').strip() or generated_description(name)
     resolved_title = title or name.removeprefix('arcgis_pro_').replace('_', ' ').title()
     resolved_annotations = ToolAnnotations.model_construct(_fields_set={'title', 'readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint'}, title=resolved_title, readOnlyHint=ro, destructiveHint=dest, idempotentHint=idem, openWorldHint=ow)
     arcgis_meta = {'requiresCurrent': req_cur, 'requiresSdkBridge': req_sdk, 'gates': list(gates)}
@@ -339,6 +561,29 @@ def _is_tool_finalized(tool: Any) -> bool:
         return False
     return getattr(tool, 'annotations', None) is not None and bool((getattr(tool, 'title', None) or '').strip()) and bool((getattr(tool, 'description', None) or '').strip())
 
+def _harden_registered_tool(tool_obj: Any, tool_name: str, wrapper: Any) -> None:
+    raw = getattr(wrapper, '__arcgis_raw_fn__', wrapper)
+    params = getattr(tool_obj, 'parameters', None)
+    if isinstance(params, dict):
+        if not _fn_accepts_var_kwargs(wrapper):
+            params['additionalProperties'] = False
+        props = params.get('properties')
+        if isinstance(props, dict):
+            for param_name, schema in props.items():
+                if isinstance(schema, dict) and not (isinstance(schema.get('description'), str) and schema['description'].strip()):
+                    schema['description'] = describe_parameter(tool_name, param_name)
+    fn_metadata = getattr(tool_obj, 'fn_metadata', None)
+    if fn_metadata is not None and not isinstance(fn_metadata, (_LazyFuncMetadata, _RuntimeFuncMetadataAdapter)):
+        adapter = _RuntimeFuncMetadataAdapter(fn_metadata, wrapper, getattr(raw, '__name__', tool_name))
+        try:
+            tool_obj.fn_metadata = adapter
+        except Exception:
+            object.__setattr__(tool_obj, 'fn_metadata', adapter)
+    elif fn_metadata is None and hasattr(tool_obj, 'output_schema'):
+        with suppress(Exception):
+            tool_obj.output_schema = _documented_output_schema(getattr(raw, '__name__', tool_name))
+
+
 def _try_fast_register(mcp: Any, wrapper: Any, *, tool_name: str, title: str, description: str, annotations: ToolAnnotations, icons: Any, meta: dict[str, Any]) -> bool:
     if _FAST_MCP_TOOL is None:
         return False
@@ -349,7 +594,7 @@ def _try_fast_register(mcp: Any, wrapper: Any, *, tool_name: str, title: str, de
     raw = getattr(wrapper, '__arcgis_raw_fn__', wrapper)
     params = getattr(raw, '__arcgis_fast_schema__', None)
     if params is None:
-        params = _fast_parameters_schema(wrapper)
+        params = _fast_parameters_schema(wrapper, tool_name=tool_name)
         if params is None:
             return False
         with suppress(AttributeError, TypeError):
@@ -369,33 +614,99 @@ def register_structured_tool(mcp: Any, fn: Any, *, name: str | None=None, title:
         return fn
     if hasattr(mcp, 'add_tool'):
         mcp.add_tool(wrapper, name=tool_name, title=resolved_title, description=resolved_description, annotations=resolved_annotations, icons=icons, meta=resolved_meta, structured_output=True)
+        manager = getattr(mcp, '_tool_manager', None)
+        if manager is not None and hasattr(manager, 'get_tool'):
+            registered = manager.get_tool(tool_name)
+            if registered is not None:
+                _harden_registered_tool(registered, tool_name, wrapper)
     else:
         mcp.tool(name=tool_name, title=resolved_title, description=resolved_description, annotations=resolved_annotations, icons=icons, meta=resolved_meta, structured_output=True)(wrapper)
         manager = getattr(mcp, '_tool_manager', None)
         if manager is not None and hasattr(manager, 'get_tool'):
             registered = manager.get_tool(tool_name)
             if registered is not None and (not _is_tool_finalized(registered)):
-                manager._tools[tool_name] = type(registered).from_function(wrapper, name=tool_name, title=resolved_title, description=resolved_description, annotations=resolved_annotations, icons=icons, meta=resolved_meta, structured_output=True)
+                registered = type(registered).from_function(wrapper, name=tool_name, title=resolved_title, description=resolved_description, annotations=resolved_annotations, icons=icons, meta=resolved_meta, structured_output=True)
+                manager._tools[tool_name] = registered
+            if registered is not None:
+                _harden_registered_tool(registered, tool_name, wrapper)
     return fn
 
 def finalize_tool_registry(mcp: Any) -> None:
     manager = mcp._tool_manager
     for old in list(manager.list_tools()):
         if _is_tool_finalized(old):
+            _harden_registered_tool(old, old.name, old.fn)
             continue
         name = old.name
         title, description, annotations, meta = _build_tool_metadata(name, title=old.title, description=old.description, meta=old.meta)
         wrapper = _structured_callable(old.fn)
-        manager._tools[name] = type(old).from_function(wrapper, name=name, title=title, description=description, annotations=annotations, icons=old.icons, meta=meta, structured_output=True)
+        rebuilt = type(old).from_function(wrapper, name=name, title=title, description=description, annotations=annotations, icons=old.icons, meta=meta, structured_output=True)
+        _harden_registered_tool(rebuilt, name, wrapper)
+        manager._tools[name] = rebuilt
 
-def registered_tool_info(mcp: Any, name: str='') -> dict[str, Any]:
+def registered_tool_info(
+    mcp: Any,
+    name: str = '',
+    *,
+    offset: int = 0,
+    limit: int = _TOOL_INFO_DEFAULT_LIMIT,
+    name_prefix: str = '',
+    include_schemas: bool | None = None,
+) -> dict[str, Any]:
     manager = mcp._tool_manager
-    if name:
-        tool = manager.get_tool(name)
+    cleaned_name = (name or '').strip()
+    if cleaned_name:
+        tool = manager.get_tool(cleaned_name)
         if tool is None:
-            raise RuntimeError(f'未知工具：{name}')
-        tools = [tool]
-    else:
-        tools = list(manager.list_tools())
-    items = [{'name': tool.name, 'title': tool.title, 'description': tool.description, 'input_schema': tool.parameters, 'output_schema': tool.output_schema, 'policy': tool_policy(tool.name)} for tool in tools]
-    return {'ok': True, 'tool_count': len(items), 'tools': items}
+            raise RuntimeError(f'未知工具：{cleaned_name}')
+        want_schemas = True if include_schemas is None else bool(include_schemas)
+        item: dict[str, Any] = {
+            'name': tool.name,
+            'title': tool.title,
+            'description': tool.description,
+            'policy': tool_policy(tool.name),
+        }
+        if want_schemas:
+            item['input_schema'] = tool.parameters
+            item['output_schema'] = tool.output_schema
+        return {
+            'ok': True,
+            'tool_count': 1,
+            'total_count': 1,
+            'offset': 0,
+            'limit': 1,
+            'has_more': False,
+            'include_schemas': want_schemas,
+            'tools': [item],
+        }
+    prefix = (name_prefix or '').strip()
+    all_tools = list(manager.list_tools())
+    if prefix:
+        all_tools = [t for t in all_tools if t.name.startswith(prefix)]
+    total_count = len(all_tools)
+    clamped_offset = max(0, int(offset))
+    clamped_limit = max(1, min(int(limit), _TOOL_INFO_MAX_LIMIT))
+    want_schemas = False if include_schemas is None else bool(include_schemas)
+    page = all_tools[clamped_offset : clamped_offset + clamped_limit]
+    items: list[dict[str, Any]] = []
+    for tool in page:
+        entry: dict[str, Any] = {
+            'name': tool.name,
+            'title': tool.title,
+            'description': tool.description,
+            'policy': tool_policy(tool.name),
+        }
+        if want_schemas:
+            entry['input_schema'] = tool.parameters
+            entry['output_schema'] = tool.output_schema
+        items.append(entry)
+    return {
+        'ok': True,
+        'tool_count': len(items),
+        'total_count': total_count,
+        'offset': clamped_offset,
+        'limit': clamped_limit,
+        'has_more': (clamped_offset + len(items)) < total_count,
+        'include_schemas': want_schemas,
+        'tools': items,
+    }

@@ -1,7 +1,6 @@
 """Layouts, map series, reports, symbology, labeling, charts, and portal publishing tools."""
 from __future__ import annotations
 
-import json
 import math
 import os
 from typing import Annotated, Any
@@ -53,30 +52,42 @@ def _validate_layout_page(page_width: Any, page_height: Any, page_units: str) ->
     if not (math.isfinite(usable_w) and math.isfinite(usable_h) and (usable_w > 0.0) and (usable_h > 0.0)):
         raise RuntimeError(f'页面尺寸 {width}×{height} {units} 扣除边距后可绘制宽高必须均大于 0')
     return (width, height, units, margin)
+def _clamp_list_items(max_items: int) -> int:
+    return max(1, min(int(max_items), 2000))
+
+
 @tool(name='arcgis_pro_list_layouts')
-def arcgis_pro_list_layouts(aprx_path: str) -> str:
+def arcgis_pro_list_layouts(aprx_path: str, max_items: int=200) -> str:
+    cap = _clamp_list_items(max_items)
     _, project, path = _srv._open_project(aprx_path)
-    layouts = list(project.listLayouts())
+    all_layouts = list(project.listLayouts())
+    total_count = len(all_layouts)
+    layouts = all_layouts[:cap]
     names = [lyt.name for lyt in layouts]
     items = [{'name': lyt.name, 'uri': _srv._object_uri(lyt)} for lyt in layouts]
-    return json.dumps({'aprx_path': path, 'layouts': names, 'layout_items': items}, ensure_ascii=False, indent=2)
+    return _srv._json_dumps({'aprx_path': path, 'layouts': names, 'layout_items': items, 'total_count': total_count, 'truncated': total_count > len(layouts)})
 @tool(name='arcgis_pro_list_reports')
-def arcgis_pro_list_reports(aprx_path: str) -> str:
+def arcgis_pro_list_reports(aprx_path: str, max_items: int=200) -> str:
+    cap = _clamp_list_items(max_items)
     _, project, path = _srv._open_project(aprx_path)
     if not hasattr(project, 'listReports'):
-        return json.dumps({'aprx_path': path, 'reports': [], 'note': '当前 arcpy.mp.ArcGISProject 无 listReports，可能为较旧 Pro 版本。'}, ensure_ascii=False, indent=2)
-    names = [r.name for r in project.listReports()]
-    return json.dumps({'aprx_path': path, 'reports': names}, ensure_ascii=False, indent=2)
+        return _srv._json_dumps({'aprx_path': path, 'reports': [], 'total_count': 0, 'truncated': False, 'note': '当前 arcpy.mp.ArcGISProject 无 listReports，可能为较旧 Pro 版本。'})
+    all_reports = list(project.listReports())
+    total_count = len(all_reports)
+    names = [r.name for r in all_reports[:cap]]
+    return _srv._json_dumps({'aprx_path': path, 'reports': names, 'total_count': total_count, 'truncated': total_count > len(names)})
 @tool(name='arcgis_pro_list_layout_elements')
-def arcgis_pro_list_layout_elements(aprx_path: str, layout_name: str, element_type: str='') -> str:
+def arcgis_pro_list_layout_elements(aprx_path: str, layout_name: str, element_type: str='', max_items: int=200) -> str:
+    cap = _clamp_list_items(max_items)
     _, project, path, layout = open_layout(aprx_path, layout_name)
     et = element_type.strip() or None
-    elements = layout.listElements(et) if et else layout.listElements()
+    all_elements = list(layout.listElements(et) if et else layout.listElements())
+    total_count = len(all_elements)
     rows: list[dict[str, Any]] = []
-    for elm in elements:
+    for elm in all_elements[:cap]:
         row: dict[str, Any] = {'type': getattr(elm, 'type', type(elm).__name__), 'name': getattr(elm, 'name', '')}
         rows.append(row)
-    return json.dumps({'aprx_path': path, 'layout_name': layout_name, 'element_type_filter': et or '(all)', 'elements': rows}, ensure_ascii=False, indent=2)
+    return _srv._json_dumps({'aprx_path': path, 'layout_name': layout_name, 'element_type_filter': et or '(all)', 'elements': rows, 'total_count': total_count, 'truncated': total_count > len(rows)})
 @tool(name='arcgis_pro_mapframe_extent')
 def arcgis_pro_mapframe_extent(aprx_path: str, layout_name: str, mapframe_name: str) -> str:
     _, project, path, layout = open_layout(aprx_path, layout_name)
@@ -105,7 +116,7 @@ def arcgis_pro_mapframe_extent(aprx_path: str, layout_name: str, mapframe_name: 
             out['extent_error'] = '当前 MapFrame/Camera 不支持 getExtent'
     except Exception as ex:
         out['extent_error'] = _srv._safe_error(ex, 500)
-    return json.dumps(out, ensure_ascii=False, indent=2)
+    return _srv._json_dumps(out)
 @tool(name='arcgis_pro_export_layout_pdf')
 def arcgis_pro_export_layout_pdf(aprx_path: str, layout_name: str, output_pdf_path: str, resolution_dpi: int=300) -> str:
     _, project, path, layout = open_layout(aprx_path, layout_name, write=True)

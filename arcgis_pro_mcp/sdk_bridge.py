@@ -6,6 +6,7 @@ uses that reference for event, job, and native edit commands.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import os
@@ -45,7 +46,32 @@ _PROBE_MAX_WORKERS = 8
 _WINDOWS_EPOCH_OFFSET_SECONDS = 11644473600.0
 _PID_REUSE_CLOCK_SKEW_SECONDS = 60.0
 _SESSIONS_LOCK = threading.RLock()
+_PROBE_EXECUTOR_LOCK = threading.Lock()
+_PROBE_EXECUTOR: ThreadPoolExecutor | None = None
 _DIRECT_HTTP_OPENER = make_loopback_no_redirect_opener()
+
+
+def _shutdown_probe_executor() -> None:
+    global _PROBE_EXECUTOR
+    with _PROBE_EXECUTOR_LOCK:
+        pool = _PROBE_EXECUTOR
+        _PROBE_EXECUTOR = None
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _get_probe_executor() -> ThreadPoolExecutor:
+    global _PROBE_EXECUTOR
+    with _PROBE_EXECUTOR_LOCK:
+        if _PROBE_EXECUTOR is None:
+            _PROBE_EXECUTOR = ThreadPoolExecutor(
+                max_workers=_PROBE_MAX_WORKERS,
+                thread_name_prefix='arcgis-sdk-probe',
+            )
+        return _PROBE_EXECUTOR
+
+
+atexit.register(_shutdown_probe_executor)
 
 @dataclass
 class _Discovery:
@@ -269,37 +295,30 @@ def _probe_discoveries(discoveries: list[_Discovery], *, per_probe_timeout: floa
     if len(alive) == 1:
         status_item, error = probe_one(alive[0])
         return ([(alive[0], status_item, error)], skipped_stale)
-    max_workers = min(_PROBE_MAX_WORKERS, len(alive))
-    pool = ThreadPoolExecutor(max_workers=max_workers)
+    pool = _get_probe_executor()
     futures: dict[Future[tuple[dict[str, Any] | None, str | None]], int] = {}
     outcomes: list[tuple[_Discovery, dict[str, Any] | None, str | None] | None] = [None] * len(alive)
-    timed_out = False
-    try:
-        for idx, item in enumerate(alive):
-            futures[pool.submit(probe_one, item)] = idx
-        pending = set(futures)
-        while pending:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                break
-            done, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
-            if not done:
-                timed_out = True
-                break
-            for fut in done:
-                idx = futures[fut]
-                try:
-                    status_item, error = fut.result()
-                except Exception as exc:
-                    status_item, error = (None, safe_error(exc, 500))
-                outcomes[idx] = (alive[idx], status_item, error)
-        for fut in pending:
-            fut.cancel()
+    for idx, item in enumerate(alive):
+        futures[pool.submit(probe_one, item)] = idx
+    pending = set(futures)
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        done, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+        if not done:
+            break
+        for fut in done:
             idx = futures[fut]
-            outcomes[idx] = (alive[idx], None, 'SDK bridge 探测超时')
-    finally:
-        pool.shutdown(wait=not timed_out, cancel_futures=True)
+            try:
+                status_item, error = fut.result()
+            except Exception as exc:
+                status_item, error = (None, safe_error(exc, 500))
+            outcomes[idx] = (alive[idx], status_item, error)
+    for fut in pending:
+        fut.cancel()
+        idx = futures[fut]
+        outcomes[idx] = (alive[idx], None, 'SDK bridge 探测超时')
     final_outcomes: list[tuple[_Discovery, dict[str, Any] | None, str | None]] = [entry if entry is not None else (alive[i], None, 'SDK bridge 探测超时') for i, entry in enumerate(outcomes)]
     return (final_outcomes, skipped_stale)
 
@@ -342,7 +361,7 @@ def _request(discovery: _Discovery, method: str, target: str, *, body: dict[str,
     if not target.startswith('/v1/') or '\r' in target or '\n' in target:
         raise RuntimeError('SDK bridge 请求路径无效')
     data = None
-    headers = {'Authorization': f'Bearer {discovery.token}', 'Accept': 'application/json', 'Connection': 'close'}
+    headers = {'Authorization': f'Bearer {discovery.token}', 'Accept': 'application/json'}
     if lease is not None:
         if lease.discovery.server_session_id != discovery.server_session_id:
             raise RuntimeError('SDK session 与 bridge session 不一致')
