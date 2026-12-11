@@ -4,9 +4,124 @@ from __future__ import annotations
 import ntpath
 import os
 import re
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any
 
 from arcgis_pro_mcp import session_refs
+
+_REALPATH_CACHE_MAXSIZE = 512
+_REALPATH_CACHE_LOCK = threading.RLock()
+
+
+@dataclass(frozen=True)
+class _RealpathCacheEntry:
+    canonical: str
+    realpath_fn: Any
+    deepest_existing: str
+    deepest_sig: tuple[int, int, int, int, int]
+    first_missing: str | None
+    symlink_checks: tuple[tuple[str, tuple[int, int, int, int, int]], ...]
+
+
+_REALPATH_CACHE: OrderedDict[tuple[str, str, int], _RealpathCacheEntry] = OrderedDict()
+
+
+def clear_path_cache() -> None:
+    """Clear the bounded realpath cache."""
+    with _REALPATH_CACHE_LOCK:
+        _REALPATH_CACHE.clear()
+
+
+def _lstat_signature(path: str) -> tuple[int, int, int, int, int] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
+
+
+def _deepest_existing_ancestor(path: str) -> tuple[str | None, tuple[int, int, int, int, int] | None, str | None]:
+    current = path
+    first_missing: str | None = None
+    while True:
+        sig = _lstat_signature(current)
+        if sig is not None:
+            return (current, sig, first_missing)
+        parent = os.path.dirname(current)
+        if not parent or parent == current:
+            return (None, None, None)
+        first_missing = current
+        current = parent
+
+
+def _collect_symlink_checks(path: str) -> tuple[tuple[str, tuple[int, int, int, int, int]], ...]:
+    checks: list[tuple[str, tuple[int, int, int, int, int]]] = []
+    current = path
+    while True:
+        if os.path.islink(current):
+            sig = _lstat_signature(current)
+            if sig is not None:
+                checks.append((current, sig))
+        parent = os.path.dirname(current)
+        if not parent or parent == current:
+            break
+        current = parent
+    return tuple(checks)
+
+
+def _entry_is_fresh(entry: _RealpathCacheEntry, realpath_fn: Any) -> bool:
+    if entry.realpath_fn is not realpath_fn:
+        return False
+    if _lstat_signature(entry.deepest_existing) != entry.deepest_sig:
+        return False
+    if entry.first_missing is not None and os.path.lexists(entry.first_missing):
+        return False
+    for sym_path, expected_sig in entry.symlink_checks:
+        if _lstat_signature(sym_path) != expected_sig:
+            return False
+    return True
+
+
+def _cached_realpath(path: str) -> str:
+    expanded = os.path.expanduser(path)
+    realpath_fn = os.path.realpath
+    if not os.path.isabs(expanded):
+        return realpath_fn(expanded)
+    key = (os.name, expanded, id(realpath_fn))
+    with _REALPATH_CACHE_LOCK:
+        entry = _REALPATH_CACHE.get(key)
+        if entry is not None:
+            if _entry_is_fresh(entry, realpath_fn):
+                _REALPATH_CACHE.move_to_end(key)
+                return entry.canonical
+            _REALPATH_CACHE.pop(key, None)
+    canonical = realpath_fn(expanded)
+    norm_expanded = os.path.normpath(expanded)
+    deepest, deepest_sig, first_missing = _deepest_existing_ancestor(norm_expanded)
+    if deepest is None or deepest_sig is None:
+        return canonical
+    symlink_checks: tuple[tuple[str, tuple[int, int, int, int, int]], ...] = ()
+    if os.path.normcase(canonical) != os.path.normcase(norm_expanded):
+        symlink_checks = _collect_symlink_checks(norm_expanded)
+        if not symlink_checks:
+            # Windows junctions or subst mounts may not report islink(); skip caching to avoid staleness.
+            return canonical
+    new_entry = _RealpathCacheEntry(
+        canonical=canonical,
+        realpath_fn=realpath_fn,
+        deepest_existing=deepest,
+        deepest_sig=deepest_sig,
+        first_missing=first_missing,
+        symlink_checks=symlink_checks,
+    )
+    with _REALPATH_CACHE_LOCK:
+        _REALPATH_CACHE[key] = new_entry
+        _REALPATH_CACHE.move_to_end(key)
+        while len(_REALPATH_CACHE) > _REALPATH_CACHE_MAXSIZE:
+            _REALPATH_CACHE.popitem(last=False)
+    return canonical
 
 _PROJECT_ROOT_ENV = 'ARCGIS_PRO_MCP_PROJECT_ROOTS'
 _INPUT_ROOT_ENV = 'ARCGIS_PRO_MCP_INPUT_ROOTS'
@@ -89,9 +204,9 @@ def _has_ambiguous_win32_component(value: str) -> bool:
 def _canonicalize_path(path: str) -> str:
     if _is_unc_path(path):
         if os.name == 'nt':
-            return os.path.realpath(os.path.expanduser(path))
+            return _cached_realpath(path)
         return ntpath.normpath(path.strip().strip('"'))
-    return os.path.realpath(os.path.expanduser(path))
+    return _cached_realpath(path)
 
 def _has_external_connection_ancestor(path: str) -> bool:
     return any(os.path.splitext(ancestor)[1].lower() in _EXTERNAL_CONNECTION_SUFFIXES for ancestor in _path_components(path)[:-1])
@@ -165,9 +280,9 @@ def _path_under_root_with_real(path: str, path_real: str | None, root: str) -> t
             return (ntpath.commonpath([path_cmp, root_cmp]) == root_cmp, path_real)
         except ValueError:
             return (False, path_real)
-    root_real = os.path.realpath(os.path.expanduser(root))
+    root_real = _cached_realpath(root)
     if path_real is None:
-        path_real = os.path.realpath(os.path.expanduser(path))
+        path_real = _cached_realpath(path)
     if not root_real:
         return (False, path_real)
     root_cmp = _ensure_unc_root_slash(os.path.normcase(root_real).lower())

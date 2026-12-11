@@ -1,9 +1,82 @@
 """Network analysis tools: routing, service area, OD cost matrix."""
 from __future__ import annotations
 
+import re
+import shlex
 from typing import Any
 
-from arcgis_pro_mcp.paths import require_allow_write, validate_input_path_optional
+from arcgis_pro_mcp import session_refs
+from arcgis_pro_mcp.paths import is_probably_path, require_allow_write, validate_input_path_optional
+
+_MAX_NA_LAYER_NAME = 255
+_MAX_FIELD_MAPPINGS_LEN = 4000
+_URL_SCHEME_RE = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*://')
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _looks_like_path_or_url(value: str) -> bool:
+    s = value.strip().strip('"').strip("'")
+    if not s:
+        return False
+    if _URL_SCHEME_RE.match(s):
+        return True
+    if '..' in s or '/' in s or '\\' in s or ':' in s:
+        return True
+    return is_probably_path(s)
+
+
+def _validate_na_layer(layer: Any, label: str='in_network_analysis_layer') -> Any:
+    if session_refs.is_reference(layer):
+        return session_refs.resolve(layer)
+    if not isinstance(layer, str):
+        raise RuntimeError(f'{label} 必须为图层名、受控路径或临时对象引用')
+    if _has_control_chars(layer):
+        raise RuntimeError(f'{label} 不能包含控制字符')
+    if ';' in layer:
+        raise RuntimeError(f'{label} 不能包含分号（;）')
+    cleaned = layer.strip()
+    if not cleaned:
+        raise RuntimeError(f'{label} 不能为空')
+    if _looks_like_path_or_url(cleaned):
+        return validate_input_path_optional(cleaned, label)
+    if len(cleaned) > _MAX_NA_LAYER_NAME:
+        raise RuntimeError(f'{label} 过长')
+    return cleaned
+
+
+def _validate_add_locations_field_mappings(field_mappings: Any) -> str:
+    if field_mappings is None or field_mappings == '':
+        return ''
+    if not isinstance(field_mappings, str):
+        raise RuntimeError('field_mappings 必须为字符串')
+    if _has_control_chars(field_mappings):
+        raise RuntimeError('field_mappings 不能包含控制字符')
+    fm = field_mappings.strip()
+    if not fm:
+        return ''
+    if len(fm) > _MAX_FIELD_MAPPINGS_LEN:
+        raise RuntimeError('field_mappings 过长')
+    entries = [part.strip() for part in fm.split(';')]
+    if any(not entry for entry in entries):
+        raise RuntimeError('field_mappings 包含空映射项')
+    for entry in entries:
+        try:
+            tokens = shlex.split(entry, posix=False)
+        except ValueError as exc:
+            raise RuntimeError('field_mappings 引号不匹配或格式无效') from exc
+        if len(tokens) < 2 or len(tokens) > 3:
+            raise RuntimeError(f'field_mappings 映射项格式无效：{entry!r}（须为 "Property FieldName [Default]"）')
+        prop_name = tokens[0].strip().strip('"').strip("'")
+        if not prop_name or prop_name == '#' or _looks_like_path_or_url(prop_name):
+            raise RuntimeError(f'field_mappings 属性名无效：{tokens[0]!r}')
+        for token in tokens:
+            unquoted = token.strip().strip('"').strip("'")
+            if _looks_like_path_or_url(unquoted):
+                raise RuntimeError(f'field_mappings 不允许包含路径或 URL：{token!r}')
+    return fm
 
 
 def run_make_route_analysis_layer(arcpy: Any, network_data_source: str, layer_name: str='Route', travel_mode: str='') -> str:
@@ -16,27 +89,29 @@ def run_make_route_analysis_layer(arcpy: Any, network_data_source: str, layer_na
 
 def run_add_locations(arcpy: Any, in_network_analysis_layer: str, sub_layer: str, in_table: str, field_mappings: str='') -> None:
     require_allow_write()
+    na_layer = _validate_na_layer(in_network_analysis_layer, 'in_network_analysis_layer')
     inf = validate_input_path_optional(in_table, 'in_table')
     sl = sub_layer.strip()
     if not sl:
         raise RuntimeError('sub_layer 不能为空（如 Stops、Facilities 等）')
+    fm = _validate_add_locations_field_mappings(field_mappings)
     get_class_names = getattr(arcpy.na, 'GetNAClassNames', None)
     if callable(get_class_names):
         try:
-            names = dict(get_class_names(in_network_analysis_layer) or {})
+            names = dict(get_class_names(na_layer) or {})
             sl = next((value for key, value in names.items() if str(key).lower() == sl.lower()), sl)
         except Exception:
             pass
-    fm = (field_mappings or '').strip()
     if fm:
-        arcpy.na.AddLocations(in_network_analysis_layer, sl, inf, fm)
+        arcpy.na.AddLocations(na_layer, sl, inf, fm)
     else:
-        arcpy.na.AddLocations(in_network_analysis_layer, sl, inf)
+        arcpy.na.AddLocations(na_layer, sl, inf)
 
 def run_solve(arcpy: Any, in_network_analysis_layer: str, ignore_invalids: bool=True) -> str:
     require_allow_write()
+    na_layer = _validate_na_layer(in_network_analysis_layer, 'in_network_analysis_layer')
     ii = 'SKIP' if ignore_invalids else 'HALT'
-    result = arcpy.na.Solve(in_network_analysis_layer, ii)
+    result = arcpy.na.Solve(na_layer, ii)
     try:
         return str(result.getOutput(0))
     except Exception:

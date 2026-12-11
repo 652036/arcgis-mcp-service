@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 
+from arcgis_pro_mcp import session_refs
 from arcgis_pro_mcp.paths import (
     is_probably_path,
     normalize_path,
@@ -18,6 +21,9 @@ from arcgis_pro_mcp.paths import (
 from arcgis_pro_mcp.redaction import redact_text
 
 _MAX_CELL = 2000
+_MAX_FIELD_MAPPING_LEN = 32000
+_FIELD_MAPPING_KEYS = frozenset({'field_mapping', 'field_mappings'})
+_URL_SCHEME_RE = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*://')
 
 @dataclass(frozen=True)
 class _InputSpec:
@@ -119,7 +125,7 @@ def _sanitize_input_parameter(key: str, value: Any, spec: _InputSpec, map_obj: A
                 rank = item[1]
                 if isinstance(rank, bool) or not isinstance(rank, (int, float, str)):
                     raise RuntimeError(f'输入参数 {key}[{idx}][1] 权重须为数值或字符串')
-                if isinstance(rank, str) and is_probably_path(rank):
+                if isinstance(rank, str) and _contains_path_like(rank):
                     raise RuntimeError(f'输入参数 {key}[{idx}][1] 权重不允许为路径')
                 resolved_items.append([target, rank])
             else:
@@ -149,6 +155,107 @@ def _needs_optional_input_path_validation(value: str, *, allow_wkt: bool=False) 
     if allow_wkt and _is_wkt_string(s):
         return False
     return is_probably_path(s) or ';' in value or ':' in s or '\\' in s or '/' in s
+
+def _split_quoted(text: str, sep: str, label: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    for ch in text:
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in {'"', "'"}:
+            quote = ch
+            buf.append(ch)
+        elif ch == sep:
+            parts.append(''.join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if quote is not None:
+        raise RuntimeError(f'参数 {label!r} 包含未闭合的引号')
+    parts.append(''.join(buf))
+    return parts
+
+
+def _looks_like_field_mapping_path(token: str) -> bool:
+    s = token.strip()
+    if not s or s == '#':
+        return False
+    if session_refs.is_reference(s):
+        return True
+    if _URL_SCHEME_RE.match(s):
+        return True
+    return is_probably_path(s) or '..' in s or ':' in s or '\\' in s or '/' in s
+
+
+def _validate_field_mapping_token(token: str, key: str) -> str:
+    stripped = token.strip()
+    if not stripped or stripped == '#':
+        return stripped
+    quote = ''
+    inner = stripped
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in {'"', "'"}:
+        quote = stripped[0]
+        inner = stripped[1:-1]
+    if _looks_like_field_mapping_path(inner):
+        if _URL_SCHEME_RE.match(inner.strip()):
+            raise RuntimeError(f'参数 {key!r} 不允许包含 URL：{inner!r}')
+        resolved = validate_input_path_optional(inner, key)
+        if not isinstance(resolved, str):
+            raise RuntimeError(f'参数 {key!r} 中的对象引用必须解析为有效路径')
+        return f'{quote}{resolved}{quote}' if quote else resolved
+    return stripped
+
+
+def _sanitize_field_mapping_parameter(key: str, value: Any) -> Any:
+    if value is None:
+        return None
+    if _contains_reference_dict(value):
+        raise RuntimeError(f'参数 {key!r} 不允许包含对象或图层/表引用')
+    if not isinstance(value, str):
+        raise RuntimeError(f'参数 {key!r} 必须为字符串')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise RuntimeError(f'参数 {key!r} 不能包含控制字符')
+    s = value.strip()
+    if s in {'', '#'}:
+        return s
+    if len(s) > _MAX_FIELD_MAPPING_LEN:
+        raise RuntimeError(f'参数 {key!r} 过长')
+    entries = _split_quoted(s, ';', key)
+    sanitized_entries: list[str] = []
+    for raw_entry in entries:
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        segments = _split_quoted(entry, ',', key)
+        sanitized_segments: list[str] = []
+        for idx, raw_seg in enumerate(segments):
+            seg = raw_seg.strip()
+            if not seg or seg == '#':
+                sanitized_segments.append(seg)
+                continue
+            if idx == 0:
+                try:
+                    sub_tokens = shlex.split(seg, posix=False)
+                except ValueError as exc:
+                    raise RuntimeError(f'参数 {key!r} 包含无效的引号格式') from exc
+                cleaned_tokens = [_validate_field_mapping_token(tok, key) for tok in sub_tokens]
+                sanitized_segments.append(' '.join(cleaned_tokens))
+            else:
+                validated_seg = _validate_field_mapping_token(seg, key)
+                if validated_seg == seg and (' ' in seg or '\t' in seg):
+                    try:
+                        sub_tokens = shlex.split(seg, posix=False)
+                    except ValueError as exc:
+                        raise RuntimeError(f'参数 {key!r} 包含无效的引号格式') from exc
+                    for tok in sub_tokens:
+                        _validate_field_mapping_token(tok, key)
+                sanitized_segments.append(validated_seg)
+        sanitized_entries.append(','.join(sanitized_segments))
+    return ';'.join(sanitized_entries)
+
 
 def _sanitize_scalar_parameter(key: str, value: Any, *, allow_optional_input_path: bool) -> Any:
     if _contains_reference_dict(value):
@@ -190,6 +297,9 @@ def _sanitize_parameters(tool_name: str, parameters: dict[str, Any], map_obj: An
             continue
         if key_lower in contract.inputs:
             sanitized[key] = _sanitize_input_parameter(key, value, contract.inputs[key_lower], map_obj)
+            continue
+        if key_lower in _FIELD_MAPPING_KEYS and key_lower in contract.scalars:
+            sanitized[key] = _sanitize_field_mapping_parameter(key, value)
             continue
         if key_lower in contract.scalars or key_lower in contract.path_optional_scalars:
             sanitized[key] = _sanitize_scalar_parameter(key, value, allow_optional_input_path=key_lower in contract.path_optional_scalars)

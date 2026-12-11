@@ -419,3 +419,76 @@ class ProjectPathValidationTests(unittest.TestCase):
                     "out_path",
                     create_parent=False,
                 )
+
+    def test_realpath_cache_hits_and_invalidates_on_symlink_file_creation_and_env_change(self) -> None:
+        paths.clear_path_cache()
+        with tempfile.TemporaryDirectory() as raw_root, tempfile.TemporaryDirectory() as raw_outside:
+            root = Path(raw_root)
+            outside = Path(raw_outside)
+            dir_a = root / "dir_a"
+            dir_b = root / "dir_b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            file_a = dir_a / "roads.shp"
+            file_a.touch()
+
+            with patch.dict(
+                os.environ,
+                {"ARCGIS_PRO_MCP_INPUT_ROOTS": str(root)},
+                clear=True,
+            ):
+                # 1. Repeated calls under the same root reuse cached realpath results.
+                with patch.object(paths.os.path, "realpath", wraps=os.path.realpath) as realpath:
+                    first = paths.validate_input_path_optional(str(file_a), "in_path")
+                    second = paths.validate_input_path_optional(str(file_a), "in_path")
+                    third = paths.validate_input_path_optional(str(dir_b / "future.shp"), "in_path")
+                self.assertEqual(first, os.path.realpath(str(file_a)))
+                self.assertEqual(second, first)
+                self.assertEqual(third, os.path.realpath(str(dir_b / "future.shp")))
+                # root, file_a, and dir_b/future.shp are each resolved once (not repeated on 2nd/3rd calls).
+                self.assertEqual(
+                    [call.args[0] for call in realpath.call_args_list],
+                    [str(root), str(file_a), str(dir_b / "future.shp")],
+                )
+
+                # 2. Creating a previously non-existent directory alias under dir_b invalidates the cached path.
+                future_alias = dir_b / "future_dir"
+                future_item = future_alias / "future.shp"
+                third_alias = paths.validate_input_path_optional(str(future_item), "in_path")
+                self.assertEqual(third_alias, os.path.realpath(str(future_item)))
+                _create_dir_alias(future_alias, outside)
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "ARCGIS_PRO_MCP_INPUT_ROOTS"):
+                        paths.validate_input_path_optional(str(future_item), "in_path")
+                finally:
+                    _remove_dir_alias(future_alias)
+
+                # 3. Retargeting a directory symlink immediately invalidates the cached realpath.
+                alias = root / "alias"
+                _create_dir_alias(alias, dir_a)
+                try:
+                    resolved_a = paths.validate_input_path_optional(str(alias / "roads.shp"), "in_path")
+                    self.assertEqual(resolved_a, os.path.realpath(str(dir_a / "roads.shp")))
+                    _remove_dir_alias(alias)
+                    _create_dir_alias(alias, outside)
+                    with self.assertRaisesRegex(RuntimeError, "ARCGIS_PRO_MCP_INPUT_ROOTS"):
+                        paths.validate_input_path_optional(str(alias / "roads.shp"), "in_path")
+                finally:
+                    _remove_dir_alias(alias)
+
+            # 4. Changing configured root env var immediately reflects the new root.
+            with patch.dict(
+                os.environ,
+                {"ARCGIS_PRO_MCP_INPUT_ROOTS": str(outside)},
+                clear=True,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "ARCGIS_PRO_MCP_INPUT_ROOTS"):
+                    paths.validate_input_path_optional(str(file_a), "in_path")
+
+        # 5. Cache size stays bounded by _REALPATH_CACHE_MAXSIZE.
+        paths.clear_path_cache()
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            for idx in range(paths._REALPATH_CACHE_MAXSIZE + 25):
+                paths._cached_realpath(str(root / f"item_{idx}.shp"))
+            self.assertLessEqual(len(paths._REALPATH_CACHE), paths._REALPATH_CACHE_MAXSIZE)

@@ -714,17 +714,39 @@ def arcgis_pro_zoom_to_layer(aprx_path: str, map_name: str, layer_name: str, lay
     ext = desc.extent
     _srv._set_mapframe_extent(mf, ext)
     return _srv._json_dumps({'ok': True, 'aprx_path': path, 'layer_name': layer_name, 'mapframe_name': mapframe_name})
+def _is_valid_extent(ext: Any) -> bool:
+    if ext is None:
+        return False
+    coords = (
+        getattr(ext, 'XMin', None),
+        getattr(ext, 'YMin', None),
+        getattr(ext, 'XMax', None),
+        getattr(ext, 'YMax', None),
+    )
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in coords):
+        return False
+    xmin, ymin, xmax, ymax = coords
+    return xmin <= xmax and ymin <= ymax
+
+
+def _layer_shape_type(arcpy: Any, lyr: Any) -> str:
+    describe = getattr(arcpy, 'Describe', None)
+    if not callable(describe):
+        return ''
+    try:
+        return str(getattr(describe(lyr), 'shapeType', '') or '').strip().lower()
+    except Exception:
+        return ''
+
+
 @tool(name='arcgis_pro_zoom_to_selection')
 def arcgis_pro_zoom_to_selection(aprx_path: str, map_name: str, layer_name: str, layout_name: str, mapframe_name: str) -> str:
     arcpy, project, path, m, lyr = open_layer(aprx_path, map_name, layer_name, write=True)
     layout = _srv._get_layout(project, layout_name)
-    mf = None
-    for elm in layout.listElements('MAPFRAME_ELEMENT'):
-        if elm.name == mapframe_name:
-            mf = elm
-            break
+    mapframes = list(layout.listElements('MAPFRAME_ELEMENT'))
+    mf = next((elm for elm in mapframes if elm.name == mapframe_name), None)
     if mf is None:
-        names = [e.name for e in layout.listElements('MAPFRAME_ELEMENT')]
+        names = [e.name for e in mapframes]
         _srv._raise_not_found('map frame', mapframe_name, names)
     sel = None
     try:
@@ -733,17 +755,41 @@ def arcgis_pro_zoom_to_selection(aprx_path: str, map_name: str, layer_name: str,
         sel = None
     if not sel:
         raise RuntimeError(f'图层 {layer_name!r} 当前选择集为空')
+    get_layer_extent = getattr(mf, 'getLayerExtent', None)
+    if callable(get_layer_extent):
+        try:
+            native_ext = get_layer_extent(lyr, True)
+        except Exception:
+            native_ext = None
+        if _is_valid_extent(native_ext):
+            _srv._set_mapframe_extent(mf, native_ext)
+            return _srv._json_dumps({'ok': True, 'aprx_path': path, 'layer_name': layer_name, 'mapframe_name': mapframe_name})
     xmin = ymin = None
     xmax = ymax = None
-    with arcpy.da.SearchCursor(lyr, ['SHAPE@']) as cur:
-        for geom, in cur:
-            if geom is None:
-                continue
-            e = geom.extent
-            xmin = e.XMin if xmin is None else min(xmin, e.XMin)
-            ymin = e.YMin if ymin is None else min(ymin, e.YMin)
-            xmax = e.XMax if xmax is None else max(xmax, e.XMax)
-            ymax = e.YMax if ymax is None else max(ymax, e.YMax)
+    if _layer_shape_type(arcpy, lyr) == 'point':
+        with arcpy.da.SearchCursor(lyr, ['SHAPE@XY']) as cur:
+            for xy, in cur:
+                if not xy or len(xy) < 2:
+                    continue
+                x, y = xy[0], xy[1]
+                if x is None or y is None or isinstance(x, bool) or isinstance(y, bool):
+                    continue
+                if not (math.isfinite(x) and math.isfinite(y)):
+                    continue
+                xmin = x if xmin is None else min(xmin, x)
+                ymin = y if ymin is None else min(ymin, y)
+                xmax = x if xmax is None else max(xmax, x)
+                ymax = y if ymax is None else max(ymax, y)
+    else:
+        with arcpy.da.SearchCursor(lyr, ['SHAPE@']) as cur:
+            for geom, in cur:
+                if geom is None:
+                    continue
+                e = geom.extent
+                xmin = e.XMin if xmin is None else min(xmin, e.XMin)
+                ymin = e.YMin if ymin is None else min(ymin, e.YMin)
+                xmax = e.XMax if xmax is None else max(xmax, e.XMax)
+                ymax = e.YMax if ymax is None else max(ymax, e.YMax)
     if xmin is None:
         raise RuntimeError(f'图层 {layer_name!r} 选择集没有可用几何')
     _srv._set_mapframe_extent(mf, arcpy.Extent(xmin, ymin, xmax, ymax))

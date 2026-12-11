@@ -47,5 +47,68 @@ class GenerateTessellationTests(unittest.TestCase):
         )
 
 
+class ReadOnlyStatsGuardTests(unittest.TestCase):
+    def test_read_only_stats_enforce_env_guards_and_bool_generate_report(self) -> None:
+        from contextlib import contextmanager
+
+        env_calls: list[dict[str, object]] = []
+        sa_mock = MagicMock()
+        ann_mock = MagicMock()
+
+        @contextmanager
+        def _env_manager(**kwargs: object):
+            env_calls.append(dict(kwargs))
+            yield
+
+        arcpy = SimpleNamespace(
+            stats=SimpleNamespace(
+                SpatialAutocorrelation=sa_mock,
+                AverageNearestNeighbor=ann_mock,
+            ),
+            EnvManager=_env_manager,
+            GetMessageCount=lambda: 0,
+            GetMessage=lambda _i: "",
+        )
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = os.path.realpath(raw_root)
+            dataset = str(Path(root, "points.shp"))
+            with patch.dict(
+                os.environ,
+                {
+                    "ARCGIS_PRO_MCP_ALLOW_WRITE": "0",
+                    "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                },
+                clear=True,
+            ):
+                gp_stats.run_spatial_autocorrelation(
+                    arcpy, dataset, "VAL", generate_report=False
+                )
+                gp_stats.run_average_nearest_neighbor(
+                    arcpy, dataset, generate_report=False
+                )
+
+                self.assertEqual(
+                    env_calls,
+                    [
+                        {"overwriteOutput": False, "addOutputsToMap": False},
+                        {"overwriteOutput": False, "addOutputsToMap": False},
+                    ],
+                )
+                self.assertEqual(sa_mock.call_args.args[2], "NO_REPORT")
+                self.assertEqual(ann_mock.call_args.args[2], "NO_REPORT")
+
+                # Non-bool generate_report values are rejected instead of coercing truthy strings.
+                for bad_flag in ("false", "NO_REPORT", 0, 1, None):
+                    with self.subTest(bad_flag=bad_flag):
+                        with self.assertRaisesRegex(RuntimeError, "布尔值"):
+                            gp_stats.run_spatial_autocorrelation(
+                                arcpy, dataset, "VAL", generate_report=bad_flag  # type: ignore[arg-type]
+                            )
+                        with self.assertRaisesRegex(RuntimeError, "布尔值"):
+                            gp_stats.run_average_nearest_neighbor(
+                                arcpy, dataset, generate_report=bad_flag  # type: ignore[arg-type]
+                            )
+
+
 if __name__ == "__main__":
     unittest.main()

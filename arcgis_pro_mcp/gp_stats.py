@@ -122,8 +122,15 @@ def run_cluster_outlier(arcpy: Any, in_features: str, input_field: str, out_feat
         arcpy.stats.ClustersOutliers(inf, fld, out, con, dm, std, db, None, fdr, perms)
     return gp_generic.get_messages(arcpy)
 
+def _validate_generate_report(generate_report: Any) -> bool:
+    if not isinstance(generate_report, bool):
+        raise RuntimeError('generate_report 必须为布尔值')
+    return generate_report
+
+
 def run_spatial_autocorrelation(arcpy: Any, in_features: str, input_field: str, conceptualization: str='INVERSE_DISTANCE', distance_method: str='EUCLIDEAN_DISTANCE', standardization: str='ROW', distance_band: float | None=None, generate_report: bool=False) -> list[str]:
-    if generate_report:
+    gen_report = _validate_generate_report(generate_report)
+    if gen_report:
         require_allow_write()
     inf = validate_input_path_optional(in_features, 'in_features')
     fld = _field(input_field, 'input_field')
@@ -133,18 +140,21 @@ def run_spatial_autocorrelation(arcpy: Any, in_features: str, input_field: str, 
     if std not in _STANDARDIZATIONS:
         raise RuntimeError(f'standardization 须为 {sorted(_STANDARDIZATIONS)}')
     db = float(distance_band) if distance_band else None
-    report = _bool_flag(generate_report, 'GENERATE_REPORT', 'NO_REPORT')
-    arcpy.stats.SpatialAutocorrelation(inf, fld, report, con, dm, std, db)
+    report = _bool_flag(gen_report, 'GENERATE_REPORT', 'NO_REPORT')
+    with overwrite_disabled(arcpy, addOutputsToMap=False):
+        arcpy.stats.SpatialAutocorrelation(inf, fld, report, con, dm, std, db)
     return gp_generic.get_messages(arcpy)
 
 def run_average_nearest_neighbor(arcpy: Any, in_features: str, distance_method: str='EUCLIDEAN_DISTANCE', generate_report: bool=False, area: float | None=None) -> list[str]:
-    if generate_report:
+    gen_report = _validate_generate_report(generate_report)
+    if gen_report:
         require_allow_write()
     inf = validate_input_path_optional(in_features, 'in_features')
     dm = _check_distance_method(distance_method)
-    report = _bool_flag(generate_report, 'GENERATE_REPORT', 'NO_REPORT')
+    report = _bool_flag(gen_report, 'GENERATE_REPORT', 'NO_REPORT')
     ar = float(area) if area else None
-    arcpy.stats.AverageNearestNeighbor(inf, dm, report, ar)
+    with overwrite_disabled(arcpy, addOutputsToMap=False):
+        arcpy.stats.AverageNearestNeighbor(inf, dm, report, ar)
     return gp_generic.get_messages(arcpy)
 
 def run_multi_distance_spatial_clustering(arcpy: Any, in_features: str, out_table: str, number_of_distance_bands: int, compute_confidence_envelope: str='0_PERMUTATIONS_-_NO_CONFIDENCE_ENVELOPE', weight_field: str='', beginning_distance: float | None=None, distance_increment: float | None=None) -> list[str]:

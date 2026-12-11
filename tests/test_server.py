@@ -1167,3 +1167,105 @@ class ServerToolTests(unittest.TestCase):
                     {"aprx_path": "CURRENT", "bogus": 1},
                 )
             submit.assert_not_called()
+
+    def test_zoom_to_selection_uses_native_get_layer_extent_without_cursor(self) -> None:
+        from arcgis_pro_mcp.tools import project_map as project_map_tools
+
+        native_ext = SimpleNamespace(XMin=10.0, YMin=20.0, XMax=30.0, YMax=40.0)
+        mf = SimpleNamespace(
+            name="MainFrame",
+            getLayerExtent=MagicMock(return_value=native_ext),
+        )
+        layout = SimpleNamespace(listElements=MagicMock(return_value=[mf]))
+        lyr = SimpleNamespace(name="Parcels", getSelectionSet=MagicMock(return_value={1, 2}))
+        fake_arcpy = SimpleNamespace(
+            da=SimpleNamespace(SearchCursor=MagicMock(side_effect=AssertionError("should not scan cursor"))),
+            Extent=MagicMock(),
+        )
+        with (
+            patch.object(
+                project_map_tools,
+                "open_layer",
+                return_value=(fake_arcpy, object(), "CURRENT", object(), lyr),
+            ),
+            patch.object(server, "_get_layout", return_value=layout),
+            patch.object(server, "_set_mapframe_extent") as set_extent,
+        ):
+            payload = json.loads(
+                server.arcgis_pro_zoom_to_selection("CURRENT", "Map", "Parcels", "Layout", "MainFrame")
+            )
+        self.assertTrue(payload["ok"])
+        mf.getLayerExtent.assert_called_once_with(lyr, True)
+        set_extent.assert_called_once_with(mf, native_ext)
+        fake_arcpy.da.SearchCursor.assert_not_called()
+
+    def test_zoom_to_selection_uses_shape_xy_for_point_layers_and_shape_for_polygons(self) -> None:
+        from arcgis_pro_mcp.tools import project_map as project_map_tools
+
+        class _Rows:
+            def __init__(self, items):
+                self._items = items
+
+            def __enter__(self):
+                return iter(self._items)
+
+            def __exit__(self, *_args):
+                return False
+
+        # Point layer without getLayerExtent -> uses SHAPE@XY and skips null/non-finite rows
+        mf_point = SimpleNamespace(name="MainFrame")
+        layout_point = SimpleNamespace(listElements=MagicMock(return_value=[mf_point]))
+        point_lyr = SimpleNamespace(name="Stations", getSelectionSet=MagicMock(return_value={1, 2, 3}))
+        point_cursor = MagicMock(
+            return_value=_Rows([((None, None),), ((1.5, 2.5),), ((5.5, -1.0),), (None,)])
+        )
+        point_arcpy = SimpleNamespace(
+            Describe=MagicMock(return_value=SimpleNamespace(shapeType="Point")),
+            da=SimpleNamespace(SearchCursor=point_cursor),
+            Extent=lambda *args: ("Extent", args),
+        )
+        with (
+            patch.object(
+                project_map_tools,
+                "open_layer",
+                return_value=(point_arcpy, object(), "CURRENT", object(), point_lyr),
+            ),
+            patch.object(server, "_get_layout", return_value=layout_point),
+            patch.object(server, "_set_mapframe_extent") as set_extent,
+        ):
+            payload = json.loads(
+                server.arcgis_pro_zoom_to_selection("CURRENT", "Map", "Stations", "Layout", "MainFrame")
+            )
+        self.assertTrue(payload["ok"])
+        point_cursor.assert_called_once_with(point_lyr, ["SHAPE@XY"])
+        set_extent.assert_called_once_with(mf_point, ("Extent", (1.5, -1.0, 5.5, 2.5)))
+
+        # Polygon layer when getLayerExtent returns NaN/None -> falls back to SHAPE@ for full bbox
+        mf_poly = SimpleNamespace(
+            name="MainFrame",
+            getLayerExtent=MagicMock(return_value=SimpleNamespace(XMin=float("nan"), YMin=0, XMax=1, YMax=1)),
+        )
+        layout_poly = SimpleNamespace(listElements=MagicMock(return_value=[mf_poly]))
+        poly_lyr = SimpleNamespace(name="Parcels", getSelectionSet=MagicMock(return_value={10}))
+        poly_geom = SimpleNamespace(extent=SimpleNamespace(XMin=0.0, YMin=0.0, XMax=100.0, YMax=50.0))
+        poly_cursor = MagicMock(return_value=_Rows([(poly_geom,)]))
+        poly_arcpy = SimpleNamespace(
+            Describe=MagicMock(return_value=SimpleNamespace(shapeType="Polygon")),
+            da=SimpleNamespace(SearchCursor=poly_cursor),
+            Extent=lambda *args: ("Extent", args),
+        )
+        with (
+            patch.object(
+                project_map_tools,
+                "open_layer",
+                return_value=(poly_arcpy, object(), "CURRENT", object(), poly_lyr),
+            ),
+            patch.object(server, "_get_layout", return_value=layout_poly),
+            patch.object(server, "_set_mapframe_extent") as set_extent_poly,
+        ):
+            payload_poly = json.loads(
+                server.arcgis_pro_zoom_to_selection("CURRENT", "Map", "Parcels", "Layout", "MainFrame")
+            )
+        self.assertTrue(payload_poly["ok"])
+        poly_cursor.assert_called_once_with(poly_lyr, ["SHAPE@"])
+        set_extent_poly.assert_called_once_with(mf_poly, ("Extent", (0.0, 0.0, 100.0, 50.0)))
