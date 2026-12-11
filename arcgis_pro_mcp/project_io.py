@@ -157,12 +157,12 @@ def _connection_info(item: Any, *, raw_properties: Any=_UNSET) -> dict[str, Any]
     properties = getattr(item, 'connectionProperties', None) if raw_properties is _UNSET else raw_properties
     return {'identity': _identity(item), 'is_broken': bool(getattr(item, 'isBroken', False)), 'connection_properties': redact_connection(properties), 'connection_digest': _digest(properties)}
 
-def replace_item_connection(item: Any, current_workspace: str, new_workspace: str, *, new_dataset_name: str='', auto_update_joins_and_relates: bool=True, validate: bool=True, ignore_case: bool=False, _pre_read_properties: Any=_UNSET, _pre_read_before: dict[str, Any] | None=None) -> dict[str, Any]:
+def replace_item_connection(item: Any, current_workspace: str, new_workspace: str, *, new_dataset_name: str='', auto_update_joins_and_relates: bool=True, validate: bool=True, ignore_case: bool=False) -> dict[str, Any]:
     require_allow_write()
     current = validate_input_path_optional(current_workspace, 'current_workspace')
     replacement = validate_input_path_optional(new_workspace, 'new_workspace')
-    raw = getattr(item, 'connectionProperties', None) if _pre_read_properties is _UNSET else _pre_read_properties
-    before = _pre_read_before if _pre_read_before is not None else _connection_info(item, raw_properties=raw)
+    raw = copy.deepcopy(getattr(item, 'connectionProperties', None))
+    before = _connection_info(item, raw_properties=raw)
     old_connection: Any = current
     new_connection: Any = replacement
     dataset = new_dataset_name.strip()
@@ -203,14 +203,14 @@ def _object_lookup(project: Any) -> dict[str, Any | None]:
                     lookup[key] = None if key in lookup and lookup[key] is not item else item
     return lookup
 
-def _resolve_repairs(project: Any, repairs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[tuple[Any, Any]]]:
+def _resolve_repairs(project: Any, repairs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[Any]]:
     if not repairs or len(repairs) > _MAX_REPAIRS:
         raise RuntimeError(f'repairs 必须为 1–{_MAX_REPAIRS} 项数组')
     lookup = _object_lookup(project)
     normalized: list[dict[str, Any]] = []
     plan: list[dict[str, Any]] = []
-    resolved_targets: list[tuple[Any, Any]] = []
-    item_cache: dict[int, tuple[Any, dict[str, Any]]] = {}
+    resolved_targets: list[Any] = []
+    item_cache: dict[int, dict[str, Any]] = {}
     for index, raw in enumerate(repairs):
         if not isinstance(raw, dict):
             raise RuntimeError(f'repairs[{index}] 必须为对象')
@@ -224,16 +224,13 @@ def _resolve_repairs(project: Any, repairs: list[dict[str, Any]]) -> tuple[list[
             raise RuntimeError(f'repairs[{index}] 未唯一定位对象；map_identifier/item_identifier 应使用 URI，或在名称唯一时使用精确名称')
         operation = {'map_identifier': map_identifier, 'item_identifier': item_identifier, 'current_workspace': normalize_path(current), 'new_workspace': normalize_path(replacement), 'new_dataset_name': str(raw.get('new_dataset_name') or '').strip(), 'auto_update_joins_and_relates': bool(raw.get('auto_update_joins_and_relates', True)), 'validate': bool(raw.get('validate', True)), 'ignore_case': bool(raw.get('ignore_case', False))}
         item_id = id(item)
-        cached = item_cache.get(item_id)
-        if cached is None:
-            raw_properties = getattr(item, 'connectionProperties', None)
-            before = _connection_info(item, raw_properties=raw_properties)
-            item_cache[item_id] = (raw_properties, before)
-        else:
-            raw_properties, before = cached
+        before = item_cache.get(item_id)
+        if before is None:
+            before = _connection_info(item)
+            item_cache[item_id] = before
         normalized.append(operation)
         plan.append({'index': index, 'target': before, 'replacement': redact_connection(operation)})
-        resolved_targets.append((item, raw_properties))
+        resolved_targets.append(item)
     return (normalized, plan, resolved_targets)
 
 def _normalize_repairs(project: Any, repairs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -241,7 +238,7 @@ def _normalize_repairs(project: Any, repairs: list[dict[str, Any]]) -> tuple[lis
     return (normalized, plan)
 
 def connection_repair_preflight(project: Any, repairs: list[dict[str, Any]]) -> dict[str, Any]:
-    normalized, plan, _resolved_targets = _resolve_repairs(project, repairs)
+    normalized, plan = _normalize_repairs(project, repairs)
     issued_at = time.time()
     payload = {'operations_digest': _digest(normalized), 'target_digest': _digest([item['target'] for item in plan]), 'issued_at': issued_at, 'expires_at': issued_at + _REPAIR_TOKEN_TTL_SECONDS}
     return {'plan': plan, 'repair_token': _sign_repair(payload), 'expires_at': payload['expires_at']}
@@ -255,14 +252,9 @@ def connection_repair_apply(project: Any, repairs: list[dict[str, Any]], repair_
     if payload.get('target_digest') != _digest([item['target'] for item in plan]):
         raise RuntimeError('目标连接在预检后改变；本次未写入')
     results: list[dict[str, Any]] = []
-    mutated_item_ids: set[int] = set()
-    for operation, plan_entry, (item, pre_read_raw) in zip(normalized, plan, resolved_targets, strict=True):
-        item_id = id(item)
-        if item_id not in mutated_item_ids:
-            mutated_item_ids.add(item_id)
-            result = replace_item_connection(item, operation['current_workspace'], operation['new_workspace'], new_dataset_name=operation['new_dataset_name'], auto_update_joins_and_relates=operation['auto_update_joins_and_relates'], validate=operation['validate'], ignore_case=operation['ignore_case'], _pre_read_properties=pre_read_raw, _pre_read_before=plan_entry['target'])
-        else:
-            result = replace_item_connection(item, operation['current_workspace'], operation['new_workspace'], new_dataset_name=operation['new_dataset_name'], auto_update_joins_and_relates=operation['auto_update_joins_and_relates'], validate=operation['validate'], ignore_case=operation['ignore_case'])
+    for operation, item in zip(normalized, resolved_targets, strict=True):
+        # An earlier operation can also update this item's joins or relates.
+        result = replace_item_connection(item, operation['current_workspace'], operation['new_workspace'], new_dataset_name=operation['new_dataset_name'], auto_update_joins_and_relates=operation['auto_update_joins_and_relates'], validate=operation['validate'], ignore_case=operation['ignore_case'])
         results.append(result)
     return {'repaired_count': len(results), 'results': results, 'atomic': False, 'note': 'ArcPy 不提供跨多个图层/表连接的原子事务；失败时请重新读取目标状态'}
 

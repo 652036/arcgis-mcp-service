@@ -575,6 +575,7 @@ class ServerToolTests(unittest.TestCase):
         expected_fcs = [
             "root_a",
             "root_b",
+            "root_a",
             "FD_0/fc_0",
             "FD_0/fc_0_b",
             *[f"FD_{i}/fc_FD_{i}" for i in range(1, 10)],
@@ -595,6 +596,34 @@ class ServerToolTests(unittest.TestCase):
         list_datasets_mock.assert_not_called()
         self.assertEqual(capped["feature_classes"], ["root_a", "root_b"])
         self.assertEqual(capped["tables"], ["tbl_1", "tbl_2"])
+
+        workspace_assignments.clear()
+        list_datasets_mock.reset_mock()
+        with (
+            patch.object(server, "_arcpy", return_value=fake_arcpy),
+            patch.object(server, "validate_input_path_optional", return_value=sde_path),
+        ):
+            nested_capped = json.loads(server.arcgis_pro_list_sde_datasets(sde_path, max_items=5))
+
+        self.assertEqual(workspace_assignments, [sde_path, "initial_ws"])
+        list_datasets_mock.assert_called_once()
+        self.assertEqual(
+            nested_capped["feature_classes"],
+            ["root_a", "root_b", "root_a", "FD_0/fc_0", "FD_1/fc_FD_1"],
+        )
+
+        workspace_assignments.clear()
+        list_datasets_mock.reset_mock()
+        with (
+            patch.object(server, "_arcpy", return_value=fake_arcpy),
+            patch.object(server, "validate_input_path_optional", return_value=sde_path),
+        ):
+            zero = json.loads(server.arcgis_pro_list_sde_datasets(sde_path, max_items=0))
+
+        self.assertEqual(workspace_assignments, [sde_path, "initial_ws"])
+        list_datasets_mock.assert_not_called()
+        self.assertEqual(zero["feature_classes"], [])
+        self.assertEqual(zero["tables"], ["tbl_1"])
 
     def test_selection_readers_use_exact_layer_selection_set(self) -> None:
         layer = SimpleNamespace(name="Roads", getSelectionSet=lambda: {25, 1, 9})

@@ -183,7 +183,7 @@ class ProjectIoTests(unittest.TestCase):
             preflight = project_io.connection_repair_preflight(project, repairs)
         self.assertIn("repair_token", preflight)
 
-    def test_connection_repair_apply_scans_project_once_and_reads_connection_properties_at_most_twice(self) -> None:
+    def test_connection_repair_apply_scans_project_once_and_reads_fresh_properties_for_each_write(self) -> None:
         old = os.path.join(self.root, "old.gdb")
         mid = os.path.join(self.root, "mid.gdb")
         new = os.path.join(self.root, "new.gdb")
@@ -240,21 +240,16 @@ class ProjectIoTests(unittest.TestCase):
         parcels.conn_reads = 0
         tables.conn_reads = 0
 
-        with (
-            patch.object(project, "listMaps", wraps=project.listMaps) as list_maps,
-            patch.object(project_io.copy, "deepcopy", wraps=project_io.copy.deepcopy) as deepcopy_mock,
-        ):
+        with patch.object(project, "listMaps", wraps=project.listMaps) as list_maps:
             applied = project_io.connection_repair_apply(
                 project, repairs, preflight["repair_token"]
             )
 
         self.assertEqual(applied["repaired_count"], 3)
         self.assertEqual(list_maps.call_count, 1)
-        self.assertEqual(roads.conn_reads, 2)
-        self.assertEqual(parcels.conn_reads, 2)
-        self.assertEqual(tables.conn_reads, 2)
-        # Only parcels specifies new_dataset_name, so deepcopy runs exactly once.
-        self.assertEqual(deepcopy_mock.call_count, 1)
+        self.assertEqual(roads.conn_reads, 3)
+        self.assertEqual(parcels.conn_reads, 3)
+        self.assertEqual(tables.conn_reads, 3)
         self.assertEqual(parcels._conn_props["dataset"], "ParcelsV2")
 
         # Repeated repair on the same item reads fresh post-mutation connectionProperties on the second repair.
@@ -288,7 +283,80 @@ class ProjectIoTests(unittest.TestCase):
             multi_applied["results"][1]["after"]["connection_properties"]["connection_info"]["database"],
             new,
         )
-        self.assertEqual(multi_item.conn_reads, 4)
+        self.assertEqual(multi_item.conn_reads, 5)
+
+    def test_connection_repair_uses_properties_changed_by_an_earlier_repair(self) -> None:
+        old = os.path.join(self.root, "old.gdb")
+        mid = os.path.join(self.root, "mid.gdb")
+        new = os.path.join(self.root, "new.gdb")
+
+        class MatchingItem(FakeItem):
+            def updateConnectionProperties(self, old, new, auto, validate, ignore_case):
+                if old == self.connectionProperties:
+                    super().updateConnectionProperties(old, new, auto, validate, ignore_case)
+
+        parcels = MatchingItem("Parcels", "layer://parcels", old)
+
+        class RelatedItem(FakeItem):
+            def updateConnectionProperties(self, old, new, auto, validate, ignore_case):
+                super().updateConnectionProperties(old, new, auto, validate, ignore_case)
+                if auto:
+                    parcels.connectionProperties = {
+                        **parcels.connectionProperties,
+                        "connection_info": {
+                            **parcels.connectionProperties["connection_info"],
+                            "database": new,
+                        },
+                    }
+
+        roads = RelatedItem("Roads", "layer://roads", old)
+        project = FakeProject([FakeMap("Main", "map://main", [roads, parcels])])
+        repairs = [
+            {
+                "map_identifier": "Main",
+                "item_identifier": "Roads",
+                "current_workspace": old,
+                "new_workspace": mid,
+            },
+            {
+                "map_identifier": "Main",
+                "item_identifier": "Parcels",
+                "current_workspace": mid,
+                "new_workspace": new,
+                "new_dataset_name": "ParcelsV2",
+            },
+        ]
+        token = project_io.connection_repair_preflight(project, repairs)["repair_token"]
+        applied = project_io.connection_repair_apply(project, repairs, token)
+
+        self.assertEqual(applied["repaired_count"], 2)
+        self.assertEqual(
+            applied["results"][1]["before"]["connection_properties"]["connection_info"]["database"],
+            mid,
+        )
+        self.assertEqual(parcels.connectionProperties["connection_info"]["database"], new)
+        self.assertEqual(parcels.connectionProperties["dataset"], "ParcelsV2")
+
+    def test_connection_repair_rolls_back_after_an_in_place_property_update(self) -> None:
+        old = os.path.join(self.root, "old.gdb")
+        new = os.path.join(self.root, "new.gdb")
+
+        class InPlaceItem(FakeItem):
+            calls = 0
+
+            def updateConnectionProperties(self, old, new, auto, validate, ignore_case):
+                self.calls += 1
+                self.connectionProperties.clear()
+                self.connectionProperties.update(new)
+                self.isBroken = self.calls == 1
+
+        item = InPlaceItem("Roads", "layer://roads", old)
+        with self.assertRaisesRegex(RuntimeError, "恢复原连接"):
+            project_io.replace_item_connection(item, old, new, new_dataset_name="RoadsV2")
+
+        self.assertEqual(item.calls, 2)
+        self.assertEqual(item.connectionProperties["connection_info"]["database"], old)
+        self.assertEqual(item.connectionProperties["dataset"], "Roads")
 
     def test_transformations_build_extent_and_return_recommended(self) -> None:
         class SpatialReference:

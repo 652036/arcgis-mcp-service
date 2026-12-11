@@ -69,32 +69,24 @@ def list_feature_datasets(arcpy: Any, workspace_path: str, wild_card: str='*', m
 def list_sde_catalog(arcpy: Any, workspace_path: str, wild_card: str='*', max_items: int=200) -> tuple[list[str], list[str]]:
     cap = max(1, min(int(max_items), 2000))
     wc = _sanitize_wildcard(wild_card)
-    fcs: list[str] = []
-    seen_fcs: set[str] = set()
     with _workspace_ctx(arcpy, workspace_path):
-        for raw_name in arcpy.ListFeatureClasses(wc, None, None) or []:
-            name = str(raw_name)
-            if name not in seen_fcs:
-                seen_fcs.add(name)
-                fcs.append(name)
-                if len(fcs) >= cap:
-                    break
-        if len(fcs) < cap:
+        fcs = [str(n) for n in (arcpy.ListFeatureClasses(wc, None, None) or [])[:cap]]
+        seen_fcs = set(fcs)
+        if len(fcs) < max_items:
             fds = [str(n) for n in (arcpy.ListDatasets(wc, 'Feature') or [])[:cap]]
             for fd in fds:
-                if len(fcs) >= cap:
+                remaining = max_items - len(fcs)
+                if remaining <= 0:
                     break
-                nested = arcpy.ListFeatureClasses(wc, None, fd or None) or []
-                for raw_name in nested:
+                nested = arcpy.ListFeatureClasses(wc, None, fd.strip() or None) or []
+                for raw_name in nested[:min(remaining, 2000)]:
                     name = str(raw_name)
                     qualified = name if '/' in name or '\\' in name else f'{fd}/{name}'
                     if qualified not in seen_fcs:
                         seen_fcs.add(qualified)
                         fcs.append(qualified)
-                        if len(fcs) >= cap:
-                            break
         tables = [str(n) for n in (arcpy.ListTables(wc) or [])[:cap]]
-    return (fcs, tables)
+    return (fcs[:max_items], tables)
 
 def list_domains(arcpy: Any, workspace_path: str, wild_card: str='*', max_items: int=200) -> list[dict[str, Any]]:
     cap = max(1, min(int(max_items), 2000))
