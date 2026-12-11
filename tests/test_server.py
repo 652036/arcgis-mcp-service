@@ -1307,3 +1307,102 @@ class ServerToolTests(unittest.TestCase):
                     {"aprx_path": "CURRENT", "bogus": 1},
                 )
             submit.assert_not_called()
+
+    def test_zoom_to_selection_uses_point_bounds_and_first_matching_mapframe(self) -> None:
+        from arcgis_pro_mcp.tools import project_map
+
+        frame = SimpleNamespace(name="Frame", getLayerExtent=MagicMock())
+        layout = SimpleNamespace(listElements=MagicMock(return_value=[frame, SimpleNamespace(name="Frame")]))
+        layer = SimpleNamespace(getSelectionSet=MagicMock(return_value={9, 3}))
+        cursor = MagicMock()
+        cursor.return_value.__enter__.return_value = iter([((1.5, 20_000_000.0),), ((-3.5, -5.0),)])
+        arcpy = SimpleNamespace(
+            Describe=MagicMock(return_value=SimpleNamespace(shapeType="Point")),
+            da=SimpleNamespace(SearchCursor=cursor),
+            Extent=MagicMock(return_value=object()),
+        )
+        with (
+            patch.object(project_map, "open_layer", return_value=(arcpy, object(), "CURRENT", object(), layer)),
+            patch.object(server, "_get_layout", return_value=layout),
+            patch.object(server, "_set_mapframe_extent") as set_extent,
+        ):
+            result = json.loads(server.arcgis_pro_zoom_to_selection("CURRENT", "Map", "Points", "Layout", "Frame"))
+
+        self.assertTrue(result["ok"])
+        layer.getSelectionSet.assert_called_once_with()
+        layout.listElements.assert_called_once_with("MAPFRAME_ELEMENT")
+        cursor.assert_called_once_with(layer, ["SHAPE@XY"])
+        arcpy.Extent.assert_called_once_with(-3.5, -5.0, 1.5, 20_000_000.0)
+        set_extent.assert_called_once_with(frame, arcpy.Extent.return_value)
+        frame.getLayerExtent.assert_not_called()
+
+    def test_zoom_to_selection_falls_back_to_full_geometry(self) -> None:
+        from arcgis_pro_mcp.tools import project_map
+
+        frame = SimpleNamespace(name="Frame")
+        layer = SimpleNamespace(getSelectionSet=lambda: {1, 2})
+        geometry = SimpleNamespace(extent=SimpleNamespace(XMin=-1.0, YMin=-2.0, XMax=10.0, YMax=20.0))
+        for shape, point_rows, expected_fields in [
+            ("Polygon", None, [["SHAPE@"]]),
+            ("Multipoint", None, [["SHAPE@"]]),
+            ("Point", [((1.0, 1.0),), ((float("nan"), 2.0),)], [["SHAPE@XY"], ["SHAPE@"]]),
+            ("Point", [(None,)], [["SHAPE@XY"], ["SHAPE@"]]),
+            ("Point", [], [["SHAPE@XY"], ["SHAPE@"]]),
+            ("Point", None, [["SHAPE@XY"], ["SHAPE@"]]),
+        ]:
+            with self.subTest(shape=shape, point_rows=point_rows):
+                geometry_cursor = MagicMock()
+                geometry_cursor.__enter__.return_value = iter([(None,), (geometry,)])
+                cursor_results = [geometry_cursor]
+                if shape == "Point":
+                    if point_rows is None:
+                        cursor_results.insert(0, RuntimeError("unsupported cursor field"))
+                    else:
+                        point_cursor = MagicMock()
+                        point_cursor.__enter__.return_value = iter(point_rows)
+                        cursor_results.insert(0, point_cursor)
+                cursor = MagicMock(side_effect=cursor_results)
+                arcpy = SimpleNamespace(
+                    Describe=MagicMock(return_value=SimpleNamespace(shapeType=shape)),
+                    da=SimpleNamespace(SearchCursor=cursor),
+                    Extent=MagicMock(return_value=object()),
+                )
+                with (
+                    patch.object(project_map, "open_layer", return_value=(arcpy, object(), "CURRENT", object(), layer)),
+                    patch.object(server, "_get_layout", return_value=SimpleNamespace(listElements=lambda _t: [frame])),
+                    patch.object(server, "_set_mapframe_extent") as set_extent,
+                ):
+                    server.arcgis_pro_zoom_to_selection("CURRENT", "Map", "Features", "Layout", "Frame")
+                self.assertEqual([call.args for call in cursor.call_args_list], [(layer, fields) for fields in expected_fields])
+                arcpy.Extent.assert_called_once_with(-1.0, -2.0, 10.0, 20.0)
+                set_extent.assert_called_once_with(frame, arcpy.Extent.return_value)
+
+    def test_zoom_to_selection_resolves_mapframe_before_checking_selection(self) -> None:
+        from arcgis_pro_mcp.tools import project_map
+
+        frame = SimpleNamespace(name="Frame")
+        layout = SimpleNamespace(listElements=MagicMock(return_value=[frame]))
+        layer = SimpleNamespace(getSelectionSet=MagicMock(return_value=set()))
+        cursor = MagicMock()
+        arcpy = SimpleNamespace(Describe=MagicMock(), da=SimpleNamespace(SearchCursor=cursor))
+        with (
+            patch.object(project_map, "open_layer", return_value=(arcpy, object(), "CURRENT", object(), layer)),
+            patch.object(server, "_get_layout", return_value=layout),
+            patch.object(server, "_set_mapframe_extent") as set_extent,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Missing"):
+                server.arcgis_pro_zoom_to_selection("CURRENT", "Map", "Features", "Layout", "Missing")
+            layout.listElements.assert_called_once_with("MAPFRAME_ELEMENT")
+            layer.getSelectionSet.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "当前选择集为空"):
+                server.arcgis_pro_zoom_to_selection("CURRENT", "Map", "Features", "Layout", "Frame")
+            arcpy.Describe.assert_not_called()
+            cursor.assert_not_called()
+
+            layer.getSelectionSet.return_value = {1}
+            arcpy.Describe.return_value = SimpleNamespace(shapeType="Polygon")
+            cursor.return_value.__enter__.return_value = iter([(None,)])
+            with self.assertRaisesRegex(RuntimeError, "选择集没有可用几何"):
+                server.arcgis_pro_zoom_to_selection("CURRENT", "Map", "Features", "Layout", "Frame")
+            cursor.assert_called_once_with(layer, ["SHAPE@"])
+            set_extent.assert_not_called()

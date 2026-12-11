@@ -385,6 +385,155 @@ class LiveAnalysisSecurityTests(unittest.TestCase):
             self.assertEqual(len(row[field]), live_analysis._MAX_CELL + 1)
             self.assertTrue(row[field].endswith("…"))
 
+    def test_field_mapping_and_field_mappings_validate_embedded_paths(self) -> None:
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        class _Arcpy:
+            def __init__(self) -> None:
+                self.created: set[str] = set()
+                self.analysis = SimpleNamespace(SpatialJoin=self._make("SpatialJoin"))
+                self.management = SimpleNamespace(
+                    Merge=self._make("Merge"),
+                    GetCount=lambda _p: SimpleNamespace(getOutput=lambda _i: "1"),
+                )
+
+            def _make(self, name: str):
+                def _run(**kwargs: object) -> object:
+                    calls.append((name, kwargs))
+                    for out_key in ("out_feature_class", "output"):
+                        if out_key in kwargs:
+                            self.created.add(str(kwargs[out_key]))
+                    return SimpleNamespace(messageCount=0, outputCount=0)
+
+                return _run
+
+            def Exists(self, path: object) -> bool:
+                return str(path) in self.created
+
+            @contextmanager
+            def EnvManager(self, **_kwargs: object):
+                yield
+
+        class _Map:
+            name = "Current"
+
+            @staticmethod
+            def listLayers() -> list[SimpleNamespace]:
+                return [
+                    SimpleNamespace(name="Roads", longName="Roads", URI="layer://roads"),
+                    SimpleNamespace(name="Zones", longName="Zones", URI="layer://zones"),
+                ]
+
+            @staticmethod
+            def listTables() -> list[object]:
+                return []
+
+            @staticmethod
+            def addDataFromPath(_path: str) -> None:
+                return None
+
+        with (
+            tempfile.TemporaryDirectory() as raw_root,
+            tempfile.TemporaryDirectory() as raw_outside,
+        ):
+            root = os.path.realpath(raw_root)
+            outside = os.path.realpath(raw_outside)
+            allowed_src = Path(root, "roads.shp")
+            allowed_src.touch()
+            outside_src = Path(outside, "secret.shp")
+            outside_src.touch()
+            escape_dir = Path(root, "escape_dir")
+            if os.name == "nt":
+                import subprocess
+
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(escape_dir), str(outside)],
+                    check=True,
+                    capture_output=True,
+                )
+            else:
+                os.symlink(outside, escape_dir, target_is_directory=True)
+            escape_link = escape_dir / "secret.shp"
+
+            try:
+                with patch.dict(
+                    os.environ,
+                    {
+                        "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                        "ARCGIS_PRO_MCP_INPUT_ROOTS": root,
+                        "ARCGIS_PRO_MCP_GP_OUTPUT_ROOT": root,
+                    },
+                    clear=True,
+                ):
+                    arcpy = _Arcpy()
+                    map_obj = _Map()
+
+                    # Quoted aliases and Join separators may contain punctuation.
+                    layer_fm = (
+                        'NAME "Roads: name / segment" true true false 50 Text 0 0,Join," /,; ",'
+                        'Roads,NAME,0,50,Zones,NAME,0,50;'
+                        'CLASS "Road class" true true false 20 Text 0 0,First,#,Roads,CLASS,0,20'
+                    )
+                    live_analysis.run_current_analysis(
+                        arcpy,
+                        map_obj,
+                        "analysis.SpatialJoin",
+                        {
+                            "target_features": {"layer": "Roads"},
+                            "join_features": {"layer": "Zones"},
+                            "out_feature_class": str(Path(root, "sj1.shp")),
+                            "field_mapping": layer_fm,
+                        },
+                    )
+                    self.assertEqual(calls[-1][1]["field_mapping"], layer_fm)
+
+                    # 2. Controlled path inside INPUT_ROOTS in Merge.field_mappings passes
+                    ok_fm = f'NAME "Name" true true false 50 Text 0 0,First,#,Roads,NAME,0,50,"{allowed_src}",NAME,0,50'
+                    live_analysis.run_current_analysis(
+                        arcpy,
+                        map_obj,
+                        "management.Merge",
+                        {
+                            "inputs": [{"layer": "Roads"}, {"layer": "Zones"}],
+                            "output": str(Path(root, "merged1.shp")),
+                            "field_mappings": ok_fm,
+                        },
+                    )
+                    self.assertEqual(calls[-1][1]["field_mappings"], ok_fm)
+
+                    # 3. Embedded paths outside INPUT_ROOTS, escaping aliases, relative/UNC/control/non-str fail
+                    bad_mappings: list[object] = [
+                        f'NAME "Name" true true false 50 Text 0 0,First,#,{outside_src},NAME,0,50',
+                        f'NAME "Name" true true false 50 Text 0 0,First,#,"{outside_src}",NAME,0,50',
+                        f'NAME "Name" true true false 50 Text 0 0,First,#,{escape_link},NAME,0,50',
+                        'NAME "Name" true true false 50 Text 0 0,First,#,../secret.shp,NAME,0,50',
+                        r'NAME "Name" true true false 50 Text 0 0,First,#,\\attacker\share\evil.shp,NAME,0,50',
+                        'NAME "Name" true true false 50 Text 0 0,First,#,Roads,NAME,0,50\nEvil',
+                        {"layer": "Roads"},
+                        ["NAME"],
+                    ]
+                    before_calls = len(calls)
+                    for idx, bad_fm in enumerate(bad_mappings):
+                        with self.subTest(bad_fm=bad_fm), self.assertRaises(RuntimeError):
+                            live_analysis.run_current_analysis(
+                                arcpy,
+                                map_obj,
+                                "analysis.SpatialJoin",
+                                {
+                                    "target_features": {"layer": "Roads"},
+                                    "join_features": {"layer": "Zones"},
+                                    "out_feature_class": str(Path(root, f"sj_bad_{idx}.shp")),
+                                    "field_mapping": bad_fm,
+                                },
+                            )
+                    self.assertEqual(len(calls), before_calls)
+            finally:
+                if os.path.lexists(escape_dir):
+                    if os.name == "nt":
+                        os.rmdir(escape_dir)
+                    else:
+                        os.unlink(escape_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

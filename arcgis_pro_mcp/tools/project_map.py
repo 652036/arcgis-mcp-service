@@ -714,17 +714,40 @@ def arcgis_pro_zoom_to_layer(aprx_path: str, map_name: str, layer_name: str, lay
     ext = desc.extent
     _srv._set_mapframe_extent(mf, ext)
     return _srv._json_dumps({'ok': True, 'aprx_path': path, 'layer_name': layer_name, 'mapframe_name': mapframe_name})
+
+
+def _selected_point_bounds(arcpy: Any, layer: Any) -> tuple[float, float, float, float] | None:
+    """Read a point layer's exact geometric bounds without building geometries."""
+    try:
+        if str(arcpy.Describe(layer).shapeType).lower() != 'point':
+            return None
+
+        xmin = ymin = xmax = ymax = None
+        with arcpy.da.SearchCursor(layer, ['SHAPE@XY']) as cursor:
+            for xy, in cursor:
+                x, y = xy
+                if isinstance(x, bool) or isinstance(y, bool) or not (math.isfinite(x) and math.isfinite(y)):
+                    return None
+                xmin = x if xmin is None else min(xmin, x)
+                ymin = y if ymin is None else min(ymin, y)
+                xmax = x if xmax is None else max(xmax, x)
+                ymax = y if ymax is None else max(ymax, y)
+        if xmin is not None:
+            return (xmin, ymin, xmax, ymax)
+    except Exception:
+        # Preserve the full-geometry cursor's behavior if the fast path is unavailable.
+        return None
+    return None
+
+
 @tool(name='arcgis_pro_zoom_to_selection')
 def arcgis_pro_zoom_to_selection(aprx_path: str, map_name: str, layer_name: str, layout_name: str, mapframe_name: str) -> str:
     arcpy, project, path, m, lyr = open_layer(aprx_path, map_name, layer_name, write=True)
     layout = _srv._get_layout(project, layout_name)
-    mf = None
-    for elm in layout.listElements('MAPFRAME_ELEMENT'):
-        if elm.name == mapframe_name:
-            mf = elm
-            break
+    mapframes = layout.listElements('MAPFRAME_ELEMENT')
+    mf = next((elm for elm in mapframes if elm.name == mapframe_name), None)
     if mf is None:
-        names = [e.name for e in layout.listElements('MAPFRAME_ELEMENT')]
+        names = [elm.name for elm in mapframes]
         _srv._raise_not_found('map frame', mapframe_name, names)
     sel = None
     try:
@@ -733,20 +756,23 @@ def arcgis_pro_zoom_to_selection(aprx_path: str, map_name: str, layer_name: str,
         sel = None
     if not sel:
         raise RuntimeError(f'图层 {layer_name!r} 当前选择集为空')
-    xmin = ymin = None
-    xmax = ymax = None
-    with arcpy.da.SearchCursor(lyr, ['SHAPE@']) as cur:
-        for geom, in cur:
-            if geom is None:
-                continue
-            e = geom.extent
-            xmin = e.XMin if xmin is None else min(xmin, e.XMin)
-            ymin = e.YMin if ymin is None else min(ymin, e.YMin)
-            xmax = e.XMax if xmax is None else max(xmax, e.XMax)
-            ymax = e.YMax if ymax is None else max(ymax, e.YMax)
-    if xmin is None:
-        raise RuntimeError(f'图层 {layer_name!r} 选择集没有可用几何')
-    _srv._set_mapframe_extent(mf, arcpy.Extent(xmin, ymin, xmax, ymax))
+    bounds = _selected_point_bounds(arcpy, lyr)
+    if bounds is None:
+        xmin = ymin = None
+        xmax = ymax = None
+        with arcpy.da.SearchCursor(lyr, ['SHAPE@']) as cur:
+            for geom, in cur:
+                if geom is None:
+                    continue
+                e = geom.extent
+                xmin = e.XMin if xmin is None else min(xmin, e.XMin)
+                ymin = e.YMin if ymin is None else min(ymin, e.YMin)
+                xmax = e.XMax if xmax is None else max(xmax, e.XMax)
+                ymax = e.YMax if ymax is None else max(ymax, e.YMax)
+        if xmin is None:
+            raise RuntimeError(f'图层 {layer_name!r} 选择集没有可用几何')
+        bounds = (xmin, ymin, xmax, ymax)
+    _srv._set_mapframe_extent(mf, arcpy.Extent(*bounds))
     return _srv._json_dumps({'ok': True, 'aprx_path': path, 'layer_name': layer_name, 'mapframe_name': mapframe_name})
 @tool(name='arcgis_pro_layer_add_field_alias')
 def arcgis_pro_layer_add_field_alias(aprx_path: str, map_name: str, layer_name: str, field_name: str, field_alias: str) -> str:
