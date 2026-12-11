@@ -874,19 +874,8 @@ def arcgis_pro_create_db_connection(out_folder_path: str, out_name: str, databas
 def arcgis_pro_list_sde_datasets(sde_connection_path: str, wild_card: str='*', max_items: int=200) -> str:
     arcpy = _srv._arcpy()
     p = _srv.validate_input_path_optional(sde_connection_path, 'sde_connection_path')
-    fcs = _srv.workspace_listing.list_feature_classes(arcpy, p, '', '', wild_card, max_items)
-    fds = _srv.workspace_listing.list_feature_datasets(arcpy, p, wild_card, max_items)
-    for fd in fds:
-        remaining = max_items - len(fcs)
-        if remaining <= 0:
-            break
-        nested = _srv.workspace_listing.list_feature_classes(arcpy, p, fd, '', wild_card, remaining)
-        for name in nested:
-            qualified = name if '/' in name or '\\' in name else f'{fd}/{name}'
-            if qualified not in fcs:
-                fcs.append(qualified)
-    tables = _srv.workspace_listing.list_tables(arcpy, p, wild_card, max_items)
-    return _srv._json_dumps({'sde_connection_path': p, 'feature_classes': fcs[:max_items], 'tables': tables})
+    fcs, tables = _srv.workspace_listing.list_sde_catalog(arcpy, p, wild_card, max_items)
+    return _srv._json_dumps({'sde_connection_path': p, 'feature_classes': fcs, 'tables': tables})
 @tool(name='arcgis_pro_add_basemap')
 def arcgis_pro_add_basemap(aprx_path: str, map_name: str, basemap_name: str) -> str:
     _, project, path, m = open_map(aprx_path, map_name, write=True)

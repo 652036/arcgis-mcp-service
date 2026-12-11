@@ -183,6 +183,113 @@ class ProjectIoTests(unittest.TestCase):
             preflight = project_io.connection_repair_preflight(project, repairs)
         self.assertIn("repair_token", preflight)
 
+    def test_connection_repair_apply_scans_project_once_and_reads_connection_properties_at_most_twice(self) -> None:
+        old = os.path.join(self.root, "old.gdb")
+        mid = os.path.join(self.root, "mid.gdb")
+        new = os.path.join(self.root, "new.gdb")
+
+        class CountingItem(FakeItem):
+            def __init__(self, name: str, uri: str, workspace: str = "") -> None:
+                self._conn_props = None
+                self.conn_reads = 0
+                super().__init__(name, uri, workspace)
+
+            @property
+            def connectionProperties(self):
+                self.conn_reads += 1
+                return self._conn_props
+
+            @connectionProperties.setter
+            def connectionProperties(self, value) -> None:
+                self._conn_props = value
+
+            def updateConnectionProperties(self, old, new, auto, validate, ignore_case):
+                del old, auto, validate, ignore_case
+                if isinstance(new, dict):
+                    self._conn_props = new
+                else:
+                    self._conn_props["connection_info"]["database"] = new
+
+        roads = CountingItem("Roads", "layer://roads", old)
+        parcels = CountingItem("Parcels", "layer://parcels", old)
+        tables = CountingItem("Owners", "table://owners", old)
+        project = FakeProject([FakeMap("Main", "map://main", [roads, parcels], [tables])])
+        repairs = [
+            {
+                "map_identifier": "map://main",
+                "item_identifier": "layer://roads",
+                "current_workspace": old,
+                "new_workspace": new,
+            },
+            {
+                "map_identifier": "map://main",
+                "item_identifier": "layer://parcels",
+                "current_workspace": old,
+                "new_workspace": new,
+                "new_dataset_name": "ParcelsV2",
+            },
+            {
+                "map_identifier": "map://main",
+                "item_identifier": "table://owners",
+                "current_workspace": old,
+                "new_workspace": new,
+            },
+        ]
+        preflight = project_io.connection_repair_preflight(project, repairs)
+        roads.conn_reads = 0
+        parcels.conn_reads = 0
+        tables.conn_reads = 0
+
+        with (
+            patch.object(project, "listMaps", wraps=project.listMaps) as list_maps,
+            patch.object(project_io.copy, "deepcopy", wraps=project_io.copy.deepcopy) as deepcopy_mock,
+        ):
+            applied = project_io.connection_repair_apply(
+                project, repairs, preflight["repair_token"]
+            )
+
+        self.assertEqual(applied["repaired_count"], 3)
+        self.assertEqual(list_maps.call_count, 1)
+        self.assertEqual(roads.conn_reads, 2)
+        self.assertEqual(parcels.conn_reads, 2)
+        self.assertEqual(tables.conn_reads, 2)
+        # Only parcels specifies new_dataset_name, so deepcopy runs exactly once.
+        self.assertEqual(deepcopy_mock.call_count, 1)
+        self.assertEqual(parcels._conn_props["dataset"], "ParcelsV2")
+
+        # Repeated repair on the same item reads fresh post-mutation connectionProperties on the second repair.
+        multi_item = CountingItem("Pipes", "layer://pipes", old)
+        multi_project = FakeProject([FakeMap("Main", "map://main", [multi_item])])
+        multi_repairs = [
+            {
+                "map_identifier": "map://main",
+                "item_identifier": "layer://pipes",
+                "current_workspace": old,
+                "new_workspace": mid,
+            },
+            {
+                "map_identifier": "map://main",
+                "item_identifier": "layer://pipes",
+                "current_workspace": mid,
+                "new_workspace": new,
+            },
+        ]
+        multi_preflight = project_io.connection_repair_preflight(multi_project, multi_repairs)
+        multi_item.conn_reads = 0
+        multi_applied = project_io.connection_repair_apply(
+            multi_project, multi_repairs, multi_preflight["repair_token"]
+        )
+        self.assertEqual(multi_applied["repaired_count"], 2)
+        self.assertEqual(
+            multi_applied["results"][1]["before"]["connection_properties"]["connection_info"]["database"],
+            mid,
+        )
+        self.assertEqual(
+            multi_applied["results"][1]["after"]["connection_properties"]["connection_info"]["database"],
+            new,
+        )
+        self.assertEqual(multi_item.conn_reads, 4)
+
     def test_transformations_build_extent_and_return_recommended(self) -> None:
         class SpatialReference:
             def __init__(self, wkid):

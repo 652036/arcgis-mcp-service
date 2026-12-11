@@ -485,6 +485,117 @@ class ServerToolTests(unittest.TestCase):
         self.assertEqual(payload["layers_cleared"], 3)
         self.assertIs(payload["selection_verified"], True)
 
+    def test_clear_map_selection_all_layers_only_clears_and_refreshes_selected_layers(self) -> None:
+        selected_indices = {3, 14}
+        selections = {i: ({i * 10} if i in selected_indices else set()) for i in range(20)}
+        layers = [
+            SimpleNamespace(
+                name=f"Layer{i}",
+                isGroupLayer=False,
+                isFeatureLayer=True,
+                getSelectionSet=(lambda idx=i: set(selections[idx])),
+            )
+            for i in range(20)
+        ]
+
+        def fake_clear(layer, _sel_type, _where):
+            idx = int(layer.name.removeprefix("Layer"))
+            selections[idx].clear()
+
+        clear = MagicMock(side_effect=fake_clear)
+        refresh = MagicMock()
+        fake_arcpy = SimpleNamespace(
+            da=SimpleNamespace(
+                Describe=lambda layer: {
+                    "FIDSet": list(selections[int(layer.name.removeprefix("Layer"))])
+                    if int(layer.name.removeprefix("Layer")) in selected_indices
+                    else None
+                }
+            ),
+            management=SimpleNamespace(SelectLayerByAttribute=clear),
+            RefreshLayer=refresh,
+        )
+        fake_map = SimpleNamespace(listLayers=lambda: layers)
+        with patch.dict(os.environ, {"ARCGIS_PRO_MCP_ALLOW_WRITE": "1"}, clear=True), patch.object(
+            server, "_open_project", return_value=(fake_arcpy, object(), r"C:\live.aprx")
+        ), patch.object(server, "_get_map", return_value=fake_map):
+            payload = json.loads(server.arcgis_pro_clear_map_selection("CURRENT", "Map", scope="all_layers"))
+
+        self.assertEqual(clear.call_count, 2)
+        self.assertEqual(refresh.call_count, 2)
+        self.assertEqual([call.args[0].name for call in clear.call_args_list], ["Layer3", "Layer14"])
+        self.assertEqual([call.args for call in refresh.call_args_list], [("Layer3",), ("Layer14",)])
+        self.assertEqual(payload["layers_cleared"], 20)
+        self.assertIs(payload["selection_verified"], True)
+
+    def test_list_sde_datasets_single_workspace_switch_early_skip_and_dedup_order(self) -> None:
+        workspace_assignments: list[str] = []
+
+        class TrackingEnv:
+            def __init__(self, initial: str) -> None:
+                self._workspace = initial
+
+            @property
+            def workspace(self) -> str:
+                return self._workspace
+
+            @workspace.setter
+            def workspace(self, value: str) -> None:
+                workspace_assignments.append(value)
+                self._workspace = value
+
+        sde_path = r"C:\conn\enterprise.sde"
+        env = TrackingEnv("initial_ws")
+        datasets = [f"FD_{i}" for i in range(10)]
+        list_datasets_mock = MagicMock(return_value=datasets)
+
+        def fake_list_fcs(_wc, _ft, fd):
+            if fd is None:
+                return ["root_a", "root_b", "root_a"]
+            if fd == "FD_0":
+                return ["fc_0", "FD_0/fc_0", "fc_0_b"]
+            return [f"fc_{fd}"]
+
+        fake_arcpy = SimpleNamespace(
+            env=env,
+            ListFeatureClasses=MagicMock(side_effect=fake_list_fcs),
+            ListDatasets=list_datasets_mock,
+            ListTables=MagicMock(return_value=["tbl_1", "tbl_2"]),
+        )
+        with (
+            patch.object(server, "_arcpy", return_value=fake_arcpy),
+            patch.object(server, "validate_input_path_optional", return_value=sde_path),
+        ):
+            payload = json.loads(server.arcgis_pro_list_sde_datasets(sde_path, max_items=50))
+
+        # Single set to sde_path + single restore to initial_ws.
+        self.assertEqual(workspace_assignments, [sde_path, "initial_ws"])
+        self.assertEqual(env.workspace, "initial_ws")
+        self.assertEqual(list_datasets_mock.call_count, 1)
+        expected_fcs = [
+            "root_a",
+            "root_b",
+            "FD_0/fc_0",
+            "FD_0/fc_0_b",
+            *[f"FD_{i}/fc_FD_{i}" for i in range(1, 10)],
+        ]
+        self.assertEqual(payload["feature_classes"], expected_fcs)
+        self.assertEqual(payload["tables"], ["tbl_1", "tbl_2"])
+
+        # When root feature classes already reach max_items, ListDatasets is skipped completely.
+        workspace_assignments.clear()
+        list_datasets_mock.reset_mock()
+        with (
+            patch.object(server, "_arcpy", return_value=fake_arcpy),
+            patch.object(server, "validate_input_path_optional", return_value=sde_path),
+        ):
+            capped = json.loads(server.arcgis_pro_list_sde_datasets(sde_path, max_items=2))
+
+        self.assertEqual(workspace_assignments, [sde_path, "initial_ws"])
+        list_datasets_mock.assert_not_called()
+        self.assertEqual(capped["feature_classes"], ["root_a", "root_b"])
+        self.assertEqual(capped["tables"], ["tbl_1", "tbl_2"])
+
     def test_selection_readers_use_exact_layer_selection_set(self) -> None:
         layer = SimpleNamespace(name="Roads", getSelectionSet=lambda: {25, 1, 9})
         with patch.object(

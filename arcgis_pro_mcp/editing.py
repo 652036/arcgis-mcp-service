@@ -157,7 +157,72 @@ def _validated_operations(operations: list[dict[str, Any]]) -> list[dict[str, An
         normalized.append(op)
     return normalized
 
-def _oid_field(arcpy: Any, dataset: str) -> str:
+class _DatasetMetaCache:
+    """Request-scoped cache for ArcPy dataset/workspace metadata within one preflight/apply call."""
+
+    def __init__(self, arcpy: Any) -> None:
+        self._arcpy = arcpy
+        self._describes: dict[str, Any] = {}
+        self._fields: dict[str, dict[str, Any]] = {}
+        self._oid_fields: dict[str, str] = {}
+        self._workspaces: dict[str, tuple[str, bool]] = {}
+        self._geom_profiles: dict[str, dict[str, Any]] = {}
+
+    def describe(self, path: str) -> Any:
+        key = normalize_path(path)
+        if key not in self._describes:
+            self._describes[key] = self._arcpy.Describe(path)
+        return self._describes[key]
+
+    def fields(self, dataset: str) -> dict[str, Any]:
+        key = normalize_path(dataset)
+        if key not in self._fields:
+            self._fields[key] = {field.name: field for field in self._arcpy.ListFields(dataset)}
+        return self._fields[key]
+
+    def oid_field(self, dataset: str) -> str:
+        key = normalize_path(dataset)
+        if key not in self._oid_fields:
+            desc = self.describe(dataset)
+            oid = str(getattr(desc, 'OIDFieldName', '') or '')
+            if not oid:
+                raise RuntimeError('数据集没有 OID 字段，无法建立稳定编辑预检')
+            self._oid_fields[key] = oid
+        return self._oid_fields[key]
+
+    def workspace_for_dataset(self, dataset: str) -> tuple[str, bool]:
+        key = normalize_path(dataset)
+        if key not in self._workspaces:
+            desc = self.describe(dataset)
+            workspace = str(getattr(desc, 'path', '') or '')
+            if not workspace:
+                raise RuntimeError('无法确定数据集工作空间，不能启动原子编辑会话')
+            for _ in range(4):
+                workspace_desc = self.describe(workspace)
+                if getattr(workspace_desc, 'workspaceType', None) is not None or str(getattr(workspace_desc, 'dataType', '')).lower() == 'workspace':
+                    break
+                parent = str(getattr(workspace_desc, 'path', '') or '')
+                if not parent or normalize_path(parent) == normalize_path(workspace):
+                    break
+                workspace = parent
+            self._workspaces[key] = (workspace, bool(getattr(desc, 'isVersioned', False)))
+        return self._workspaces[key]
+
+    def geometry_profile(self, dataset: str, fields: dict[str, Any] | None=None) -> dict[str, Any]:
+        key = normalize_path(dataset)
+        if key not in self._geom_profiles:
+            resolved_fields = fields if fields is not None else self.fields(dataset)
+            desc = self.describe(dataset)
+            shape_type = str(getattr(desc, 'shapeType', '') or '').strip().lower()
+            has_geometry_field = bool(shape_type) or any(str(getattr(field, 'type', '')).casefold() == 'geometry' for field in resolved_fields.values())
+            has_z = getattr(desc, 'hasZ', None)
+            has_m = getattr(desc, 'hasM', None)
+            self._geom_profiles[key] = {'shape_type': shape_type, 'has_geometry_field': has_geometry_field, 'spatial_ref': getattr(desc, 'spatialReference', None), 'has_z': bool(has_z) if has_z is not None else None, 'has_m': bool(has_m) if has_m is not None else None}
+        return self._geom_profiles[key]
+
+def _oid_field(arcpy: Any, dataset: str, *, meta_cache: _DatasetMetaCache | None=None) -> str:
+    if meta_cache is not None:
+        return meta_cache.oid_field(dataset)
     desc = arcpy.Describe(dataset)
     oid = str(getattr(desc, 'OIDFieldName', '') or '')
     if not oid:
@@ -167,8 +232,14 @@ def _oid_field(arcpy: Any, dataset: str) -> str:
 def _oid_chunks(oids: list[int], chunk_size: int=_OID_IN_CHUNK_SIZE) -> list[list[int]]:
     return [oids[offset:offset + chunk_size] for offset in range(0, len(oids), chunk_size)]
 
-def _selected_oids(arcpy: Any, dataset: str, where_clause: str) -> list[int]:
-    oid = _oid_field(arcpy, dataset)
+def _selected_oids(arcpy: Any, dataset: str, where_clause: str, *, meta_cache: _DatasetMetaCache | None=None, selected_oids_cache: dict[tuple[str, str], list[int]] | None=None) -> list[int]:
+    cache_key: tuple[str, str] | None = None
+    if selected_oids_cache is not None:
+        cache_key = (normalize_path(dataset), where_clause)
+        cached = selected_oids_cache.get(cache_key)
+        if cached is not None:
+            return list(cached)
+    oid = _oid_field(arcpy, dataset, meta_cache=meta_cache)
     values: list[int] = []
     with arcpy.da.SearchCursor(dataset, [oid], where_clause) as cursor:
         for row in cursor:
@@ -176,6 +247,8 @@ def _selected_oids(arcpy: Any, dataset: str, where_clause: str) -> list[int]:
                 raise RuntimeError(f'预检命中超过 {_MAX_PREFLIGHT_ROWS} 行，请缩小 where_clause')
             values.append(int(row[0]))
     values.sort()
+    if selected_oids_cache is not None and cache_key is not None:
+        selected_oids_cache[cache_key] = list(values)
     return values
 
 def _oid_where_clause(arcpy: Any, dataset: str, oid_field: str, oids: list[int]) -> str:
@@ -183,10 +256,10 @@ def _oid_where_clause(arcpy: Any, dataset: str, oid_field: str, oids: list[int])
     field = delimiter(dataset, oid_field) if callable(delimiter) else oid_field
     return f"{field} IN ({','.join(str(value) for value in oids)})"
 
-def _existing_target_oids(arcpy: Any, dataset: str, oids: list[int]) -> list[int]:
+def _existing_target_oids(arcpy: Any, dataset: str, oids: list[int], *, meta_cache: _DatasetMetaCache | None=None) -> list[int]:
     if not oids:
         return []
-    oid_field = _oid_field(arcpy, dataset)
+    oid_field = _oid_field(arcpy, dataset, meta_cache=meta_cache)
     found: set[int] = set()
     for chunk in _oid_chunks(sorted(set(oids))):
         where = _oid_where_clause(arcpy, dataset, oid_field, chunk)
@@ -249,7 +322,9 @@ def _spatial_references_compatible(target_sr: Any, geom_sr: Any) -> bool:
         return target_text.casefold() == geom_text.casefold()
     return False
 
-def _dataset_geometry_profile(arcpy: Any, dataset: str, fields: dict[str, Any]) -> dict[str, Any]:
+def _dataset_geometry_profile(arcpy: Any, dataset: str, fields: dict[str, Any], *, meta_cache: _DatasetMetaCache | None=None) -> dict[str, Any]:
+    if meta_cache is not None:
+        return meta_cache.geometry_profile(dataset, fields)
     desc = arcpy.Describe(dataset)
     shape_type = str(getattr(desc, 'shapeType', '') or '').strip().lower()
     has_geometry_field = bool(shape_type) or any(str(getattr(field, 'type', '')).casefold() == 'geometry' for field in fields.values())
@@ -517,9 +592,11 @@ def _validate_geometry_value(arcpy: Any, token: str, raw_value: Any, profile: di
         return (canonical_json, False, digest)
     raise RuntimeError(f'{label} 不支持的几何 token：{token!r}')
 
-def _operation_plan(arcpy: Any, dataset: str, operations: list[dict[str, Any]], *, fields: dict[str, Any] | None=None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _operation_plan(arcpy: Any, dataset: str, operations: list[dict[str, Any]], *, fields: dict[str, Any] | None=None, meta_cache: _DatasetMetaCache | None=None, selected_oids_cache: dict[tuple[str, str], list[int]] | None=None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if fields is None:
-        fields = {field.name: field for field in arcpy.ListFields(dataset)}
+        fields = meta_cache.fields(dataset) if meta_cache is not None else {field.name: field for field in arcpy.ListFields(dataset)}
+    if selected_oids_cache is None:
+        selected_oids_cache = {}
     geom_profile: dict[str, Any] | None = None
     public_plan: list[dict[str, Any]] = []
     exec_plan: list[dict[str, Any]] = []
@@ -527,14 +604,14 @@ def _operation_plan(arcpy: Any, dataset: str, operations: list[dict[str, Any]], 
     def get_geom_profile() -> dict[str, Any]:
         nonlocal geom_profile
         if geom_profile is None:
-            geom_profile = _dataset_geometry_profile(arcpy, dataset, fields)
+            geom_profile = _dataset_geometry_profile(arcpy, dataset, fields, meta_cache=meta_cache)
         return geom_profile
     for index, op in enumerate(operations):
         kind = op['kind']
         item: dict[str, Any] = {'index': index, 'kind': kind}
         exec_item: dict[str, Any] = {'index': index, 'kind': kind}
         if kind in {'update', 'delete'}:
-            oids = _selected_oids(arcpy, dataset, op['where_clause'])
+            oids = _selected_oids(arcpy, dataset, op['where_clause'], meta_cache=meta_cache, selected_oids_cache=selected_oids_cache)
             expected_count = op.get('expected_count')
             if expected_count is not None and int(expected_count) != len(oids):
                 raise RuntimeError(f'operations[{index}] expected_count={expected_count}，实际命中 {len(oids)} 行')
@@ -604,7 +681,7 @@ def _operation_plan(arcpy: Any, dataset: str, operations: list[dict[str, Any]], 
             exec_item['prepared_rows'] = prepared_rows
         else:
             target_oids = sorted(row['oid'] for row in op['rows'])
-            existing_oids = _existing_target_oids(arcpy, dataset, target_oids)
+            existing_oids = _existing_target_oids(arcpy, dataset, target_oids, meta_cache=meta_cache)
             if existing_oids != target_oids:
                 missing = sorted(set(target_oids) - set(existing_oids))
                 raise RuntimeError(f'operations[{index}] geometry 目标 OID 不存在：{missing[:50]}')
@@ -638,12 +715,15 @@ def _plan_state(plan: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def edit_preflight(arcpy: Any, dataset_path: str, operations: list[dict[str, Any]]) -> dict[str, Any]:
     dataset = validate_input_path_optional(dataset_path, 'dataset_path')
     normalized = _validated_operations(operations)
-    plan, _exec_plan = _operation_plan(arcpy, dataset, normalized)
+    meta_cache = _DatasetMetaCache(arcpy)
+    plan, _exec_plan = _operation_plan(arcpy, dataset, normalized, meta_cache=meta_cache)
     issued_at = time.time()
     payload = {'jti': secrets.token_urlsafe(16), 'scope': 'dataset', 'dataset': normalize_path(dataset), 'operations_digest': hashlib.sha256(_canonical(normalized)).hexdigest(), 'plan': _plan_state(plan), 'issued_at': issued_at, 'expires_at': issued_at + _TOKEN_TTL_SECONDS}
     return {'ok': True, 'dataset_path': normalize_path(dataset), 'plan': plan, 'total_affected': sum(item['affected_count'] for item in plan), 'edit_token': _sign(payload), 'expires_at': payload['expires_at'], 'native_pro_undo': False, 'note': 'token 仅适用于同一 MCP/窗口宿主进程；CURRENT 原生 Undo/Redo 需要 SDK Add-in'}
 
-def _workspace_for_dataset(arcpy: Any, dataset: str) -> tuple[str, bool]:
+def _workspace_for_dataset(arcpy: Any, dataset: str, *, meta_cache: _DatasetMetaCache | None=None) -> tuple[str, bool]:
+    if meta_cache is not None:
+        return meta_cache.workspace_for_dataset(dataset)
     desc = arcpy.Describe(dataset)
     workspace = str(getattr(desc, 'path', '') or '')
     if not workspace:
@@ -658,26 +738,13 @@ def _workspace_for_dataset(arcpy: Any, dataset: str) -> tuple[str, bool]:
         workspace = parent
     return (workspace, bool(getattr(desc, 'isVersioned', False)))
 
-def _verify_snapshot_in_transaction(arcpy: Any, items: list[tuple[str, dict[str, Any], dict[str, Any]]]) -> None:
-    for index, (dataset, operation, exec_item) in enumerate(items):
-        kind = operation['kind']
-        if kind in {'update', 'delete'}:
-            expected_oids = exec_item['target_oids']
-            current_oids = _selected_oids(arcpy, dataset, operation['where_clause'])
-            if current_oids != expected_oids:
-                raise RuntimeError(f'operations[{index}] 事务内目标 OID 集合在预检后发生漂移；事务将回滚')
-        elif kind == 'update_geometry':
-            expected_oids = exec_item['target_oids']
-            current_oids = _existing_target_oids(arcpy, dataset, expected_oids)
-            if current_oids != expected_oids:
-                raise RuntimeError(f'operations[{index}] 事务内 geometry 目标 OID 集合已变化；事务将回滚')
-
-def _update_by_oids(arcpy: Any, dataset: str, updates: dict[str, Any], target_oids: list[int]) -> tuple[int, bool]:
+def _update_by_oids(arcpy: Any, dataset: str, updates: dict[str, Any], target_oids: list[int], *, meta_cache: _DatasetMetaCache | None=None) -> tuple[int, bool]:
     if not target_oids:
         return (0, False)
-    oid_field = _oid_field(arcpy, dataset)
+    oid_field = _oid_field(arcpy, dataset, meta_cache=meta_cache)
     update_fields = list(updates.keys())
-    type_map = {f.name: f.type for f in arcpy.ListFields(dataset)}
+    fields = meta_cache.fields(dataset) if meta_cache is not None else {f.name: f for f in arcpy.ListFields(dataset)}
+    type_map = {name: field.type for name, field in fields.items()}
     for uf in update_fields:
         if uf not in type_map:
             raise RuntimeError(f'未知字段: {uf!r}')
@@ -704,10 +771,10 @@ def _update_by_oids(arcpy: Any, dataset: str, updates: dict[str, Any], target_oi
         raise RuntimeError(f'锁定 OID 更新集不匹配：预期 {len(target_oids)} 行，实际命中 {len(updated_oids)} 行；事务将回滚')
     return (len(updated_oids), False)
 
-def _delete_by_oids(arcpy: Any, dataset: str, target_oids: list[int]) -> tuple[int, bool]:
+def _delete_by_oids(arcpy: Any, dataset: str, target_oids: list[int], *, meta_cache: _DatasetMetaCache | None=None) -> tuple[int, bool]:
     if not target_oids:
         return (0, False)
-    oid_field = _oid_field(arcpy, dataset)
+    oid_field = _oid_field(arcpy, dataset, meta_cache=meta_cache)
     target_set = set(target_oids)
     deleted_oids: set[int] = set()
     for chunk in _oid_chunks(target_oids):
@@ -735,11 +802,11 @@ def _insert_prepared_rows(arcpy: Any, dataset: str, exec_item: dict[str, Any]) -
             inserted += 1
     return (inserted, False)
 
-def _update_geometry(arcpy: Any, dataset: str, exec_item: dict[str, Any]) -> int:
+def _update_geometry(arcpy: Any, dataset: str, exec_item: dict[str, Any], *, meta_cache: _DatasetMetaCache | None=None) -> int:
     target_oids: list[int] = exec_item['target_oids']
     if not target_oids:
         return 0
-    oid_field = _oid_field(arcpy, dataset)
+    oid_field = _oid_field(arcpy, dataset, meta_cache=meta_cache)
     values: dict[int, Any] = exec_item['prepared_geometries']
     geom_field: str = exec_item['cursor_geometry_field']
     target_set = set(target_oids)
@@ -761,15 +828,15 @@ def _update_geometry(arcpy: Any, dataset: str, exec_item: dict[str, Any]) -> int
         raise RuntimeError(f'锁定 OID 几何更新集不匹配：预期 {len(target_oids)} 行，实际命中 {len(updated_oids)} 行；事务将回滚')
     return len(updated_oids)
 
-def _execute_operation(arcpy: Any, dataset: str, operation: dict[str, Any], exec_item: dict[str, Any]) -> tuple[int, bool]:
+def _execute_operation(arcpy: Any, dataset: str, operation: dict[str, Any], exec_item: dict[str, Any], *, meta_cache: _DatasetMetaCache | None=None) -> tuple[int, bool]:
     kind = operation['kind']
     if kind == 'update':
-        return _update_by_oids(arcpy, dataset, operation['updates'], exec_item['target_oids'])
+        return _update_by_oids(arcpy, dataset, operation['updates'], exec_item['target_oids'], meta_cache=meta_cache)
     if kind == 'insert':
         return _insert_prepared_rows(arcpy, dataset, exec_item)
     if kind == 'delete':
-        return _delete_by_oids(arcpy, dataset, exec_item['target_oids'])
-    return (_update_geometry(arcpy, dataset, exec_item), False)
+        return _delete_by_oids(arcpy, dataset, exec_item['target_oids'], meta_cache=meta_cache)
+    return (_update_geometry(arcpy, dataset, exec_item, meta_cache=meta_cache), False)
 
 def edit_apply(arcpy: Any, dataset_path: str, operations: list[dict[str, Any]], edit_token: str) -> dict[str, Any]:
     dataset = validate_input_path_optional(dataset_path, 'dataset_path')
@@ -786,10 +853,8 @@ def edit_apply(arcpy: Any, dataset_path: str, operations: list[dict[str, Any]], 
     digest = hashlib.sha256(_canonical(normalized)).hexdigest()
     if digest != token_payload.get('operations_digest'):
         raise RuntimeError('operations 已在预检后改变，请重新执行 edit_preflight')
-    plan, exec_plan = _operation_plan(arcpy, dataset, normalized)
-    if _plan_state(plan) != token_payload.get('plan'):
-        raise RuntimeError('目标行在预检后已改变，请重新预检；本次未写入')
-    workspace, multiuser_mode = _workspace_for_dataset(arcpy, dataset)
+    meta_cache = _DatasetMetaCache(arcpy)
+    workspace, multiuser_mode = _workspace_for_dataset(arcpy, dataset, meta_cache=meta_cache)
     _consume_token(str(token_payload['jti']), float(token_payload['expires_at']))
     editor = arcpy.da.Editor(workspace)
     results: list[dict[str, Any]] = []
@@ -799,11 +864,13 @@ def edit_apply(arcpy: Any, dataset_path: str, operations: list[dict[str, Any]], 
     try:
         editor.startOperation()
         operation_started = True
-        _verify_snapshot_in_transaction(arcpy, [(dataset, op, exec_plan[index]) for index, op in enumerate(normalized)])
+        plan, exec_plan = _operation_plan(arcpy, dataset, normalized, meta_cache=meta_cache, selected_oids_cache={})
+        if _plan_state(plan) != token_payload.get('plan'):
+            raise RuntimeError('目标行在预检后已发生漂移，事务将回滚；请重新预检；本次未写入')
         for index, op in enumerate(normalized):
             kind = op['kind']
             expected = int(plan[index]['affected_count'])
-            changed, truncated = _execute_operation(arcpy, dataset, op, exec_plan[index])
+            changed, truncated = _execute_operation(arcpy, dataset, op, exec_plan[index], meta_cache=meta_cache)
             if truncated or changed != expected:
                 raise RuntimeError(f'operations[{index}] 预期变更 {expected} 行，实际 {changed} 行；事务将回滚')
             results.append({'index': index, 'kind': kind, 'changed_count': changed})
@@ -820,7 +887,7 @@ def edit_apply(arcpy: Any, dataset_path: str, operations: list[dict[str, Any]], 
         raise
     return {'ok': True, 'dataset_path': normalize_path(dataset), 'committed': committed, 'operations': results, 'changed_count': sum(item['changed_count'] for item in results), 'native_pro_undo': False}
 
-def _validated_workspace_operations(arcpy: Any, operations: list[dict[str, Any]]) -> tuple[str, bool, list[dict[str, Any]]]:
+def _validated_workspace_operations(arcpy: Any, operations: list[dict[str, Any]], *, meta_cache: _DatasetMetaCache | None=None) -> tuple[str, bool, list[dict[str, Any]]]:
     if not operations or len(operations) > _MAX_OPERATIONS:
         raise RuntimeError(f'operations 必须为 1–{_MAX_OPERATIONS} 项数组')
     normalized: list[dict[str, Any]] = []
@@ -834,7 +901,7 @@ def _validated_workspace_operations(arcpy: Any, operations: list[dict[str, Any]]
         operation.pop('dataset_path', None)
         operation = _validated_operations([operation])[0]
         operation['dataset_path'] = normalize_path(dataset)
-        current_workspace, versioned = _workspace_for_dataset(arcpy, dataset)
+        current_workspace, versioned = _workspace_for_dataset(arcpy, dataset, meta_cache=meta_cache)
         current_workspace = normalize_path(current_workspace)
         if workspace is None:
             workspace = current_workspace
@@ -845,17 +912,22 @@ def _validated_workspace_operations(arcpy: Any, operations: list[dict[str, Any]]
     assert workspace is not None
     return (workspace, multiuser_mode, normalized)
 
-def _workspace_plans(arcpy: Any, operations: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _workspace_plans(arcpy: Any, operations: list[dict[str, Any]], *, meta_cache: _DatasetMetaCache | None=None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     plans: list[dict[str, Any]] = []
     exec_plans: list[dict[str, Any]] = []
     fields_by_dataset: dict[str, dict[str, Any]] = {}
+    selected_oids_cache: dict[tuple[str, str], list[int]] = {}
     for operation in operations:
         dataset = operation['dataset_path']
-        if dataset not in fields_by_dataset:
-            fields_by_dataset[dataset] = {field.name: field for field in arcpy.ListFields(dataset)}
+        if meta_cache is not None:
+            fields = meta_cache.fields(dataset)
+        else:
+            if dataset not in fields_by_dataset:
+                fields_by_dataset[dataset] = {field.name: field for field in arcpy.ListFields(dataset)}
+            fields = fields_by_dataset[dataset]
         payload = dict(operation)
         payload.pop('dataset_path', None)
-        plan_list, exec_list = _operation_plan(arcpy, dataset, [payload], fields=fields_by_dataset[dataset])
+        plan_list, exec_list = _operation_plan(arcpy, dataset, [payload], fields=fields, meta_cache=meta_cache, selected_oids_cache=selected_oids_cache)
         plan = plan_list[0]
         plans.append({'dataset_path': dataset, 'kind': plan['kind'], 'affected_count': plan['affected_count'], 'oid_digest': plan.get('oid_digest', ''), 'geometry_digest': plan.get('geometry_digest', ''), 'details': plan})
         exec_plans.append(exec_list[0])
@@ -865,14 +937,16 @@ def _workspace_plan_state(plans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{'dataset_path': item['dataset_path'], 'kind': item['kind'], 'affected_count': item['affected_count'], 'oid_digest': item.get('oid_digest', ''), 'geometry_digest': item.get('geometry_digest', '')} for item in plans]
 
 def workspace_edit_preflight(arcpy: Any, operations: list[dict[str, Any]]) -> dict[str, Any]:
-    workspace, _multiuser_mode, normalized = _validated_workspace_operations(arcpy, operations)
-    plans, _exec_plans = _workspace_plans(arcpy, normalized)
+    meta_cache = _DatasetMetaCache(arcpy)
+    workspace, _multiuser_mode, normalized = _validated_workspace_operations(arcpy, operations, meta_cache=meta_cache)
+    plans, _exec_plans = _workspace_plans(arcpy, normalized, meta_cache=meta_cache)
     issued_at = time.time()
     payload = {'jti': secrets.token_urlsafe(16), 'scope': 'workspace', 'workspace': workspace, 'operations_digest': hashlib.sha256(_canonical(normalized)).hexdigest(), 'plan': _workspace_plan_state(plans), 'issued_at': issued_at, 'expires_at': issued_at + _TOKEN_TTL_SECONDS}
     return {'ok': True, 'workspace': workspace, 'plan': plans, 'total_affected': sum(item['affected_count'] for item in plans), 'edit_token': _sign(payload), 'expires_at': payload['expires_at'], 'native_pro_undo': False}
 
 def workspace_edit_apply(arcpy: Any, operations: list[dict[str, Any]], edit_token: str) -> dict[str, Any]:
-    workspace, multiuser_mode, normalized = _validated_workspace_operations(arcpy, operations)
+    meta_cache = _DatasetMetaCache(arcpy)
+    workspace, multiuser_mode, normalized = _validated_workspace_operations(arcpy, operations, meta_cache=meta_cache)
     if any(operation['kind'] == 'delete' for operation in normalized):
         require_allow_destructive()
     else:
@@ -885,9 +959,6 @@ def workspace_edit_apply(arcpy: Any, operations: list[dict[str, Any]], edit_toke
     digest = hashlib.sha256(_canonical(normalized)).hexdigest()
     if digest != token_payload.get('operations_digest'):
         raise RuntimeError('workspace operations 已在预检后改变')
-    plans, exec_plans = _workspace_plans(arcpy, normalized)
-    if _workspace_plan_state(plans) != token_payload.get('plan'):
-        raise RuntimeError('workspace 目标行在预检后已改变；本次未写入')
     _consume_token(str(token_payload['jti']), float(token_payload['expires_at']))
     editor = arcpy.da.Editor(workspace)
     results: list[dict[str, Any]] = []
@@ -896,16 +967,15 @@ def workspace_edit_apply(arcpy: Any, operations: list[dict[str, Any]], edit_toke
     try:
         editor.startOperation()
         operation_started = True
-        tx_items: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        plans, exec_plans = _workspace_plans(arcpy, normalized, meta_cache=meta_cache)
+        if _workspace_plan_state(plans) != token_payload.get('plan'):
+            raise RuntimeError('workspace 目标行在预检后已发生漂移，事务将回滚；本次未写入')
         for index, operation in enumerate(normalized):
             dataset = operation['dataset_path']
             payload = dict(operation)
             payload.pop('dataset_path', None)
-            tx_items.append((dataset, payload, exec_plans[index]))
-        _verify_snapshot_in_transaction(arcpy, tx_items)
-        for index, (dataset, payload, exec_item) in enumerate(tx_items):
             expected = int(plans[index]['affected_count'])
-            changed, truncated = _execute_operation(arcpy, dataset, payload, exec_item)
+            changed, truncated = _execute_operation(arcpy, dataset, payload, exec_plans[index], meta_cache=meta_cache)
             if truncated or changed != expected:
                 raise RuntimeError(f'operations[{index}] 预期变更 {expected} 行，实际 {changed} 行；事务将回滚')
             results.append({'index': index, 'dataset_path': dataset, 'kind': payload['kind'], 'changed_count': changed})
