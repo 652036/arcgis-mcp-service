@@ -413,12 +413,17 @@ class ToolProtocolTests(unittest.TestCase):
             )
         finally:
             sys.modules.pop("arcgis_pro_mcp.server", None)
+            pkg = sys.modules.get("arcgis_pro_mcp")
             if shim_installed:
                 sys.modules.pop("mcp.server.fastmcp", None)
             if previous_fastmcp is not None:
                 sys.modules["mcp.server.fastmcp"] = previous_fastmcp
             if previous_server is not None:
                 sys.modules["arcgis_pro_mcp.server"] = previous_server
+                if pkg is not None:
+                    pkg.server = previous_server  # type: ignore[attr-defined]
+            elif pkg is not None and hasattr(pkg, "server"):
+                delattr(pkg, "server")
 
     def test_all_460_tools_strict_mcp_contract_compliance(self) -> None:
         from arcgis_pro_mcp import server, tool_protocol
