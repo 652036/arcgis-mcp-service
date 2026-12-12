@@ -125,14 +125,19 @@ class RasterRuntimeTests(unittest.TestCase):
             [("check", "Spatial"), ("out", "Spatial")],
         )
 
-    def test_extension_scope_returns_non_spatial_license(self) -> None:
+    def test_extension_scope_keeps_network_license_case_insensitively(self) -> None:
         arcpy = _Arcpy()
-        with raster_runtime.checked_out_extension(arcpy, "Network"):
+        with raster_runtime.checked_out_extension(arcpy, "network"):
             pass
-        self.assertEqual(
-            arcpy.extension_events,
-            [("check", "Network"), ("out", "Network"), ("in", "Network")],
-        )
+        self.assertEqual(arcpy.extension_events, [("check", "network"), ("out", "network")])
+
+    def test_extension_scope_returns_other_licenses(self) -> None:
+        for name in ("3D", "ImageAnalyst"):
+            with self.subTest(name=name):
+                arcpy = _Arcpy()
+                with raster_runtime.checked_out_extension(arcpy, name):
+                    pass
+                self.assertEqual(arcpy.extension_events, [("check", name), ("out", name), ("in", name)])
 
     def test_extension_scope_rejects_unavailable_license(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "不可用"):

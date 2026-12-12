@@ -9,6 +9,9 @@ Chinese version: [`CHANGELOG.zh-CN.md`](./CHANGELOG.zh-CN.md)
 ### Added
 - `arcgis_pro_raster_info` optionally counts valid pixels in single-band rasters and reports their planar area for projected coordinate systems.
 
+### Fixed
+- Keep the Network Analyst license until the MCP host exits. Returning it after a route, closest facility, OD cost matrix, or service area solve could terminate the ArcGIS Pro 3.6 Python process before the client received a response.
+
 ### Security
 - Generic GP now authorizes only an immutable reviewed manifest of exact Esri built-ins and fixed parameter contracts. Approved names dispatch through canonical ArcPy system-toolbox modules; live `ListTools` entries, `GetParameterInfo` metadata, and generated top-level aliases can no longer introduce project, user, script, model, imported, or third-party implementations. Capability responses expose the exact manifest through `generic_gp_approved_tools`.
 

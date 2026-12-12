@@ -55,7 +55,9 @@ def checked_out_extension(arcpy: Any, extension_name: str) -> Iterator[None]:
     try:
         yield
     finally:
-        if checked_out_here and name.casefold() != 'spatial':
+        # In Pro 3.6, checking these extensions in after analysis can terminate
+        # the native host before MCP replies. Let ArcPy release them at process exit.
+        if checked_out_here and name.casefold() not in {'spatial', 'network'}:
             with suppress(Exception):
                 arcpy.CheckInExtension(name)
 
