@@ -20,6 +20,7 @@ DOMAIN_MODULES: tuple[tuple[str, str], ...] = (('window', 'core_window'), ('proj
 DOMAIN_KEYS: frozenset[str] = frozenset((d for d, _ in DOMAIN_MODULES))
 DOMAIN_ALIASES: dict[str, str] = {**{d: d for d, _ in DOMAIN_MODULES}, **{m: d for d, m in DOMAIN_MODULES}, 'stats': 'stats_network', 'network': 'stats_network', 'schema': 'editing', 'publishing': 'cartography', 'utility': 'enterprise', 'sdk': 'enterprise'}
 AVAILABLE_TOOL_PROFILES: tuple[str, ...] = ('full', 'core', *(d for d, _ in DOMAIN_MODULES))
+CORE_PROFILE_DOMAINS: frozenset[str] = frozenset({'window', 'project', 'data', 'gp', 'raster', 'cartography'})
 CORE_PROFILE_TOOLS: frozenset[str] = frozenset(f'arcgis_pro_{n}' for n in 'environment_info server_capabilities tool_info list_windows select_window window_status detach_window window_job_submit window_job_status window_job_cancel window_wait_for_change active_view_info open_map_view zoom_active_view_to_layer export_active_view_image list_projects project_summary save_project save_project_copy list_maps list_layouts list_layers list_tables layer_properties get_layer_extent map_spatial_reference list_broken_sources add_layer_from_path remove_layer set_layer_visible set_definition_query select_layer_by_attribute describe list_fields dataset_exists dataset_schema verify_output_dataset workspace_list_feature_classes workspace_list_rasters workspace_list_tables da_table_sample da_query_rows da_distinct_values gp_run_tool gp_list_registered gp_list_toolboxes gp_list_tools_in_toolbox gp_get_messages gp_get_count extension_status analysis_asset_info analysis_result_status gp_clip_raster_checked raster_info export_layout_pdf export_layout_image export_map_to_image set_simple_renderer set_unique_value_renderer toggle_layer_labels'.split())
 
 @dataclass(frozen=True)
@@ -38,6 +39,16 @@ class ResolvedToolProfile:
 
     def allows(self, tool_name: str, domain: str) -> bool:
         return self.include_all or domain in self.domains or tool_name in self.explicit_tools
+
+
+def required_domains_for_profile(resolved: ResolvedToolProfile) -> frozenset[str]:
+    """Return the exact set of domain keys whose modules must be imported for ``resolved``."""
+    if resolved.include_all:
+        return DOMAIN_KEYS
+    domains = set(resolved.domains)
+    if resolved.explicit_tools:
+        domains.update(CORE_PROFILE_DOMAINS)
+    return frozenset(domains)
 
 def tool(*, name: str, description: str='') -> Any:
 

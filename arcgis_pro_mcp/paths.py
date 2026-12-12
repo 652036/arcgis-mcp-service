@@ -6,8 +6,6 @@ import os
 import re
 from typing import Any
 
-from arcgis_pro_mcp import session_refs
-
 _PROJECT_ROOT_ENV = 'ARCGIS_PRO_MCP_PROJECT_ROOTS'
 _INPUT_ROOT_ENV = 'ARCGIS_PRO_MCP_INPUT_ROOTS'
 _INLINE_DB_PASSWORD_ENV = 'ARCGIS_PRO_MCP_ALLOW_INLINE_DB_PASSWORD'
@@ -272,6 +270,8 @@ def _validate_under_roots(raw_path: str, p: str, label: str, roots: list[str], e
     raise RuntimeError(f'{label} 必须位于 {env_desc} 中的某一目录下（使用 {os.pathsep!r} 分隔多个根路径）')
 
 def validate_input_path_optional(input_path: Any, label: str) -> Any:
+    from arcgis_pro_mcp import session_refs
+
     if session_refs.is_reference(input_path):
         return session_refs.resolve(input_path)
     if not isinstance(input_path, str):

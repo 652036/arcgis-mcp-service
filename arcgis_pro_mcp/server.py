@@ -89,16 +89,58 @@ _LAZY_BACKEND_MODULES: frozenset[str] = frozenset(
 )
 
 
+_LAZY_SERVER_EXPORTS: dict[str, tuple[str, str]] = {
+    "_detach_selected_window": ("window", "core_window"),
+    "_selection_state": ("window", "core_window"),
+    "_layer_position": ("project", "project_map"),
+    "_project_item": ("project", "project_map"),
+    "_project_data_source": ("project", "project_map"),
+    "_clamp_dpi": ("cartography", "cartography_publishing"),
+    "_find_layout_text_element": ("cartography", "cartography_publishing"),
+    "_symbology_template_path": ("cartography", "cartography_publishing"),
+    "_publishing_arcpy": ("cartography", "cartography_publishing"),
+    "_chart_member": ("cartography", "cartography_publishing"),
+    "_sdk_edit_command": ("enterprise", "enterprise_utility_sdk"),
+    "_utility_network_source": ("enterprise", "enterprise_utility_sdk"),
+}
+_LAZY_LOAD_LOCK = threading.RLock()
+
+
+def _load_unloaded_tool_domain(domain_key: str) -> bool:
+    with _LAZY_LOAD_LOCK:
+        module_name = _UNLOADED_TOOL_DOMAINS.pop(domain_key, None)
+        if module_name is None:
+            return False
+        try:
+            from arcgis_pro_mcp.tools import load_domain_exports
+
+            load_domain_exports(sys.modules[__name__], domain_key, module_name)
+        except Exception:
+            _UNLOADED_TOOL_DOMAINS[domain_key] = module_name
+            raise
+        return True
+
+
 def __getattr__(name: str) -> Any:
     if name in _LAZY_BACKEND_MODULES:
         mod = importlib.import_module(f"arcgis_pro_mcp.{name}")
         globals()[name] = mod
         return mod
+    export_target = _LAZY_SERVER_EXPORTS.get(name)
+    if export_target is not None:
+        _load_unloaded_tool_domain(export_target[0])
+        if name in globals():
+            return globals()[name]
+    if name.startswith("arcgis_pro_") and _UNLOADED_TOOL_DOMAINS:
+        for domain_key in list(_UNLOADED_TOOL_DOMAINS):
+            _load_unloaded_tool_domain(domain_key)
+            if name in globals():
+                return globals()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | _LAZY_BACKEND_MODULES)
+    return sorted(set(globals()) | _LAZY_BACKEND_MODULES | set(_LAZY_SERVER_EXPORTS))
 
 _DB_INSTANCE_ALLOWLIST_ENV = "ARCGIS_PRO_MCP_DB_INSTANCE_ALLOWLIST"
 _DB_USERNAME_ENV = "ARCGIS_PRO_MCP_DB_USERNAME"
@@ -638,6 +680,7 @@ def _describe_summary(arcpy: Any, dataset_path: str) -> dict[str, Any]:
 _ACTIVE_TOOL_PROFILE: str = "full"
 _AVAILABLE_TOOL_PROFILES: list[str] = []
 _TOOL_DOMAINS: dict[str, str] = {}
+_UNLOADED_TOOL_DOMAINS: dict[str, str] = {}
 
 def _register_server_tools(profile: str | None = None) -> dict[str, Any]:
     from arcgis_pro_mcp.tools import register_tools
