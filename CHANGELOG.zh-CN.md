@@ -9,6 +9,9 @@
 ### 新增
 - `arcgis_pro_raster_info` 可选统计单波段栅格的有效像元，并为投影坐标系报告有效像元的平面面积。
 
+### 修复
+- Network Analyst 许可保留至 MCP 宿主进程退出，避免在路径、最近设施、OD 成本矩阵或服务区求解后立即归还许可，导致 ArcGIS Pro 3.6 的 Python 进程在返回结果前意外退出。
+
 ### 安全
 - 通用 GP 现在只授权不可变的内置审核清单，清单固定 Esri 系统工具及参数契约。审核名称只分发到 ArcPy 系统工具箱的规范模块；`ListTools` 动态条目、`GetParameterInfo` 元数据和顶层生成别名不能再引入工程、用户、脚本、模型、导入或第三方实现。能力响应通过 `generic_gp_approved_tools` 返回准确清单。
 

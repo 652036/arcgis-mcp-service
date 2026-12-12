@@ -298,7 +298,7 @@ class NetworkAnalysisTests(unittest.TestCase):
         self.assertTrue(arcpy.last_solver.returnDirections)
         self.assertEqual(
             arcpy.extension_events,
-            [("check", "Network"), ("out", "Network"), ("in", "Network")],
+            [("check", "Network"), ("out", "Network")],
         )
 
     def test_failed_solve_raises_and_does_not_export(self) -> None:
@@ -323,7 +323,7 @@ class NetworkAnalysisTests(unittest.TestCase):
                         str(Path(output_root) / "results.gdb" / "Stops"),
                     )
         self.assertEqual(arcpy.exports, [])
-        self.assertIn(("in", "Network"), arcpy.extension_events)
+        self.assertEqual(arcpy.extension_events, [("check", "Network"), ("out", "Network")])
 
     def test_unknown_travel_mode_fails_before_solver_creation(self) -> None:
         arcpy = _Arcpy()
@@ -590,7 +590,7 @@ class NetworkAnalysisTests(unittest.TestCase):
             ],
         )
 
-    def test_typed_solver_failure_does_not_export_and_releases_extension(self) -> None:
+    def test_typed_solver_failure_does_not_export_and_keeps_network_license(self) -> None:
         arcpy = _Arcpy(solve_succeeded=False)
         with tempfile.TemporaryDirectory() as input_root, tempfile.TemporaryDirectory() as output_root:
             with self._policy(input_root, output_root):
@@ -605,7 +605,7 @@ class NetworkAnalysisTests(unittest.TestCase):
                     )
 
         self.assertEqual(arcpy.exports, [])
-        self.assertEqual(arcpy.extension_events[-1], ("in", "Network"))
+        self.assertEqual(arcpy.extension_events, [("check", "Network"), ("out", "Network")])
 
     def test_typed_solver_rejects_existing_output_without_solver_creation(self) -> None:
         arcpy = _Arcpy()
