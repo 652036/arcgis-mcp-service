@@ -1,4 +1,125 @@
+using System.Collections;
 using ArcGIS.Desktop.Mapping;
+
+namespace ArcGIS.Core.Data
+{
+    public enum FieldType
+    {
+        SmallInteger,
+        Integer,
+        Single,
+        Double,
+        String,
+        Date,
+        OID,
+        Geometry,
+        Blob,
+        Raster,
+        GUID,
+        GlobalID,
+        XML,
+        BigInteger,
+        DateOnly,
+        TimeOnly,
+        TimestampOffset,
+    }
+
+    public sealed class FeatureClassDefinition : IDisposable
+    {
+        public SpatialReference? SpatialReference { get; set; } = new();
+        public SpatialReference? GetSpatialReference() => SpatialReference;
+        public void Dispose() { }
+    }
+
+    public sealed class FeatureClass : IDisposable
+    {
+        public FeatureClassDefinition Definition { get; set; } = new();
+        public FeatureClassDefinition GetDefinition() => Definition;
+        public void Dispose() { }
+    }
+}
+
+namespace ArcGIS.Core.Geometry
+{
+    public enum esriGeometryType
+    {
+        esriGeometryPoint,
+        esriGeometryPolyline,
+        esriGeometryPolygon,
+    }
+
+    public class Geometry { }
+    public sealed class MapPoint : Geometry { }
+    public sealed class Polyline : Geometry { }
+    public sealed class Polygon : Geometry { }
+
+    public static class MapPointBuilderEx
+    {
+        public static MapPoint CreateMapPoint(double x, double y, SpatialReference? sr) => new();
+    }
+
+    public static class PolylineBuilderEx
+    {
+        public static Polyline CreatePolyline(IEnumerable<MapPoint> points, SpatialReference? sr) => new();
+    }
+
+    public static class PolygonBuilderEx
+    {
+        public static Polygon CreatePolygon(IEnumerable<MapPoint> points, SpatialReference? sr) => new();
+    }
+}
+
+namespace ArcGIS.Desktop.Editing
+{
+    public enum EditOperationType
+    {
+        Short,
+        Long,
+    }
+
+    public sealed class EditOperation
+    {
+        public string Name { get; set; } = string.Empty;
+        public bool SelectNewFeatures { get; set; }
+        public bool SelectModifiedFeatures { get; set; }
+        public EditOperationType EditOperationType { get; set; }
+        public bool ShowModalMessageAfterFailure { get; set; }
+        public bool ShowProgressor { get; set; }
+        public bool IsEmpty { get; private set; } = true;
+        public static Func<EditOperation, bool>? OnExecute { get; set; }
+
+        public void Create(FeatureLayer layer, Dictionary<string, object> attributes) => IsEmpty = false;
+        public void Modify(FeatureLayer layer, long objectId, Dictionary<string, object> attributes) => IsEmpty = false;
+        public void Delete(FeatureLayer layer, IEnumerable<long> objectIds) => IsEmpty = false;
+        public bool Execute() => OnExecute is not null ? OnExecute(this) : true;
+    }
+}
+
+namespace ArcGIS.Desktop.Editing.Attributes
+{
+    public sealed class Attribute
+    {
+        public string FieldName { get; set; } = string.Empty;
+        public bool IsEditable { get; set; } = true;
+        public bool IsSystemField { get; set; }
+        public bool IsGeometryField { get; set; }
+        public bool IsNullable { get; set; } = true;
+        public ArcGIS.Core.Data.FieldType FieldType { get; set; } = ArcGIS.Core.Data.FieldType.String;
+    }
+
+    public sealed class Inspector : IEnumerable<Attribute>
+    {
+        private List<Attribute> _attributes = new();
+
+        public void LoadSchema(FeatureLayer layer)
+        {
+            _attributes = new List<Attribute>(layer.SchemaAttributes);
+        }
+
+        public IEnumerator<Attribute> GetEnumerator() => _attributes.GetEnumerator();
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+}
 
 namespace ArcGIS.Desktop.Core
 {
@@ -281,11 +402,43 @@ namespace ArcGIS.Desktop.Mapping
 
     public class Layer : MapMember { }
 
+    public class FeatureLayer : Layer
+    {
+        public bool Editable { get; set; } = true;
+        public ArcGIS.Core.Geometry.esriGeometryType ShapeType { get; set; } = ArcGIS.Core.Geometry.esriGeometryType.esriGeometryPoint;
+        public ArcGIS.Core.Data.FeatureClass? FeatureClass { get; set; } = new();
+        public List<ArcGIS.Desktop.Editing.Attributes.Attribute> SchemaAttributes { get; set; } = new();
+
+        public bool CanEditData() => Editable;
+        public ArcGIS.Core.Data.FeatureClass? GetFeatureClass() => FeatureClass;
+    }
+
     public class StandaloneTable : MapMember { }
 
     public sealed class SelectionSet
     {
-        public Dictionary<MapMember, List<long>> ToDictionary() => new();
+        private readonly Dictionary<MapMember, List<long>> _selection;
+
+        public SelectionSet(Dictionary<MapMember, List<long>>? selection = null)
+        {
+            _selection = selection ?? new Dictionary<MapMember, List<long>>();
+        }
+
+        public Dictionary<MapMember, List<long>> ToDictionary() => new(_selection);
+
+        public Dictionary<T, List<long>> ToDictionary<T>() where T : MapMember
+        {
+            var result = new Dictionary<T, List<long>>();
+            foreach (var pair in _selection)
+            {
+                if (pair.Key is T typed)
+                {
+                    result[typed] = new List<long>(pair.Value);
+                }
+            }
+
+            return result;
+        }
     }
 
     public sealed class Map
@@ -293,10 +446,12 @@ namespace ArcGIS.Desktop.Mapping
         public string URI { get; set; } = string.Empty;
         public string Name { get; set; } = "Map";
         public ArcGIS.Desktop.Framework.OperationManager OperationManager { get; set; } = new();
+        public List<Layer> Layers { get; set; } = new();
+        public Dictionary<MapMember, List<long>> Selection { get; set; } = new();
 
-        public IReadOnlyList<Layer> GetLayersAsFlattenedList() => Array.Empty<Layer>();
+        public IReadOnlyList<Layer> GetLayersAsFlattenedList() => Layers;
         public IReadOnlyList<StandaloneTable> GetStandaloneTablesAsFlattenedList() => Array.Empty<StandaloneTable>();
-        public SelectionSet GetSelection() => new();
+        public SelectionSet GetSelection() => new(Selection);
     }
 
     public sealed class MapView

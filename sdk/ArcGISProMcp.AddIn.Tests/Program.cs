@@ -1,10 +1,13 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using ArcGIS.Core.Data;
 using ArcGIS.Desktop.Core;
 using ArcGIS.Desktop.Core.Events;
 using ArcGIS.Desktop.Core.Geoprocessing;
+using ArcGIS.Desktop.Editing.Attributes;
 using ArcGIS.Desktop.Framework.Threading.Tasks;
 using ArcGIS.Desktop.Mapping;
 using ArcGIS.Desktop.Mapping.Events;
@@ -33,6 +36,8 @@ internal static class Program
             ("Perf_QueuedTaskHopCountsForReadsMutationsAndEdits", TestQueuedTaskHopCountsAsync),
             ("Regression_LeaseValidationErrorCodesAndProjectChanged", TestLeaseValidationErrorCodesAndProjectChangedAsync),
             ("Regression_EditCommandLeaseInvalidationMidOperation", TestEditCommandLeaseInvalidationMidOperationAsync),
+            ("Perf_OidSelectionDigestParityAndEdgeCases", TestOidSelectionDigestParityAsync),
+            ("Regression_FeatureEditOrdinalSchemaLookupParity", TestFeatureEditOrdinalSchemaLookupParityAsync),
         };
 
         var passed = 0;
@@ -666,6 +671,274 @@ internal static class Program
         // EditGeneration incremented once by ProjectClosedEvent, NOT a second time by MarkEditContextChanged.
         AssertEqual(genBefore + 1, harness.Events.EditGeneration,
             "Mid-command invalidation should reject before MarkEditContextChanged.");
+    }
+
+    private static async Task TestOidSelectionDigestParityAsync()
+    {
+        static string ReferenceLayerDigest(string layerUri, IEnumerable<long> objectIds)
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            hash.AppendData(Encoding.UTF8.GetBytes(layerUri));
+            hash.AppendData(new byte[] { 0 });
+            foreach (var objectId in objectIds.OrderBy(value => value))
+            {
+                hash.AppendData(Encoding.UTF8.GetBytes(objectId.ToString(CultureInfo.InvariantCulture)));
+                hash.AppendData(new byte[] { (byte)'\n' });
+            }
+
+            return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        }
+
+        static string ReferenceAggregateDigest(IEnumerable<LayerSelectionSnapshot> layers)
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            foreach (var layer in layers.OrderBy(item => item.LayerUri, StringComparer.Ordinal))
+            {
+                hash.AppendData(Encoding.UTF8.GetBytes(layer.LayerUri));
+                hash.AppendData(new byte[] { 0 });
+                hash.AppendData(Encoding.UTF8.GetBytes(layer.OidDigest));
+                hash.AppendData(new byte[] { (byte)'\n' });
+            }
+
+            return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        }
+
+        var cases = new (string Name, string Uri, long[] Oids)[]
+        {
+            ("empty", "CIMPATH=map/empty.xml", Array.Empty<long>()),
+            ("empty_uri_empty_oids", string.Empty, Array.Empty<long>()),
+            ("single", "CIMPATH=map/single.xml", new[] { 42L }),
+            ("negative", "CIMPATH=map/negative.xml", new[] { -1L, -999_999L, -42L }),
+            ("extremes", "CIMPATH=map/extremes.xml", new[] { long.MaxValue, 0L, long.MinValue, -1L, 1L }),
+            ("unsorted", "CIMPATH=map/unsorted.xml", new[] { 900L, 12L, 5000L, 1L, 12L, 77L }),
+            ("medium_uri_exact_fits_stack", "CIMPATH=" + new string('a', 2000), new[] { 10L, 20L, 30L }),
+            ("long_ascii_uri", "CIMPATH=" + new string('x', 5000), new[] { 3L, 1L, 2L }),
+            ("long_utf8_uri", "CIMPATH=" + new string('测', 2000), new[] { long.MinValue, 7L, long.MaxValue }),
+        };
+
+        foreach (var (name, uri, oids) in cases)
+        {
+            var expected = ReferenceLayerDigest(uri, oids);
+            var viaWrapper = OidSelectionDigest.ComputeLayer(uri, oids);
+            AssertEqual(expected, viaWrapper, $"ComputeLayer mismatch for case '{name}'.");
+
+            var sorted = (long[])oids.Clone();
+            Array.Sort(sorted);
+            var viaPreSorted = OidSelectionDigest.ComputeLayerPreSorted(uri, sorted);
+            AssertEqual(expected, viaPreSorted, $"ComputeLayerPreSorted mismatch for case '{name}'.");
+        }
+
+        // Large 100,000-OID selection parity check.
+        var largeOids = new long[100_000];
+        for (var i = 0; i < largeOids.Length; i++)
+        {
+            largeOids[i] = 100_000 - i;
+        }
+
+        var expectedLarge = ReferenceLayerDigest("CIMPATH=map/large.xml", largeOids);
+        var actualLargeWrapper = OidSelectionDigest.ComputeLayer("CIMPATH=map/large.xml", largeOids);
+        AssertEqual(expectedLarge, actualLargeWrapper, "ComputeLayer mismatch for 100,000 OIDs.");
+
+        Array.Sort(largeOids);
+        var actualLargePreSorted = OidSelectionDigest.ComputeLayerPreSorted("CIMPATH=map/large.xml", largeOids);
+        AssertEqual(expectedLarge, actualLargePreSorted, "ComputeLayerPreSorted mismatch for 100,000 OIDs.");
+
+        // Multi-layer aggregate digest parity (empty, unsorted, pre-sorted, and long-URI layers).
+        AssertEqual(
+            ReferenceAggregateDigest(Array.Empty<LayerSelectionSnapshot>()),
+            OidSelectionDigest.ComputeAggregatePreSorted(Array.Empty<LayerSelectionSnapshot>()),
+            "Empty aggregate digest mismatch.");
+
+        var unsortedLayers = new[]
+        {
+            new LayerSelectionSnapshot("CIMPATH=map/z_layer.xml", "Z", 2, OidSelectionDigest.ComputeLayer("CIMPATH=map/z_layer.xml", new[] { 9L, 4L })),
+            new LayerSelectionSnapshot("CIMPATH=map/a_layer.xml", "A", 1, OidSelectionDigest.ComputeLayer("CIMPATH=map/a_layer.xml", new[] { 100L })),
+            new LayerSelectionSnapshot("CIMPATH=" + new string('u', 4500), "LongUri", 1, OidSelectionDigest.ComputeLayer("CIMPATH=" + new string('u', 4500), new[] { 5L })),
+            new LayerSelectionSnapshot("CIMPATH=map/B_layer.xml", "B", 3, OidSelectionDigest.ComputeLayer("CIMPATH=map/B_layer.xml", new[] { -5L, 0L, 5L })),
+        };
+        var expectedAggregate = ReferenceAggregateDigest(unsortedLayers);
+        AssertEqual(expectedAggregate, OidSelectionDigest.ComputeAggregate(unsortedLayers), "ComputeAggregate mismatch.");
+
+        var sortedLayers = unsortedLayers.OrderBy(item => item.LayerUri, StringComparer.Ordinal).ToArray();
+        AssertEqual(expectedAggregate, OidSelectionDigest.ComputeAggregatePreSorted(sortedLayers), "ComputeAggregatePreSorted mismatch.");
+
+        // End-to-end ProContext.CaptureAsync parity with unsorted multi-layer selection and an empty layer.
+        await using var harness = await BridgeTestHarness.StartAsync().ConfigureAwait(false);
+        var layerZ = new FeatureLayer { URI = "CIMPATH=map/z_layer.xml", Name = "Z" };
+        var layerA = new FeatureLayer { URI = "CIMPATH=map/a_layer.xml", Name = "A" };
+        var layerEmpty = new FeatureLayer { URI = "CIMPATH=map/empty_layer.xml", Name = "Empty" };
+        MapView.Active!.Map.Selection = new Dictionary<MapMember, List<long>>
+        {
+            [layerZ] = new() { 9, 4 },
+            [layerEmpty] = new(),
+            [layerA] = new() { 100, 10 },
+        };
+
+        var snapshot = await ProContext.CaptureAsync(harness.Events).ConfigureAwait(false);
+        AssertEqual(4, snapshot.Selection.TotalCount, "ProContext.Capture totalCount mismatch.");
+        AssertEqual(2, snapshot.Selection.Layers.Count, "ProContext.Capture should exclude empty selection layers.");
+        AssertEqual("CIMPATH=map/a_layer.xml", snapshot.Selection.Layers[0].LayerUri, "Selection layers should be ordinal-sorted.");
+        AssertEqual("CIMPATH=map/z_layer.xml", snapshot.Selection.Layers[1].LayerUri, "Selection layers should be ordinal-sorted.");
+        AssertEqual(
+            ReferenceLayerDigest("CIMPATH=map/a_layer.xml", new[] { 100L, 10L }),
+            snapshot.Selection.Layers[0].OidDigest,
+            "ProContext.Capture layer A digest mismatch.");
+        AssertEqual(
+            ReferenceAggregateDigest(snapshot.Selection.Layers),
+            snapshot.Selection.OidDigest,
+            "ProContext.Capture aggregate digest mismatch.");
+    }
+
+    private static async Task TestFeatureEditOrdinalSchemaLookupParityAsync()
+    {
+        static Dictionary<string, JsonElement> ParseAttributes(string json)
+        {
+            using var doc = JsonDocument.Parse(json);
+            var dict = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                dict[prop.Name] = prop.Value.Clone();
+            }
+
+            return dict;
+        }
+
+        static void AssertApiError(Action action, int expectedStatus, string expectedCode, string expectedMessage, string context)
+        {
+            try
+            {
+                action();
+            }
+            catch (ApiException ex)
+            {
+                AssertEqual(expectedStatus, ex.StatusCode, $"{context}: status code mismatch.");
+                AssertEqual(expectedCode, ex.Code, $"{context}: error code mismatch.");
+                AssertEqual(expectedMessage, ex.Message, $"{context}: error message mismatch.");
+                return;
+            }
+
+            throw new InvalidOperationException($"{context}: expected ApiException({expectedStatus}, {expectedCode}) but none was thrown.");
+        }
+
+        var layer = new FeatureLayer
+        {
+            URI = "CIMPATH=map/parcels.xml",
+            Name = "Parcels",
+            SchemaAttributes = new List<ArcGIS.Desktop.Editing.Attributes.Attribute>
+            {
+                new() { FieldName = "NAME", FieldType = FieldType.String, IsEditable = true, IsNullable = true },
+                new() { FieldName = "COUNT", FieldType = FieldType.Integer, IsEditable = true, IsNullable = false },
+                new() { FieldName = "SCORE", FieldType = FieldType.Double, IsEditable = true, IsNullable = true },
+                new() { FieldName = "DUP_TWO", FieldType = FieldType.String, IsEditable = true },
+                new() { FieldName = "DUP_TWO", FieldType = FieldType.String, IsEditable = true },
+                new() { FieldName = "DUP_THREE", FieldType = FieldType.String, IsEditable = true },
+                new() { FieldName = "DUP_THREE", FieldType = FieldType.String, IsEditable = true },
+                new() { FieldName = "DUP_THREE", FieldType = FieldType.String, IsEditable = true },
+                new() { FieldName = "READONLY_FIELD", FieldType = FieldType.String, IsEditable = false },
+                new() { FieldName = "OBJECTID", FieldType = FieldType.OID, IsEditable = true, IsSystemField = true },
+                new() { FieldName = "SHAPE", FieldType = FieldType.Geometry, IsEditable = true, IsGeometryField = true },
+            },
+        };
+
+        // 1. Exact ordinal match succeeds and converts types accurately.
+        var validated = FeatureEditService.ValidateAttributes(
+            layer,
+            ParseAttributes("""{"NAME":"Alpha","COUNT":7,"SCORE":null}"""));
+        AssertEqual(3, validated.Count, "Exact match should validate all three attributes.");
+        AssertEqual("Alpha", (string)validated["NAME"], "String attribute mismatch.");
+        AssertEqual(7, (int)validated["COUNT"], "Integer attribute mismatch.");
+        AssertEqual(DBNull.Value, validated["SCORE"], "Nullable null attribute should map to DBNull.Value.");
+
+        // 2. Missing key throws 400 field_not_found.
+        AssertApiError(
+            () => FeatureEditService.ValidateAttributes(layer, ParseAttributes("""{"MISSING":"x"}""")),
+            400,
+            "field_not_found",
+            "Every attribute key must exactly match one field.",
+            "Missing key");
+
+        // 3. Case mismatch throws 400 field_not_found (strict StringComparison.Ordinal).
+        AssertApiError(
+            () => FeatureEditService.ValidateAttributes(layer, ParseAttributes("""{"name":"Alpha"}""")),
+            400,
+            "field_not_found",
+            "Every attribute key must exactly match one field.",
+            "Case mismatch");
+
+        // 4. Duplicate FieldName ambiguity (2x and 3x) throws 400 field_not_found.
+        AssertApiError(
+            () => FeatureEditService.ValidateAttributes(layer, ParseAttributes("""{"DUP_TWO":"x"}""")),
+            400,
+            "field_not_found",
+            "Every attribute key must exactly match one field.",
+            "Duplicate FieldName (2x)");
+        AssertApiError(
+            () => FeatureEditService.ValidateAttributes(layer, ParseAttributes("""{"DUP_THREE":"x"}""")),
+            400,
+            "field_not_found",
+            "Every attribute key must exactly match one field.",
+            "Duplicate FieldName (3x)");
+
+        // 5. Non-editable, system, and geometry fields still throw 403 field_not_editable.
+        foreach (var forbiddenField in new[] { "READONLY_FIELD", "OBJECTID", "SHAPE" })
+        {
+            AssertApiError(
+                () => FeatureEditService.ValidateAttributes(layer, ParseAttributes($$"""{"{{forbiddenField}}":"x"}""")),
+                403,
+                "field_not_editable",
+                "System, geometry, and non-editable fields are forbidden.",
+                $"Forbidden field {forbiddenField}");
+        }
+
+        // 6. End-to-end FeatureEditService.ModifyAsync validates pre-sorted selection digest.
+        await using var harness = await BridgeTestHarness.StartAsync().ConfigureAwait(false);
+        var map = MapView.Active!.Map;
+        map.Layers = new List<Layer> { layer };
+        map.Selection = new Dictionary<MapMember, List<long>>
+        {
+            [layer] = new() { 30, 10, 20, 10 },
+        };
+
+        var expectedDigest = OidSelectionDigest.ComputeLayer(layer.URI, new[] { 10L, 20L, 30L });
+        var service = new FeatureEditService(harness.Events);
+        var modifyResult = await service.ModifyAsync(new ModifyFeaturesRequest
+        {
+            Confirm = true,
+            ExpectedMapUri = map.URI,
+            LayerUri = layer.URI,
+            ExpectedContextGeneration = harness.Events.ContextGeneration,
+            ExpectedEditGeneration = harness.Events.EditGeneration,
+            ExpectedSelectionGeneration = harness.Events.SelectionGeneration,
+            ExpectedCount = 3,
+            ExpectedOidDigest = expectedDigest,
+            Attributes = ParseAttributes("""{"NAME":"Updated"}"""),
+        }).ConfigureAwait(false);
+        AssertEqual(3, modifyResult.AffectedCount, "ModifyAsync should apply to 3 distinct selected features.");
+        AssertEqual(expectedDigest, modifyResult.OidDigest, "ModifyAsync should echo the validated OID digest.");
+
+        // Mismatched digest is rejected with 409 selection_digest_changed.
+        var badDigestThrew = false;
+        try
+        {
+            await service.ModifyAsync(new ModifyFeaturesRequest
+            {
+                Confirm = true,
+                ExpectedMapUri = map.URI,
+                LayerUri = layer.URI,
+                ExpectedContextGeneration = harness.Events.ContextGeneration,
+                ExpectedEditGeneration = harness.Events.EditGeneration,
+                ExpectedSelectionGeneration = harness.Events.SelectionGeneration,
+                ExpectedCount = 3,
+                ExpectedOidDigest = new string('0', 64),
+                Attributes = ParseAttributes("""{"NAME":"Updated"}"""),
+            }).ConfigureAwait(false);
+        }
+        catch (ApiException ex)
+        {
+            badDigestThrew = ex.StatusCode == 409 && ex.Code == "selection_digest_changed";
+        }
+
+        AssertTrue(badDigestThrew, "ModifyAsync should reject a mismatched OID digest with 409 selection_digest_changed.");
     }
 
     private static bool? TryGetBool(JsonElement root, string section, string property)
