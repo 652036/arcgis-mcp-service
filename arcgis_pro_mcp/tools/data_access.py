@@ -5,6 +5,7 @@ from typing import Any
 
 from arcgis_pro_mcp.tools._registry import SERVER_PROXY as _srv
 from arcgis_pro_mcp.tools._registry import call_arcpy, call_gp_out, tool
+from arcgis_pro_mcp.tools._registry import clamp_list_items as _clamp_list_items
 
 
 @tool(name='arcgis_pro_describe')
@@ -17,12 +18,15 @@ def arcgis_pro_describe(dataset_path: str) -> str:
         raise RuntimeError(_srv._safe_error(ex, 800)) from ex
     return _srv._json_dumps({'dataset_path': p, 'describe': summary})
 @tool(name='arcgis_pro_list_fields')
-def arcgis_pro_list_fields(dataset_path: str) -> str:
+def arcgis_pro_list_fields(dataset_path: str, max_items: int=200) -> str:
+    cap = _clamp_list_items(max_items)
     arcpy = _srv._arcpy()
     p = _srv.validate_input_path_optional(dataset_path, 'dataset_path')
     rows: list[dict[str, Any]] = []
     try:
-        for f in arcpy.ListFields(p):
+        all_fields = list(arcpy.ListFields(p))
+        total_count = len(all_fields)
+        for f in all_fields[:cap]:
             row: dict[str, Any] = {'name': f.name, 'type': f.type}
             for attr in ('aliasName', 'length', 'precision', 'scale', 'isNullable', 'editable', 'required'):
                 try:
@@ -38,7 +42,7 @@ def arcgis_pro_list_fields(dataset_path: str) -> str:
             rows.append(row)
     except Exception as ex:
         raise RuntimeError(_srv._safe_error(ex, 800)) from ex
-    return _srv._json_dumps({'dataset_path': p, 'fields': rows, 'field_count': len(rows)})
+    return _srv._json_dumps({'dataset_path': p, 'fields': rows, 'field_count': len(rows), 'total_count': total_count, 'truncated': total_count > len(rows)})
 @tool(name='arcgis_pro_workspace_list_feature_classes')
 def arcgis_pro_workspace_list_feature_classes(workspace_path: str, feature_dataset: str='', feature_type: str='', wild_card: str='*', max_items: int=200) -> str:
     arcpy = _srv._arcpy()
@@ -81,7 +85,7 @@ def arcgis_pro_da_update_field_constant(dataset_path: str, field_name: str, valu
     n, truncated = _srv.da_write.update_field_constant(arcpy, dataset_path, field_name, value_string, where_clause, max_rows_updated)
     return _srv._json_dumps({'ok': True, 'dataset_path': _srv.normalize_path(dataset_path), 'field_name': field_name.strip(), 'rows_updated': n, 'truncated': truncated})
 @tool(name='arcgis_pro_da_insert_features')
-def arcgis_pro_da_insert_features(dataset_path: str, fields: list[str], rows: list[list[Any]]) -> str:
+def arcgis_pro_da_insert_features(dataset_path: str, fields: list[str], rows: list[list[str | int | float | bool | None]]) -> str:
     arcpy = _srv._arcpy()
     n = _srv.da_write.insert_features(arcpy, dataset_path, fields, rows)
     return _srv._json_dumps({'ok': True, 'dataset_path': _srv.normalize_path(dataset_path), 'rows_inserted': n})

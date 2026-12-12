@@ -136,39 +136,105 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
 
             client.NoDelay = true;
             var stream = client.GetStream();
-            try
+            var requestsServed = 0;
+
+            while (!cancellationToken.IsCancellationRequested)
             {
-                var request = await ReadRequestWithTimeoutAsync(stream, cancellationToken).ConfigureAwait(false);
-                var response = await DispatchAsync(request, cancellationToken).ConfigureAwait(false);
-                await WriteResponseAsync(stream, response.StatusCode, response.Payload, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (ApiException ex)
-            {
-                await TryWriteErrorAsync(stream, ex.StatusCode, ex.Code, ex.Message, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (JsonException)
-            {
-                await TryWriteErrorAsync(stream, 400, "invalid_json", "Request JSON is invalid.", cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                // Add-in shutdown closes the connection.
-            }
-            catch (Exception ex)
-            {
-                // Do not return exception messages: they can contain request arguments or credentials.
-                await TryWriteErrorAsync(
-                        stream,
-                        500,
-                        "internal_error",
-                        $"Internal bridge error ({ex.GetType().Name}).",
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                var isKeepAliveFollowUp = requestsServed > 0;
+                try
+                {
+                    var request = await ReadRequestWithTimeoutAsync(stream, isKeepAliveFollowUp, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (request is null)
+                    {
+                        return;
+                    }
+
+                    var response = await DispatchAsync(request, cancellationToken).ConfigureAwait(false);
+                    requestsServed++;
+
+                    var keepAlive = ShouldKeepAlive(request, response.StatusCode, requestsServed, cancellationToken);
+                    await WriteResponseAsync(stream, response.StatusCode, response.Payload, keepAlive, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (!keepAlive)
+                    {
+                        return;
+                    }
+                }
+                catch (ApiException ex)
+                {
+                    await TryWriteErrorAsync(stream, ex.StatusCode, ex.Code, ex.Message, cancellationToken)
+                        .ConfigureAwait(false);
+                    return;
+                }
+                catch (JsonException)
+                {
+                    await TryWriteErrorAsync(stream, 400, "invalid_json", "Request JSON is invalid.", cancellationToken)
+                        .ConfigureAwait(false);
+                    return;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // Add-in shutdown closes the connection.
+                    return;
+                }
+                catch (Exception ex) when (isKeepAliveFollowUp && ex is IOException or SocketException)
+                {
+                    // Peer disconnected while idle on a keep-alive socket.
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    // Do not return exception messages: they can contain request arguments or credentials.
+                    await TryWriteErrorAsync(
+                            stream,
+                            500,
+                            "internal_error",
+                            $"Internal bridge error ({ex.GetType().Name}).",
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    return;
+                }
             }
         }
+    }
+
+    private bool ShouldKeepAlive(
+        HttpRequestData request,
+        int statusCode,
+        int requestsServed,
+        CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested ||
+            request.Method != "GET" ||
+            statusCode != 200 ||
+            requestsServed >= _options.MaxRequestsPerConnection ||
+            _clientSlots.CurrentCount == 0)
+        {
+            return false;
+        }
+
+        return !ClientRequestedClose(request);
+    }
+
+    private static bool ClientRequestedClose(HttpRequestData request)
+    {
+        if (!request.Headers.TryGetValue("Connection", out var connectionHeader) ||
+            string.IsNullOrWhiteSpace(connectionHeader))
+        {
+            return false;
+        }
+
+        foreach (var token in connectionHeader.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (string.Equals(token, "close", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private async Task<HttpResponseData> DispatchAsync(HttpRequestData request, CancellationToken cancellationToken)
@@ -582,15 +648,41 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
         return value ?? throw new ApiException(400, "invalid_json", "Request JSON must be an object.");
     }
 
-    private async Task<HttpRequestData> ReadRequestWithTimeoutAsync(
+    private async Task<HttpRequestData?> ReadRequestWithTimeoutAsync(
         NetworkStream stream,
+        bool isKeepAliveFollowUp,
         CancellationToken cancellationToken)
     {
+        var received = new List<byte>(4096);
+        var buffer = new byte[4096];
+
+        if (isKeepAliveFollowUp)
+        {
+            using var idleDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            idleDeadline.CancelAfter(_options.KeepAliveIdleTimeout);
+            int firstRead;
+            try
+            {
+                firstRead = await stream.ReadAsync(buffer, idleDeadline.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
+
+            if (firstRead == 0)
+            {
+                return null;
+            }
+
+            received.AddRange(buffer.AsSpan(0, firstRead).ToArray());
+        }
+
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(_options.RequestReadTimeout);
         try
         {
-            return await ReadRequestAsync(stream, deadline.Token).ConfigureAwait(false);
+            return await ReadRequestAsync(stream, received, buffer, deadline.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -598,11 +690,17 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
         }
     }
 
-    private async Task<HttpRequestData> ReadRequestAsync(NetworkStream stream, CancellationToken cancellationToken)
+    private async Task<HttpRequestData> ReadRequestAsync(
+        NetworkStream stream,
+        List<byte> received,
+        byte[] buffer,
+        CancellationToken cancellationToken)
     {
-        var received = new List<byte>(4096);
-        var buffer = new byte[4096];
-        var headerEnd = -1;
+        var headerEnd = received.Count > 0 ? FindHeaderEnd(received) : -1;
+        if (headerEnd < 0 && received.Count > _options.MaxHeaderBytes)
+        {
+            throw new ApiException(431, "headers_too_large", "HTTP headers exceed the bridge limit.");
+        }
 
         while (headerEnd < 0)
         {
@@ -800,16 +898,19 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
         NetworkStream stream,
         int statusCode,
         object payload,
+        bool keepAlive,
         CancellationToken cancellationToken)
     {
         var body = JsonSerializer.SerializeToUtf8Bytes(payload, BridgeJson.Options);
+        var connectionHeader = keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
         var header = Encoding.ASCII.GetBytes(
             $"HTTP/1.1 {statusCode} {StatusText(statusCode)}\r\n" +
             "Content-Type: application/json; charset=utf-8\r\n" +
             $"Content-Length: {body.Length}\r\n" +
             "Cache-Control: no-store\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
-            "Connection: close\r\n\r\n");
+            connectionHeader +
+            "\r\n");
         await stream.WriteAsync(header, cancellationToken).ConfigureAwait(false);
         await stream.WriteAsync(body, cancellationToken).ConfigureAwait(false);
     }
@@ -827,6 +928,7 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
                     stream,
                     statusCode,
                     new { ok = false, error = new { code, message } },
+                    keepAlive: false,
                     cancellationToken)
                 .ConfigureAwait(false);
         }

@@ -245,6 +245,8 @@ def _structured_callable(fn: Any) -> Any:
     wrapper.__annotations__ = annotations
     wrapper.__arcgis_structured_output__ = True
     wrapper.__arcgis_raw_fn__ = fn
+    if getattr(fn, '__arcgis_always_offload__', False):
+        wrapper.__arcgis_always_offload__ = True
     with suppress(AttributeError, TypeError):
         fn.__arcgis_structured_wrapper__ = wrapper
     return wrapper
@@ -274,6 +276,32 @@ _STR_ANNOTATION_SCHEMAS: dict[str, dict[str, Any]] = {
     'list[float] | None': {'anyOf': [{'items': {'type': 'number'}, 'type': 'array'}, {'type': 'null'}]},
     'list[str | int | float]': {'items': {'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'number'}]}, 'type': 'array'},
     'list[str | int | float] | None': {'anyOf': [{'items': {'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'number'}]}, 'type': 'array'}, {'type': 'null'}]},
+    'list[list[str | int | float | bool | None]]': {
+        'items': {
+            'items': {'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'number'}, {'type': 'boolean'}, {'type': 'null'}]},
+            'type': 'array',
+        },
+        'type': 'array',
+    },
+    'list[list[int | float | str]]': {
+        'items': {
+            'items': {'anyOf': [{'type': 'integer'}, {'type': 'number'}, {'type': 'string'}]},
+            'type': 'array',
+        },
+        'type': 'array',
+    },
+    'list[list[str | int | float]] | None': {
+        'anyOf': [
+            {
+                'items': {
+                    'items': {'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'number'}]},
+                    'type': 'array',
+                },
+                'type': 'array',
+            },
+            {'type': 'null'},
+        ]
+    },
     'list[Any]': {'items': {}, 'type': 'array'},
     'dict[str, Any]': {'additionalProperties': True, 'type': 'object'},
     'dict[str, Any] | None': {'anyOf': [{'additionalProperties': True, 'type': 'object'}, {'type': 'null'}]},
@@ -436,10 +464,18 @@ async def _call_with_strict_validation_and_offload(
     if fn_is_async:
         return await fn(**arguments_parsed_dict)
     # In-process tools can share cached ArcPy objects and environment state.
-    # Keep them on the server thread; only an explicitly routed IPC call is
-    # safe to run on a worker, since ArcPy stays in the Pro host process.
-    offload = getattr(fn, '__arcgis_should_offload__', None)
-    if offload is not None and offload(arguments_parsed_dict):
+    # Keep them on the server thread; only an explicitly routed IPC call or
+    # loopback-only tool marked __arcgis_always_offload__ is safe to run on a
+    # worker thread, since ArcPy stays in the Pro host process.
+    raw = getattr(fn, '__arcgis_raw_fn__', fn)
+    should_offload = bool(
+        getattr(fn, '__arcgis_always_offload__', False)
+        or getattr(raw, '__arcgis_always_offload__', False)
+    )
+    if not should_offload:
+        offload = getattr(fn, '__arcgis_should_offload__', None)
+        should_offload = offload is not None and bool(offload(arguments_parsed_dict))
+    if should_offload:
         return await anyio.to_thread.run_sync(partial(fn, **arguments_parsed_dict))
     return fn(**arguments_parsed_dict)
 
@@ -451,18 +487,21 @@ def _convert_structured_result(real_metadata: Any, result: Any) -> Any:
             real_metadata.output_model.model_validate(result.structuredContent)
         return result
     if isinstance(result, dict):
-        if _is_structured_error_payload(result):
-            validated = real_metadata.output_model.model_validate(result).model_dump(mode='json', by_alias=True)
+        validated = (
+            real_metadata.output_model.model_validate(result).model_dump(mode='json', by_alias=True)
+            if real_metadata.output_model is not None
+            else result
+        )
+        if _is_structured_error_payload(validated):
             return _error_call_tool_result(validated)
-        serialized = json.dumps(result, ensure_ascii=False, separators=(',', ':'), default=str)
+        serialized = json.dumps(validated, ensure_ascii=False, separators=(',', ':'), default=str)
         byte_len = len(serialized.encode('utf-8'))
-        if byte_len > _LARGE_RESULT_TEXT_BYTES:
-            validated = real_metadata.output_model.model_validate(result).model_dump(mode='json', by_alias=True)
-            return CallToolResult(
-                content=[TextContent(type='text', text=_compact_summary_text(validated, byte_len))],
-                structuredContent=validated,
-                isError=False,
-            )
+        text = serialized if byte_len <= _LARGE_RESULT_TEXT_BYTES else _compact_summary_text(validated, byte_len)
+        return CallToolResult(
+            content=[TextContent(type='text', text=text)],
+            structuredContent=validated,
+            isError=False,
+        )
     return real_metadata.convert_result(result)
 
 

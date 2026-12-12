@@ -985,6 +985,9 @@ def should_forward_to_host(arguments: dict[str, Any]) -> bool:
     value = arguments.get('aprx_path')
     return isinstance(value, str) and (value.strip().strip('"').upper() == 'CURRENT' or bool(current_process_id(value)))
 
+def _always_offload(_arguments: dict[str, Any]) -> bool:
+    return True
+
 def install_stdio_proxy(mcp: Any) -> int:
     if in_pro_host():
         return 0
@@ -1030,8 +1033,17 @@ def install_stdio_proxy(mcp: Any) -> int:
                 return original(**kwargs)
             proxy.__name__ = getattr(original, '__name__', tool_name)
             proxy.__doc__ = getattr(original, '__doc__', None)
-            proxy.__arcgis_raw_fn__ = getattr(original, '__arcgis_raw_fn__', original)
-            proxy.__arcgis_should_offload__ = should_forward_to_host
+            raw_fn = getattr(original, '__arcgis_raw_fn__', original)
+            proxy.__arcgis_raw_fn__ = raw_fn
+            always_offload = bool(
+                getattr(original, '__arcgis_always_offload__', False)
+                or getattr(raw_fn, '__arcgis_always_offload__', False)
+            )
+            if always_offload:
+                proxy.__arcgis_always_offload__ = True
+                proxy.__arcgis_should_offload__ = _always_offload
+            else:
+                proxy.__arcgis_should_offload__ = should_forward_to_host
             return proxy
         proxy_fn = make_proxy(name, orig)
         try:

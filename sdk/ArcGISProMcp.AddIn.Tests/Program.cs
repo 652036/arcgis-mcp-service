@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Text;
 using ArcGIS.Core.Data;
 using ArcGIS.Desktop.Core;
 using ArcGIS.Desktop.Core.Events;
@@ -37,6 +39,7 @@ internal static class Program
             ("Parity_OidSelectionDigestBufferedAndPreSorted", TestOidSelectionDigestParityAsync),
             ("Parity_OrdinalFieldIndexExactMissingCaseAndDuplicate", TestOrdinalFieldIndexParityAsync),
             ("Regression_FeatureEditOrdinalSchemaLookupParity", TestFeatureEditOrdinalSchemaLookupParityAsync),
+            ("Integration_KeepAliveReusesGetSocketAndClosesPost", TestKeepAliveGetReuseAndPostCloseAsync),
         };
 
         var passed = 0;
@@ -1070,6 +1073,9 @@ internal static class Program
         public string InputFilePath { get; }
         public string OutputFilePath { get; }
         public ProEventController Events { get; }
+        public int Port => _port;
+        public string Token => _token;
+        public string ServerSessionId => _serverSessionId;
 
         public static async Task<BridgeTestHarness> StartAsync()
         {
@@ -1254,5 +1260,159 @@ internal static class Program
                 // best effort cleanup
             }
         }
+    }
+
+    private static async Task TestKeepAliveGetReuseAndPostCloseAsync()
+    {
+        await using var harness = await BridgeTestHarness.StartAsync().ConfigureAwait(false);
+
+        // 1. Consecutive GET /v1/status requests reuse a single TCP connection.
+        using (var tcp = new TcpClient())
+        {
+            await tcp.ConnectAsync(IPAddress.Loopback, harness.Port).ConfigureAwait(false);
+            using var stream = tcp.GetStream();
+
+            for (var i = 0; i < 3; i++)
+            {
+                var req =
+                    $"GET /v1/status HTTP/1.1\r\n" +
+                    $"Host: 127.0.0.1:{harness.Port}\r\n" +
+                    $"Authorization: Bearer {harness.Token}\r\n" +
+                    "Connection: keep-alive\r\n\r\n";
+                var reqBytes = Encoding.ASCII.GetBytes(req);
+                await stream.WriteAsync(reqBytes).ConfigureAwait(false);
+
+                var (status, headers, body) = await ReadRawHttpResponseAsync(stream).ConfigureAwait(false);
+                AssertEqual(200, status, $"GET #{i + 1} failed: {body}");
+                AssertTrue(
+                    headers.TryGetValue("Connection", out var conn) &&
+                    string.Equals(conn, "keep-alive", StringComparison.OrdinalIgnoreCase),
+                    $"Expected Connection: keep-alive on GET #{i + 1}, got '{conn}'");
+                using var doc = JsonDocument.Parse(body);
+                AssertEqual(true, doc.RootElement.GetProperty("ok").GetBoolean(), $"GET #{i + 1} ok != true");
+            }
+
+            // 2. GET with Connection: close closes cleanly after response.
+            var closeReq =
+                $"GET /v1/status HTTP/1.1\r\n" +
+                $"Host: 127.0.0.1:{harness.Port}\r\n" +
+                $"Authorization: Bearer {harness.Token}\r\n" +
+                "Connection: close\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(closeReq)).ConfigureAwait(false);
+            var (closeStatus, closeHeaders, closeBody) = await ReadRawHttpResponseAsync(stream).ConfigureAwait(false);
+            AssertEqual(200, closeStatus, $"GET close failed: {closeBody}");
+            AssertTrue(
+                closeHeaders.TryGetValue("Connection", out var closeConn) &&
+                string.Equals(closeConn, "close", StringComparison.OrdinalIgnoreCase),
+                $"Expected Connection: close, got '{closeConn}'");
+
+            var eofBuf = new byte[1];
+            var eofRead = await stream.ReadAsync(eofBuf).ConfigureAwait(false);
+            AssertEqual(0, eofRead, "Expected server to close socket after Connection: close");
+        }
+
+        // 3. POST requests always return Connection: close and close the socket even if client asks for keep-alive.
+        using (var postTcp = new TcpClient())
+        {
+            await postTcp.ConnectAsync(IPAddress.Loopback, harness.Port).ConfigureAwait(false);
+            using var stream = postTcp.GetStream();
+
+            var bodyBytes = JsonSerializer.SerializeToUtf8Bytes(
+                new
+                {
+                    serverSessionId = harness.ServerSessionId,
+                    expectedProjectUri = harness.ProjectPath,
+                    ttlSeconds = 45,
+                },
+                BridgeJson.Options);
+            var postHeaders =
+                $"POST /v1/lease/acquire HTTP/1.1\r\n" +
+                $"Host: 127.0.0.1:{harness.Port}\r\n" +
+                $"Authorization: Bearer {harness.Token}\r\n" +
+                "Content-Type: application/json\r\n" +
+                $"Content-Length: {bodyBytes.Length}\r\n" +
+                "Connection: keep-alive\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(postHeaders)).ConfigureAwait(false);
+            await stream.WriteAsync(bodyBytes).ConfigureAwait(false);
+
+            var (postStatus, respHeaders, respBody) = await ReadRawHttpResponseAsync(stream).ConfigureAwait(false);
+            AssertEqual(200, postStatus, $"POST /v1/lease/acquire failed: {respBody}");
+            AssertTrue(
+                respHeaders.TryGetValue("Connection", out var postConn) &&
+                string.Equals(postConn, "close", StringComparison.OrdinalIgnoreCase),
+                $"Expected Connection: close on POST, got '{postConn}'");
+
+            var eofBuf = new byte[1];
+            var eofRead = await stream.ReadAsync(eofBuf).ConfigureAwait(false);
+            AssertEqual(0, eofRead, "Expected server to close socket after POST response");
+        }
+    }
+
+    private static async Task<(int StatusCode, Dictionary<string, string> Headers, string Body)> ReadRawHttpResponseAsync(
+        NetworkStream stream)
+    {
+        var received = new List<byte>(4096);
+        var buf = new byte[4096];
+        var headerEnd = -1;
+        while (headerEnd < 0)
+        {
+            var n = await stream.ReadAsync(buf).ConfigureAwait(false);
+            if (n == 0)
+            {
+                throw new InvalidOperationException("Unexpected EOF while reading HTTP response headers.");
+            }
+
+            for (var i = 0; i < n; i++)
+            {
+                received.Add(buf[i]);
+            }
+
+            for (var i = 0; i <= received.Count - 4; i++)
+            {
+                if (received[i] == '\r' && received[i + 1] == '\n' &&
+                    received[i + 2] == '\r' && received[i + 3] == '\n')
+                {
+                    headerEnd = i;
+                    break;
+                }
+            }
+        }
+
+        var headerText = Encoding.ASCII.GetString(received.Take(headerEnd).ToArray());
+        var lines = headerText.Split("\r\n", StringSplitOptions.None);
+        var statusParts = lines[0].Split(' ', 3);
+        var statusCode = int.Parse(statusParts[1]);
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var line in lines.Skip(1))
+        {
+            var idx = line.IndexOf(':');
+            if (idx > 0)
+            {
+                headers[line[..idx].Trim()] = line[(idx + 1)..].Trim();
+            }
+        }
+
+        var contentLength = int.Parse(headers["Content-Length"]);
+        var bodyStart = headerEnd + 4;
+        var bodyBytes = new byte[contentLength];
+        var already = received.Count - bodyStart;
+        if (already > 0)
+        {
+            received.CopyTo(bodyStart, bodyBytes, 0, already);
+        }
+
+        var offset = already;
+        while (offset < contentLength)
+        {
+            var n = await stream.ReadAsync(bodyBytes.AsMemory(offset, contentLength - offset)).ConfigureAwait(false);
+            if (n == 0)
+            {
+                throw new InvalidOperationException("Unexpected EOF while reading HTTP response body.");
+            }
+
+            offset += n;
+        }
+
+        return (statusCode, headers, Encoding.UTF8.GetString(bodyBytes));
     }
 }

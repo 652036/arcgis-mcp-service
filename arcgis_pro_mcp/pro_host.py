@@ -172,6 +172,17 @@ def _project_identity(path: str) -> str:
         return value.upper()
     return os.path.normcase(os.path.realpath(os.path.abspath(value))).lower()
 
+def _hash_sorted_oids(selected: Any) -> str:
+    sorted_oids = sorted(int(value) for value in selected)
+    hasher = hashlib.sha256()
+    hasher.update(b'[')
+    if sorted_oids:
+        hasher.update(str(sorted_oids[0]).encode('ascii'))
+        for oid in sorted_oids[1:]:
+            hasher.update(f', {oid}'.encode('ascii'))
+    hasher.update(b']')
+    return hasher.hexdigest()
+
 def _active_view_snapshot(project: Any) -> dict[str, Any] | None:
     view = getattr(project, 'activeView', None)
     if view is None:
@@ -203,7 +214,7 @@ def _active_view_snapshot(project: Any) -> dict[str, Any] | None:
                 except Exception:
                     continue
                 if selected:
-                    selections.append({'name': str(getattr(layer, 'name', '')), 'uri': str(getattr(layer, 'URI', '') or ''), 'count': len(selected), 'oid_digest': __import__('hashlib').sha256(json.dumps(sorted(int(value) for value in selected)).encode('utf-8')).hexdigest()})
+                    selections.append({'name': str(getattr(layer, 'name', '')), 'uri': str(getattr(layer, 'URI', '') or ''), 'count': len(selected), 'oid_digest': _hash_sorted_oids(selected)})
         except Exception:
             pass
         out['selections'] = selections

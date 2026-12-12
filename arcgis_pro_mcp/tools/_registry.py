@@ -54,12 +54,17 @@ class ResolvedToolProfile:
     def allows(self, tool_name: str, domain: str) -> bool:
         return self.include_all or domain in self.domains or tool_name in self.explicit_tools
 
-def tool(*, name: str, description: str='') -> Any:
+def tool(*, name: str, description: str='', offload: bool=False) -> Any:
 
     def decorator(fn: Any) -> Any:
         fn.__arcgis_tool_spec__ = (name, description)
+        if offload:
+            fn.__arcgis_always_offload__ = True
         return fn
     return decorator
+
+def clamp_list_items(max_items: int) -> int:
+    return max(1, min(int(max_items), 2000))
 
 def collect_module_tools(module: Any, domain: str) -> list[ToolSpec]:
     cached = getattr(module, '__arcgis_collected_specs__', None)
