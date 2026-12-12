@@ -413,12 +413,350 @@ class ToolProtocolTests(unittest.TestCase):
             )
         finally:
             sys.modules.pop("arcgis_pro_mcp.server", None)
+            pkg = sys.modules.get("arcgis_pro_mcp")
             if shim_installed:
                 sys.modules.pop("mcp.server.fastmcp", None)
             if previous_fastmcp is not None:
                 sys.modules["mcp.server.fastmcp"] = previous_fastmcp
             if previous_server is not None:
                 sys.modules["arcgis_pro_mcp.server"] = previous_server
+                if pkg is not None:
+                    pkg.server = previous_server  # type: ignore[attr-defined]
+            elif pkg is not None and hasattr(pkg, "server"):
+                delattr(pkg, "server")
+
+    def test_all_460_tools_strict_mcp_contract_compliance(self) -> None:
+        from arcgis_pro_mcp import server, tool_protocol
+
+        tools = list(server.mcp._tool_manager.list_tools())
+        self.assertEqual(len(tools), 460)
+        for tool in tools:
+            with self.subTest(tool=tool.name):
+                self.assertNotEqual(
+                    tool.description,
+                    tool_protocol.generated_description(tool.name),
+                    f"Tool {tool.name} still uses boilerplate generated_description",
+                )
+                params = tool.parameters
+                self.assertEqual(params.get("type"), "object")
+                self.assertIs(params.get("additionalProperties"), False)
+                for param_name, schema in params.get("properties", {}).items():
+                    self.assertTrue(
+                        isinstance(schema.get("description"), str) and schema["description"].strip(),
+                        f"{tool.name}.{param_name} missing non-empty description",
+                    )
+                    self.assertTrue(
+                        "type" in schema or "anyOf" in schema,
+                        f"{tool.name}.{param_name} missing concrete JSON Schema type/anyOf: {schema}",
+                    )
+                out_schema = tool.output_schema
+                self.assertEqual(out_schema.get("type"), "object")
+                self.assertIs(out_schema.get("additionalProperties"), True)
+                self.assertTrue((out_schema.get("description") or "").strip())
+                out_props = out_schema.get("properties", {})
+                for key in ("ok", "status", "reason", "messages"):
+                    self.assertIn(key, out_props)
+
+    def test_unknown_arguments_rejected_over_mcp_and_stdio(self) -> None:
+        import asyncio
+
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        async def _run() -> None:
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=["-m", "arcgis_pro_mcp"],
+            )
+            async with stdio_client(params) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    listed = await session.list_tools()
+                    self.assertEqual(len(listed.tools), 460)
+                    for item in listed.tools:
+                        self.assertIs(item.inputSchema.get("additionalProperties"), False)
+
+                    bad_call = await session.call_tool(
+                        "arcgis_pro_server_capabilities",
+                        {"compact": True, "bogus_extra_param": 123},
+                    )
+                    self.assertTrue(bad_call.isError)
+                    self.assertTrue(
+                        any("bogus_extra_param" in getattr(block, "text", "") for block in bad_call.content)
+                    )
+
+                    caps_call = await session.call_tool("arcgis_pro_server_capabilities", {})
+                    self.assertFalse(caps_call.isError)
+                    caps_wire = json.dumps(caps_call.model_dump(mode="json"), ensure_ascii=False).encode("utf-8")
+                    self.assertLess(len(caps_wire), 32_768)
+                    self.assertTrue(caps_call.structuredContent["compact"])
+
+                    info_call = await session.call_tool("arcgis_pro_tool_info", {})
+                    self.assertFalse(info_call.isError)
+                    info_wire = json.dumps(info_call.model_dump(mode="json"), ensure_ascii=False).encode("utf-8")
+                    self.assertLess(len(info_wire), 32_768)
+                    self.assertEqual(info_call.structuredContent["total_count"], 460)
+                    self.assertEqual(info_call.structuredContent["tool_count"], 50)
+                    self.assertTrue(info_call.structuredContent["has_more"])
+                    self.assertNotIn("input_schema", info_call.structuredContent["tools"][0])
+
+        asyncio.run(_run())
+
+    def test_five_error_returning_tools_signal_is_error_over_mcp(self) -> None:
+        import asyncio
+        import importlib
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from mcp.server.fastmcp.exceptions import ToolError
+        from mcp.types import CallToolResult
+
+        server = importlib.import_module("arcgis_pro_mcp.server")
+
+        broken_layer = SimpleNamespace(
+            name="BrokenLayer",
+            longName="BrokenLayer",
+            URI="lyr://broken",
+            isGroupLayer=False,
+            isRasterLayer=False,
+            isFeatureLayer=True,
+            isBroken=True,
+            supports=lambda cap: cap != "SYMBOLOGY",
+            listLabelClasses=lambda: (_ for _ in ()).throw(RuntimeError("label boom")),
+            listDefinitionQueries=lambda: (_ for _ in ()).throw(RuntimeError("dq boom")),
+        )
+        fake_map = SimpleNamespace(name="Map", URI="map://1", listLayers=lambda: [broken_layer])
+        fake_project = SimpleNamespace(
+            listMaps=lambda: [fake_map],
+            listBrokenDataSources=lambda: (_ for _ in ()).throw(RuntimeError("broken list boom")),
+        )
+        fake_arcpy = SimpleNamespace(Describe=lambda _lyr: (_ for _ in ()).throw(RuntimeError("describe boom")))
+
+        async def _call(tool_name: str, args: dict[str, Any]) -> Any:
+            return await server.mcp.call_tool(tool_name, args)
+
+        with patch.object(server, "_open_project", return_value=(fake_arcpy, fake_project, "demo.aprx")):
+            for tool_name, args in (
+                ("arcgis_pro_list_layer_renderers", {"aprx_path": "demo.aprx", "map_name": "Map", "layer_name": "BrokenLayer"}),
+                ("arcgis_pro_list_label_classes", {"aprx_path": "demo.aprx", "map_name": "Map", "layer_name": "BrokenLayer"}),
+                ("arcgis_pro_get_layer_extent", {"aprx_path": "demo.aprx", "map_name": "Map", "layer_name": "BrokenLayer"}),
+                (
+                    "arcgis_pro_list_definition_queries",
+                    {"aprx_path": "demo.aprx", "map_name": "Map", "member_name": "BrokenLayer"},
+                ),
+            ):
+                with self.subTest(tool=tool_name):
+                    res = asyncio.run(_call(tool_name, args))
+                    self.assertIsInstance(res, CallToolResult)
+                    self.assertTrue(res.isError)
+                    self.assertIsInstance(res.structuredContent, dict)
+                    self.assertFalse(res.structuredContent["ok"])
+                    self.assertEqual(res.structuredContent["status"], "broken_source")
+
+            with self.assertRaisesRegex(ToolError, "broken list boom"):
+                asyncio.run(_call("arcgis_pro_list_broken_sources", {"aprx_path": "demo.aprx"}))
+
+    def test_large_result_convert_compacts_text_and_preserves_structured_content(self) -> None:
+        import importlib
+
+        from mcp.types import CallToolResult
+
+        server = importlib.import_module("arcgis_pro_mcp.server")
+
+        tool = server.mcp._tool_manager.get_tool("arcgis_pro_tool_info")
+        self.assertIsNotNone(tool)
+        large_payload = {"ok": True, "count": 500, "items": [{"idx": i, "blob": "x" * 60} for i in range(500)]}
+        converted = tool.fn_metadata.convert_result(large_payload)
+        self.assertIsInstance(converted, CallToolResult)
+        self.assertFalse(converted.isError)
+        self.assertEqual(converted.structuredContent["count"], 500)
+        self.assertEqual(len(converted.structuredContent["items"]), 500)
+        self.assertLess(len(converted.content[0].text.encode("utf-8")), 1024)
+
+    def test_current_proxy_offloads_without_stalling_event_loop(self) -> None:
+        import asyncio
+        import threading
+        from unittest.mock import patch
+
+        from mcp.server.fastmcp import FastMCP
+
+        from arcgis_pro_mcp import pro_attach, tool_protocol
+
+        local_mcp = FastMCP("offload-test")
+        entered = threading.Event()
+        release = threading.Event()
+        thread_ids: list[int] = []
+
+        def project_tool(aprx_path: str) -> dict[str, Any]:
+            raise AssertionError(f"CURRENT must not execute locally: {aprx_path}")
+
+        def host_call(*args: Any) -> str:
+            thread_ids.append(threading.get_ident())
+            entered.set()
+            if not release.wait(2):
+                raise AssertionError("event loop did not run while waiting on the window host")
+            return '{"ok": true}'
+
+        tool_protocol.register_structured_tool(local_mcp, project_tool)
+        health = {"ok": True, "ready": True}
+        with (
+            patch.object(pro_attach, "in_pro_host", return_value=False),
+            patch.object(pro_attach, "host_health", return_value=health),
+            patch.object(pro_attach, "_cached_confirmed_snapshot", return_value=None),
+            patch.object(pro_attach, "host_call", side_effect=host_call),
+        ):
+            self.assertEqual(pro_attach.install_stdio_proxy(local_mcp), 1)
+
+            async def run() -> None:
+                pending = asyncio.create_task(local_mcp.call_tool("project_tool", {"aprx_path": "CURRENT"}))
+                try:
+                    for _ in range(200):
+                        if entered.is_set():
+                            break
+                        await asyncio.sleep(0.005)
+                    self.assertTrue(entered.is_set())
+                    self.assertFalse(pending.done())
+                    self.assertEqual(len(await local_mcp.list_tools()), 1)
+                    self.assertNotEqual(thread_ids, [threading.get_ident()])
+                finally:
+                    release.set()
+                    await pending
+
+            asyncio.run(run())
+
+    def test_cached_file_project_save_and_copy_stay_on_server_thread(self) -> None:
+        import asyncio
+        import os
+        import tempfile
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from mcp.server.fastmcp import FastMCP
+
+        from arcgis_pro_mcp import pro_attach, server, tool_protocol
+
+        owner_thread = threading.get_ident()
+        calls: list[str] = []
+
+        class FakeProject:
+            def __init__(self, _path: str) -> None:
+                self.check_thread()
+                calls.append("open")
+
+            def check_thread(self) -> None:
+                if threading.get_ident() != owner_thread:
+                    raise AssertionError("ArcPy project touched outside its owning server thread")
+
+            def save(self) -> None:
+                self.check_thread()
+                calls.append("save")
+
+            def saveACopy(self, _out_path: str) -> None:
+                self.check_thread()
+                calls.append("copy")
+
+        local_mcp = FastMCP("project-owner-test")
+        for fn in (server.arcgis_pro_save_project, server.arcgis_pro_save_project_copy):
+            tool_protocol.register_structured_tool(local_mcp, fn, name=fn.__name__)
+
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(pro_attach, "in_pro_host", return_value=False),
+            patch.object(server, "_arcpy", return_value=SimpleNamespace(mp=SimpleNamespace(ArcGISProject=FakeProject))),
+            patch.dict(os.environ, clear=True),
+        ):
+            self.assertEqual(pro_attach.install_stdio_proxy(local_mcp), 2)
+            os.environ.update({
+                "ARCGIS_PRO_MCP_ALLOW_WRITE": "1",
+                "ARCGIS_PRO_MCP_PROJECT_ROOTS": root,
+                "ARCGIS_PRO_MCP_EXPORT_ROOT": root,
+            })
+            aprx = Path(root) / "mock.aprx"
+            aprx.touch()
+            server.clear_project_cache()
+            try:
+                async def run() -> None:
+                    await asyncio.gather(
+                        local_mcp.call_tool("arcgis_pro_save_project", {"aprx_path": str(aprx)}),
+                        local_mcp.call_tool(
+                            "arcgis_pro_save_project_copy",
+                            {"aprx_path": str(aprx), "output_aprx_path": str(Path(root) / "mock-copy.aprx")},
+                        ),
+                    )
+
+                asyncio.run(run())
+                self.assertEqual(server.project_cache_stats()["size"], 1)
+            finally:
+                server.clear_project_cache()
+        self.assertEqual(calls, ["open", "save", "copy"])
+
+    def test_twelve_tools_return_preredacted_payload_inside_structured_context(self) -> None:
+        import importlib
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from arcgis_pro_mcp import tool_protocol
+
+        server = importlib.import_module("arcgis_pro_mcp.server")
+
+        fake_sr = SimpleNamespace(name="WGS84", factoryCode=4326, type="Geographic", exportToString=lambda: "GEOGCS[]")
+        fake_ext = SimpleNamespace(XMin=0.0, YMin=0.0, XMax=1.0, YMax=1.0, spatialReference=fake_sr)
+        fake_cam = SimpleNamespace(scale=1000.0, heading=0.0, pitch=0.0, roll=0.0, mode="2D", getExtent=lambda: fake_ext)
+        fake_lyr = SimpleNamespace(
+            name="Roads",
+            longName="Roads",
+            URI="lyr://1",
+            isGroupLayer=False,
+            isFeatureLayer=True,
+            isRasterLayer=False,
+            visible=True,
+            dataSource="C:/data/roads.shp",
+        )
+        fake_tbl = SimpleNamespace(name="Attr", isVisible=True, dataSource="C:/data/attr.dbf")
+        fake_bkmk = SimpleNamespace(name="B1", description="desc", hasThumbnail=False, map=None, mapFrame=None)
+        fake_map = SimpleNamespace(
+            name="Map",
+            URI="map://1",
+            listLayers=lambda: [fake_lyr],
+            listTables=lambda: [fake_tbl],
+            listBookmarks=lambda: [fake_bkmk],
+            spatialReference=fake_sr,
+            defaultCamera=fake_cam,
+        )
+        fake_mf = SimpleNamespace(name="MF1", type="MAPFRAME_ELEMENT", map=fake_map, camera=fake_cam)
+        fake_lyt = SimpleNamespace(name="Layout", URI="lyt://1", listElements=lambda _et=None: [fake_mf])
+        fake_rep = SimpleNamespace(name="Report1")
+        fake_project = SimpleNamespace(
+            listMaps=lambda: [fake_map],
+            listLayouts=lambda: [fake_lyt],
+            listReports=lambda: [fake_rep],
+            listBrokenDataSources=lambda: [],
+        )
+
+        calls = [
+            (server.arcgis_pro_list_maps, ("demo.aprx",)),
+            (server.arcgis_pro_project_summary, ("demo.aprx",)),
+            (server.arcgis_pro_list_layers, ("demo.aprx", "Map")),
+            (server.arcgis_pro_list_tables, ("demo.aprx", "Map")),
+            (server.arcgis_pro_map_spatial_reference, ("demo.aprx", "Map")),
+            (server.arcgis_pro_map_camera, ("demo.aprx", "Map")),
+            (server.arcgis_pro_list_bookmarks, ("demo.aprx", "Map")),
+            (server.arcgis_pro_layer_properties, ("demo.aprx", "Map", "Roads")),
+            (server.arcgis_pro_list_layouts, ("demo.aprx",)),
+            (server.arcgis_pro_list_reports, ("demo.aprx",)),
+            (server.arcgis_pro_list_layout_elements, ("demo.aprx", "Layout")),
+            (server.arcgis_pro_mapframe_extent, ("demo.aprx", "Layout", "MF1")),
+        ]
+        token = tool_protocol._IN_STRUCTURED_TOOL.set(True)
+        try:
+            with patch.object(server, "_open_project", return_value=(object(), fake_project, "demo.aprx")):
+                for fn, args in calls:
+                    with self.subTest(tool=fn.__name__):
+                        result = fn(*args)
+                        self.assertIsInstance(result, tool_protocol._PreRedactedPayload)
+        finally:
+            tool_protocol._IN_STRUCTURED_TOOL.reset(token)
 
 
 if __name__ == "__main__":

@@ -34,16 +34,19 @@ def _fresh_import_server(profile: str | None = None):
         with patch.dict(os.environ, env_override, clear=(profile is None)):
             return importlib.import_module("arcgis_pro_mcp.server"), previous
     except Exception:
-        sys.modules.pop("arcgis_pro_mcp.server", None)
-        if previous is not None:
-            sys.modules["arcgis_pro_mcp.server"] = previous
+        _restore_server(previous)
         raise
 
 
 def _restore_server(previous: object | None) -> None:
     sys.modules.pop("arcgis_pro_mcp.server", None)
+    pkg = sys.modules.get("arcgis_pro_mcp")
     if previous is not None:
         sys.modules["arcgis_pro_mcp.server"] = previous  # type: ignore[assignment]
+        if pkg is not None:
+            pkg.server = previous  # type: ignore[attr-defined]
+    elif pkg is not None and hasattr(pkg, "server"):
+        delattr(pkg, "server")
 
 
 class ToolProfileTests(unittest.TestCase):

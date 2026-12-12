@@ -117,13 +117,13 @@ def arcgis_pro_raster_copy(in_raster: str, out_rasterdataset: str, background_va
 def arcgis_pro_raster_focal_statistics(in_raster: str, out_raster: str, neighborhood: dict[str, Any] | None=None, statistics_type: str='MEAN', ignore_nodata: str='DATA', percentile_value: float=90, environment: dict[str, Any] | None=None) -> str:
     return call_arcpy('raster_advanced', 'focal_statistics', in_raster, out_raster, neighborhood, statistics_type, ignore_nodata, percentile_value, environment)
 @tool(name='arcgis_pro_raster_cell_statistics', description='对受控栅格或常量列表运行 Cell Statistics，限制统计、多波段和百分位参数。')
-def arcgis_pro_raster_cell_statistics(in_rasters_or_constants: list[Any], out_raster: str, statistics_type: str='MEAN', ignore_nodata: str='DATA', process_as_multiband: str='SINGLE_BAND', percentile_value: float=90, percentile_interpolation_type: str='AUTO_DETECT', environment: dict[str, Any] | None=None) -> str:
+def arcgis_pro_raster_cell_statistics(in_rasters_or_constants: list[str | int | float], out_raster: str, statistics_type: str='MEAN', ignore_nodata: str='DATA', process_as_multiband: str='SINGLE_BAND', percentile_value: float=90, percentile_interpolation_type: str='AUTO_DETECT', environment: dict[str, Any] | None=None) -> str:
     return call_arcpy('raster_advanced', 'cell_statistics', in_rasters_or_constants, out_raster, statistics_type, ignore_nodata, process_as_multiband, percentile_value, percentile_interpolation_type, environment)
 @tool(name='arcgis_pro_raster_con', description='以受控栅格/常量和可选 SQL 条件执行 Con 条件计算。')
-def arcgis_pro_raster_con(in_conditional_raster: str, in_true_raster_or_constant: Any, out_raster: str, in_false_raster_or_constant: Any=None, where_clause: str='', environment: dict[str, Any] | None=None) -> str:
+def arcgis_pro_raster_con(in_conditional_raster: str, in_true_raster_or_constant: str | int | float, out_raster: str, in_false_raster_or_constant: str | int | float | None=None, where_clause: str='', environment: dict[str, Any] | None=None) -> str:
     return call_arcpy('raster_advanced', 'conditional_con', in_conditional_raster, in_true_raster_or_constant, out_raster, in_false_raster_or_constant, where_clause, environment)
 @tool(name='arcgis_pro_raster_set_null', description='以受控条件栅格、false 值和可选 SQL 条件执行 SetNull。')
-def arcgis_pro_raster_set_null(in_conditional_raster: str, in_false_raster_or_constant: Any, out_raster: str, where_clause: str='', environment: dict[str, Any] | None=None) -> str:
+def arcgis_pro_raster_set_null(in_conditional_raster: str, in_false_raster_or_constant: str | int | float, out_raster: str, where_clause: str='', environment: dict[str, Any] | None=None) -> str:
     return call_arcpy('raster_advanced', 'set_null', in_conditional_raster, in_false_raster_or_constant, out_raster, where_clause, environment)
 @tool(name='arcgis_pro_raster_euclidean_distance', description='计算欧氏距离及可选方向/反向方向栅格，逐项核验全部输出。')
 def arcgis_pro_raster_euclidean_distance(in_source_data: str, out_distance_raster: str, maximum_distance: float | None=None, cell_size: float | str | None=None, out_direction_raster: str='', distance_method: str='PLANAR', in_barrier_data: str='', out_back_direction_raster: str='', environment: dict[str, Any] | None=None) -> str:

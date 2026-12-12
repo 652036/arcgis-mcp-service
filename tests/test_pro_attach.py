@@ -97,6 +97,37 @@ class ProAttachTests(unittest.TestCase):
                 snapshot,
             )
 
+    def test_broken_map_layer_keeps_current_mcp_structured_error(self) -> None:
+        import asyncio
+
+        from mcp.types import CallToolResult
+
+        from arcgis_pro_mcp import pro_host, tool_protocol
+
+        tool_name = "arcgis_pro_get_layer_extent"
+        arguments = {"aprx_path": "CURRENT", "map_name": "Map", "layer_name": "Broken"}
+        broken = SimpleNamespace(name="Broken", longName="Broken", isGroupLayer=False, isBroken=True)
+        mock_map = SimpleNamespace(name="Map", listLayers=lambda: [broken])
+        project = SimpleNamespace(listMaps=lambda: [mock_map])
+        with patch.object(server, "_open_project", return_value=(None, project, "synthetic.aprx")):
+            wire_result = pro_host._invoke_tool(tool_name, arguments)
+        self.assertEqual(json.loads(wire_result)["status"], "broken_source")
+
+        client_mcp = FastMCP("window-error-round-trip")
+        tool_protocol.register_structured_tool(client_mcp, server.arcgis_pro_get_layer_extent, name=tool_name)
+        with (
+            patch.object(pro_attach, "in_pro_host", return_value=False),
+            patch.object(pro_attach, "_cached_confirmed_snapshot", return_value=None),
+            patch.object(pro_attach, "host_health", return_value={"ok": True, "ready": True}),
+            patch.object(pro_attach, "host_call", return_value=wire_result),
+        ):
+            self.assertEqual(pro_attach.install_stdio_proxy(client_mcp), 1)
+            result = asyncio.run(client_mcp.call_tool(tool_name, arguments))
+        self.assertIsInstance(result, CallToolResult)
+        self.assertTrue(result.isError)
+        self.assertFalse(result.structuredContent["ok"])
+        self.assertEqual(result.structuredContent, json.loads(wire_result))
+
     def test_current_project_call_fails_closed_when_host_is_missing(self) -> None:
         original = lambda **kwargs: "local"  # noqa: E731
 

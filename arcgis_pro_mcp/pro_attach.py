@@ -1,6 +1,7 @@
 """Stdio MCP 自动转发到 ArcGIS Pro 窗口宿主。"""
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
@@ -35,6 +36,32 @@ TOKEN_HEADER = 'X-ArcGIS-Pro-MCP-Token'
 HEALTH_TIMEOUT = 0.6
 HOST_JOB_TIMEOUT = 300
 CALL_TIMEOUT = HOST_JOB_TIMEOUT + 10
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_PROBE_EXECUTOR_LOCK = threading.Lock()
+_PROBE_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _shutdown_probe_executor() -> None:
+    global _PROBE_EXECUTOR
+    with _PROBE_EXECUTOR_LOCK:
+        pool = _PROBE_EXECUTOR
+        _PROBE_EXECUTOR = None
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _get_probe_executor() -> ThreadPoolExecutor:
+    global _PROBE_EXECUTOR
+    with _PROBE_EXECUTOR_LOCK:
+        if _PROBE_EXECUTOR is None:
+            _PROBE_EXECUTOR = ThreadPoolExecutor(
+                max_workers=_PROBE_MAX_WORKERS,
+                thread_name_prefix='arcgis-pro-attach-probe',
+            )
+        return _PROBE_EXECUTOR
+
+
+atexit.register(_shutdown_probe_executor)
 FORWARDED_ENV_KEYS = ('ARCGIS_PRO_MCP_ALLOW_WRITE', 'ARCGIS_PRO_MCP_ALLOW_DESTRUCTIVE', 'ARCGIS_PRO_MCP_ALLOW_CIM_WRITE', 'ARCGIS_PRO_MCP_ALLOW_PUBLISH', 'ARCGIS_PRO_MCP_ALLOW_PUBLIC_SHARE', 'ARCGIS_PRO_MCP_ALLOW_PUBLISH_OVERWRITE', 'ARCGIS_PRO_MCP_ALLOW_ENTERPRISE_WRITE', 'ARCGIS_PRO_MCP_EXPORT_ROOT', 'ARCGIS_PRO_MCP_GP_OUTPUT_ROOT', 'ARCGIS_PRO_MCP_INPUT_ROOTS', 'ARCGIS_PRO_MCP_PROJECT_ROOTS', 'ARCGIS_PRO_MCP_ALLOW_UNROOTED_CURRENT', 'ARCGIS_PRO_MCP_ENABLE_GENERIC_GP', 'ARCGIS_PRO_MCP_ALLOW_INLINE_DB_PASSWORD', 'ARCGIS_PRO_MCP_PORTAL_ALLOWLIST', 'ARCGIS_PRO_MCP_SERVER_ALLOWLIST', 'ARCGIS_PRO_MCP_TOOL_PROFILE')
 
 def in_pro_host() -> bool:
@@ -199,9 +226,8 @@ def _probe_endpoints(endpoints: list[_HostEndpoint]) -> tuple[list[tuple[_HostEn
         if health is not None:
             return ([(endpoint, health)], 0)
         return ([], _prune_dead_endpoint_files(endpoint))
-    max_workers = min(_PROBE_MAX_WORKERS, len(endpoints))
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        probed = list(pool.map(_probe_endpoint, endpoints))
+    pool = _get_probe_executor()
+    probed = list(pool.map(_probe_endpoint, endpoints))
     live: list[tuple[_HostEndpoint, dict[str, Any]]] = []
     removed_files = 0
     for endpoint, health in zip(endpoints, probed, strict=True):
@@ -532,7 +558,13 @@ def forwarded_environment() -> dict[str, str]:
     return {key: os.environ[key] for key in FORWARDED_ENV_KEYS if key in os.environ}
 
 def _read_json_response(resp: Any) -> dict[str, Any]:
-    data = json.loads(resp.read().decode('utf-8'))
+    try:
+        body = resp.read(_MAX_RESPONSE_BYTES + 1)
+    except TypeError:
+        body = resp.read()
+    if len(body) > _MAX_RESPONSE_BYTES:
+        raise RuntimeError(f'窗口宿主响应超过大小限制（>{_MAX_RESPONSE_BYTES} bytes）')
+    data = json.loads(body.decode('utf-8'))
     if not isinstance(data, dict):
         raise RuntimeError('窗口宿主返回了无效响应')
     return data
@@ -999,6 +1031,7 @@ def install_stdio_proxy(mcp: Any) -> int:
             proxy.__name__ = getattr(original, '__name__', tool_name)
             proxy.__doc__ = getattr(original, '__doc__', None)
             proxy.__arcgis_raw_fn__ = getattr(original, '__arcgis_raw_fn__', original)
+            proxy.__arcgis_should_offload__ = should_forward_to_host
             return proxy
         proxy_fn = make_proxy(name, orig)
         try:

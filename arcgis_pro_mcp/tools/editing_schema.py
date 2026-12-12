@@ -49,16 +49,16 @@ def arcgis_pro_delete_domain(workspace_path: str, domain_name: str, confirm_doma
 def arcgis_pro_alter_domain(workspace_path: str, domain_name: str, new_domain_name: str='', new_domain_description: str='', split_policy: str='', merge_policy: str='', new_domain_owner: str='') -> str:
     return _srv._json_dumps({'messages': _srv.dataset_management.run_alter_domain(_srv._arcpy(), workspace_path, domain_name, new_domain_name, new_domain_description, split_policy, merge_policy, new_domain_owner)})
 @tool(name='arcgis_pro_add_coded_value_to_domain', description='向编码值域添加一个代码与描述。')
-def arcgis_pro_add_coded_value_to_domain(workspace_path: str, domain_name: str, code: Any, description: str) -> str:
+def arcgis_pro_add_coded_value_to_domain(workspace_path: str, domain_name: str, code: str | int | float, description: str) -> str:
     return _srv._json_dumps({'messages': _srv.dataset_management.run_add_coded_value_to_domain(_srv._arcpy(), workspace_path, domain_name, code, description)})
 @tool(name='arcgis_pro_delete_coded_value_from_domain', description='从编码值域移除一个精确代码；需要破坏性开关及 confirm=true。')
-def arcgis_pro_delete_coded_value_from_domain(workspace_path: str, domain_name: str, code: Any, confirm: bool=False) -> str:
+def arcgis_pro_delete_coded_value_from_domain(workspace_path: str, domain_name: str, code: str | int | float, confirm: bool=False) -> str:
     _srv.require_allow_destructive()
     if not confirm:
         raise RuntimeError('必须设置 confirm=true 才能移除编码值')
     return _srv._json_dumps({'ok': True, 'messages': _srv.dataset_management.run_delete_coded_value_from_domain(_srv._arcpy(), workspace_path, domain_name, code)})
 @tool(name='arcgis_pro_set_range_domain', description='设置范围域的最小值与最大值。')
-def arcgis_pro_set_range_domain(workspace_path: str, domain_name: str, minimum_value: Any, maximum_value: Any) -> str:
+def arcgis_pro_set_range_domain(workspace_path: str, domain_name: str, minimum_value: int | float, maximum_value: int | float) -> str:
     return _srv._json_dumps({'messages': _srv.dataset_management.run_set_range_domain(_srv._arcpy(), workspace_path, domain_name, minimum_value, maximum_value)})
 @tool(name='arcgis_pro_assign_domain_to_field', description='把属性域分配给字段，可限定一个子类型代码。')
 def arcgis_pro_assign_domain_to_field(dataset_path: str, field_name: str, domain_name: str, subtype_code: int | None=None) -> str:

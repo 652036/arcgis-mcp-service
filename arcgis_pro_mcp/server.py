@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc  # noqa: F401
 import hashlib  # noqa: F401
+import importlib
 import inspect
 import json
 import os
@@ -18,48 +19,10 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from arcgis_pro_mcp import (  # noqa: F401  # noqa: F401  # noqa: F401  # noqa: F401
-    analysis_quality,
-    cartography,
-    charts,
-    da_read,
-    da_write,
-    data_integrity,
-    dataset_management,
-    editing,
-    enterprise_gdb,
-    geocoding,
-    gp_allowlist,
-    gp_analysis,
-    gp_convert,
-    gp_create,
-    gp_generic,
-    gp_network,
-    gp_raster,
-    gp_schema,
-    gp_stats,
-    gp_write,
-    lidar,
-    live_analysis,
-    metadata,
-    network_analysis,
-    project_catalog,
-    project_io,
-    publishing,
-    raster_advanced,
-    raster_checked,
-    raster_runtime,
-    schema_maintenance,
-    sdk_bridge,
-    session_refs,
-    spatial_modeling,
-    symbology,
-    tool_protocol,
-    utility_network,
-    workspace_listing,
-)
+from arcgis_pro_mcp import tool_protocol
+from arcgis_pro_mcp._gp_common import _ARCPY_EXEC_LOCK, arcpy_execution_lock  # noqa: F401
 from arcgis_pro_mcp.arcade import validate_safe_arcade_expression  # noqa: F401
-from arcgis_pro_mcp.paths import (  # noqa: F401  # noqa: F401  # noqa: F401
+from arcgis_pro_mcp.paths import (  # noqa: F401
     cim_write_allowed,
     destructive_allowed,
     enterprise_write_allowed,
@@ -82,6 +45,60 @@ from arcgis_pro_mcp.paths import (  # noqa: F401  # noqa: F401  # noqa: F401
 from arcgis_pro_mcp.redaction import redact_sensitive as _redact_sensitive  # noqa: F401
 from arcgis_pro_mcp.redaction import redact_text_values as _redact_text_values
 from arcgis_pro_mcp.redaction import safe_error as _safe_error
+
+_LAZY_BACKEND_MODULES: frozenset[str] = frozenset(
+    {
+        "analysis_quality",
+        "cartography",
+        "charts",
+        "da_read",
+        "da_write",
+        "data_integrity",
+        "dataset_management",
+        "editing",
+        "enterprise_gdb",
+        "geocoding",
+        "gp_allowlist",
+        "gp_analysis",
+        "gp_convert",
+        "gp_create",
+        "gp_generic",
+        "gp_network",
+        "gp_raster",
+        "gp_schema",
+        "gp_stats",
+        "gp_write",
+        "lidar",
+        "live_analysis",
+        "metadata",
+        "network_analysis",
+        "project_catalog",
+        "project_io",
+        "publishing",
+        "raster_advanced",
+        "raster_checked",
+        "raster_runtime",
+        "schema_maintenance",
+        "sdk_bridge",
+        "session_refs",
+        "spatial_modeling",
+        "symbology",
+        "utility_network",
+        "workspace_listing",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_BACKEND_MODULES:
+        mod = importlib.import_module(f"arcgis_pro_mcp.{name}")
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _LAZY_BACKEND_MODULES)
 
 _DB_INSTANCE_ALLOWLIST_ENV = "ARCGIS_PRO_MCP_DB_INSTANCE_ALLOWLIST"
 _DB_USERNAME_ENV = "ARCGIS_PRO_MCP_DB_USERNAME"
@@ -472,12 +489,13 @@ def _refresh_layer_after_window_change(arcpy: Any, aprx_path: str, layer: Any) -
 
 @contextmanager
 def _workspace_ctx(arcpy: Any, workspace_path: str):
-    old = arcpy.env.workspace
-    arcpy.env.workspace = workspace_path
-    try:
-        yield
-    finally:
-        arcpy.env.workspace = old
+    with arcpy_execution_lock():
+        old = arcpy.env.workspace
+        arcpy.env.workspace = workspace_path
+        try:
+            yield
+        finally:
+            arcpy.env.workspace = old
 
 def _sanitize_wild_card(wild_card: str, max_len: int = 120) -> str:
     wc = wild_card.strip()

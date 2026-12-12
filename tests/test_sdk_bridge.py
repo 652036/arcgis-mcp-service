@@ -328,6 +328,9 @@ class SdkBridgeClientTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            if os.name == "posix":
+                # A restrictive umask (077) otherwise makes this negative fixture private.
+                untrusted_file.chmod(0o640)
             with self.assertRaisesRegex(RuntimeError, "私有权限"):
                 sdk_bridge._load_discovery(untrusted_file)
             with patch.dict(os.environ, {"LOCALAPPDATA": untrusted_root}, clear=False):

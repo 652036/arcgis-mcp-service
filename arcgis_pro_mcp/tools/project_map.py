@@ -33,13 +33,20 @@ def arcgis_pro_list_projects(max_items: int=100) -> str:
                 if len(projects) >= cap:
                     return _srv._json_dumps({'roots': roots, 'project_count': len(projects), 'projects': projects})
     return _srv._json_dumps({'roots': roots, 'project_count': len(projects), 'projects': projects})
+def _clamp_list_items(max_items: int) -> int:
+    return max(1, min(int(max_items), 2000))
+
+
 @tool(name='arcgis_pro_list_maps')
-def arcgis_pro_list_maps(aprx_path: str) -> str:
+def arcgis_pro_list_maps(aprx_path: str, max_items: int=200) -> str:
+    cap = _clamp_list_items(max_items)
     _, project, path = _srv._open_project(aprx_path)
-    maps = list(project.listMaps())
+    all_maps = list(project.listMaps())
+    total_count = len(all_maps)
+    maps = all_maps[:cap]
     names = [m.name for m in maps]
     items = [{'name': m.name, 'uri': _srv._object_uri(m)} for m in maps]
-    return json.dumps({'aprx_path': path, 'maps': names, 'map_items': items}, ensure_ascii=False, indent=2)
+    return _srv._json_dumps({'aprx_path': path, 'maps': names, 'map_items': items, 'total_count': total_count, 'truncated': total_count > len(maps)})
 @tool(name='arcgis_pro_project_connections')
 def arcgis_pro_project_connections(aprx_path: str) -> str:
     _, project, path = _srv._open_project(aprx_path)
@@ -84,17 +91,23 @@ def arcgis_pro_remove_project_style(aprx_path: str, style: str, confirm_style: s
 def arcgis_pro_list_style_items(aprx_path: str, style: str, style_class: str, wildcard: str='*', max_items: int=200) -> str:
     return _catalog_op(aprx_path, 'list_style_items', style, style_class, wildcard, max_items, redact=False)
 @tool(name='arcgis_pro_list_basemaps', description='列出工程当前可用的 basemap 名称。')
-def arcgis_pro_list_basemaps(aprx_path: str, wildcard: str='*') -> str:
+def arcgis_pro_list_basemaps(aprx_path: str, wildcard: str='*', max_items: int=200) -> str:
+    cap = _clamp_list_items(max_items)
     _, project, path = _srv._open_project(aprx_path)
     pattern = _srv._sanitize_wild_card(wildcard)
-    values = [str(value) for value in project.listBasemaps(pattern)]
-    return _srv._json_dumps({'aprx_path': path, 'count': len(values), 'basemaps': values})
+    all_values = [str(value) for value in project.listBasemaps(pattern)]
+    total_count = len(all_values)
+    values = all_values[:cap]
+    return _srv._json_dumps({'aprx_path': path, 'count': len(values), 'total_count': total_count, 'truncated': total_count > len(values), 'basemaps': values})
 @tool(name='arcgis_pro_list_color_ramps', description='列出工程当前可用色带的名称和对象标识。')
-def arcgis_pro_list_color_ramps(aprx_path: str, wildcard: str='*') -> str:
+def arcgis_pro_list_color_ramps(aprx_path: str, wildcard: str='*', max_items: int=200) -> str:
+    cap = _clamp_list_items(max_items)
     _, project, path = _srv._open_project(aprx_path)
     pattern = _srv._sanitize_wild_card(wildcard)
-    rows = [{'name': getattr(item, 'name', str(item))} for item in project.listColorRamps(pattern)]
-    return _srv._json_dumps({'aprx_path': path, 'count': len(rows), 'color_ramps': rows})
+    all_items = list(project.listColorRamps(pattern))
+    total_count = len(all_items)
+    rows = [{'name': getattr(item, 'name', str(item))} for item in all_items[:cap]]
+    return _srv._json_dumps({'aprx_path': path, 'count': len(rows), 'total_count': total_count, 'truncated': total_count > len(rows), 'color_ramps': rows})
 @tool(name='arcgis_pro_set_project_defaults', description='设置工程 home folder、默认地理数据库或默认工具箱；至少提供一项。')
 def arcgis_pro_set_project_defaults(aprx_path: str, home_folder: str='', default_geodatabase: str='', default_toolbox: str='') -> str:
     _srv.require_allow_write()
@@ -141,12 +154,15 @@ def arcgis_pro_project_summary(aprx_path: str, max_broken_list: int=50) -> str:
     payload: dict[str, Any] = {'aprx_path': path, 'map_count': len(maps), 'layout_count': len(layouts), 'report_count': len(reports), 'maps': maps, 'layouts': layouts, 'reports': reports, 'broken_data_source_total': broken_total, 'broken_data_sources_sample': broken_items}
     if broken_total < 0:
         payload['broken_data_sources_error'] = broken_error
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+    return _srv._json_dumps(payload)
 @tool(name='arcgis_pro_list_layers')
-def arcgis_pro_list_layers(aprx_path: str, map_name: str) -> str:
+def arcgis_pro_list_layers(aprx_path: str, map_name: str, max_items: int=200) -> str:
+    cap = _clamp_list_items(max_items)
     _, project, path, target = open_map(aprx_path, map_name)
+    all_layers = list(target.listLayers())
+    total_count = len(all_layers)
     layers_out: list[dict[str, Any]] = []
-    for lyr in target.listLayers():
+    for lyr in all_layers[:cap]:
         entry: dict[str, Any] = {'name': lyr.name, 'long_name': getattr(lyr, 'longName', None), 'uri': _srv._object_uri(lyr), 'is_group_layer': lyr.isGroupLayer, 'visible': lyr.visible}
         try:
             entry['is_feature_layer'] = lyr.isFeatureLayer
@@ -162,14 +178,17 @@ def arcgis_pro_list_layers(aprx_path: str, map_name: str) -> str:
             except Exception as ex:
                 entry['data_source_error'] = _srv._safe_error(ex, 500)
         layers_out.append(entry)
-    return json.dumps({'aprx_path': path, 'map_name': map_name, 'layers': layers_out}, ensure_ascii=False, indent=2)
+    return _srv._json_dumps({'aprx_path': path, 'map_name': map_name, 'layers': layers_out, 'total_count': total_count, 'truncated': total_count > len(layers_out)})
 @tool(name='arcgis_pro_list_tables')
-def arcgis_pro_list_tables(aprx_path: str, map_name: str) -> str:
+def arcgis_pro_list_tables(aprx_path: str, map_name: str, max_items: int=200) -> str:
+    cap = _clamp_list_items(max_items)
     _, project, path, target = open_map(aprx_path, map_name)
     if not hasattr(target, 'listTables'):
-        return json.dumps({'aprx_path': path, 'map_name': map_name, 'tables': [], 'note': '当前 Map 对象无 listTables。'}, ensure_ascii=False, indent=2)
+        return _srv._json_dumps({'aprx_path': path, 'map_name': map_name, 'tables': [], 'total_count': 0, 'truncated': False, 'note': '当前 Map 对象无 listTables。'})
+    all_tables = list(target.listTables())
+    total_count = len(all_tables)
     tables_out: list[dict[str, Any]] = []
-    for tbl in target.listTables():
+    for tbl in all_tables[:cap]:
         row: dict[str, Any] = {'name': tbl.name}
         try:
             row['visible'] = tbl.isVisible
@@ -180,25 +199,28 @@ def arcgis_pro_list_tables(aprx_path: str, map_name: str) -> str:
         except Exception as ex:
             row['data_source_error'] = _srv._safe_error(ex, 500)
         tables_out.append(row)
-    return json.dumps({'aprx_path': path, 'map_name': map_name, 'tables': tables_out}, ensure_ascii=False, indent=2)
+    return _srv._json_dumps({'aprx_path': path, 'map_name': map_name, 'tables': tables_out, 'total_count': total_count, 'truncated': total_count > len(tables_out)})
 @tool(name='arcgis_pro_map_spatial_reference')
 def arcgis_pro_map_spatial_reference(aprx_path: str, map_name: str) -> str:
     _, project, path, target = open_map(aprx_path, map_name)
     sr = target.spatialReference
-    return json.dumps({'aprx_path': path, 'map_name': map_name, 'spatial_reference': _srv._spatial_ref_dict(sr)}, ensure_ascii=False, indent=2)
+    return _srv._json_dumps({'aprx_path': path, 'map_name': map_name, 'spatial_reference': _srv._spatial_ref_dict(sr)})
 @tool(name='arcgis_pro_map_camera')
 def arcgis_pro_map_camera(aprx_path: str, map_name: str) -> str:
     _, project, path, target = open_map(aprx_path, map_name)
     cam = getattr(target, 'defaultCamera', None)
     if cam is None:
-        return json.dumps({'aprx_path': path, 'map_name': map_name, 'camera': None}, ensure_ascii=False, indent=2)
+        return _srv._json_dumps({'aprx_path': path, 'map_name': map_name, 'camera': None})
     out = _srv._camera_dict(cam)
-    return json.dumps({'aprx_path': path, 'map_name': map_name, 'camera': out}, ensure_ascii=False, indent=2)
+    return _srv._json_dumps({'aprx_path': path, 'map_name': map_name, 'camera': out})
 @tool(name='arcgis_pro_list_bookmarks')
-def arcgis_pro_list_bookmarks(aprx_path: str, map_name: str) -> str:
+def arcgis_pro_list_bookmarks(aprx_path: str, map_name: str, max_items: int=200) -> str:
+    cap = _clamp_list_items(max_items)
     _, project, path, target = open_map(aprx_path, map_name)
+    all_bookmarks = list(target.listBookmarks())
+    total_count = len(all_bookmarks)
     bookmarks: list[dict[str, Any]] = []
-    for bkmk in target.listBookmarks():
+    for bkmk in all_bookmarks[:cap]:
         row: dict[str, Any] = {'name': bkmk.name}
         try:
             row['description'] = getattr(bkmk, 'description', None)
@@ -221,7 +243,7 @@ def arcgis_pro_list_bookmarks(aprx_path: str, map_name: str) -> str:
         except Exception:
             pass
         bookmarks.append(row)
-    return json.dumps({'aprx_path': path, 'map_name': map_name, 'bookmarks': bookmarks}, ensure_ascii=False, indent=2)
+    return _srv._json_dumps({'aprx_path': path, 'map_name': map_name, 'bookmarks': bookmarks, 'total_count': total_count, 'truncated': total_count > len(bookmarks)})
 @tool(name='arcgis_pro_layer_properties')
 def arcgis_pro_layer_properties(aprx_path: str, map_name: str, layer_name: str) -> str:
     _, project, path, target, lyr = open_layer(aprx_path, map_name, layer_name)
@@ -261,7 +283,7 @@ def arcgis_pro_layer_properties(aprx_path: str, map_name: str, layer_name: str) 
         props['is_selectable'] = lyr.isSelectable
     except Exception:
         pass
-    return json.dumps(props, ensure_ascii=False, indent=2)
+    return _srv._json_dumps(props)
 @tool(name='arcgis_pro_save_project')
 def arcgis_pro_save_project(aprx_path: str) -> str:
     _srv.require_allow_write()
@@ -833,7 +855,7 @@ def arcgis_pro_list_broken_sources(aprx_path: str) -> str:
                 item['data_source_error'] = _srv._safe_error(ex, 300)
             broken.append(item)
     except Exception as ex:
-        return _srv._json_dumps({'aprx_path': path, 'error': _srv._safe_error(ex, 500)})
+        raise RuntimeError(f'列出损坏数据源失败（{path}）：{_srv._safe_error(ex, 500)}') from ex
     return _srv._json_dumps({'aprx_path': path, 'broken_count': len(broken), 'broken_sources': broken})
 @tool(name='arcgis_pro_repair_layer_source')
 def arcgis_pro_repair_layer_source(aprx_path: str, map_name: str, layer_name: str, new_workspace_path: str, new_dataset_name: str='', workspace_type: str='FILEGDB_WORKSPACE') -> str:
