@@ -9,6 +9,7 @@ import tempfile
 import threading
 import unittest
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -372,6 +373,167 @@ class ProjectCacheLruTests(unittest.TestCase):
 
             self.assertEqual(errors, [])
             self.assertLessEqual(len(srv._PROJECT_CACHE), 4)
+
+
+class LazyImportAndProfileScopingTests(unittest.TestCase):
+    def test_concurrent_lazy_lookups_attach_a_domain_once(self) -> None:
+        from arcgis_pro_mcp import tools
+
+        srv, prev = _fresh_import_server("window")
+        first_load = threading.Event()
+        duplicate_load = threading.Event()
+        allow_load = threading.Event()
+        second_lookup = threading.Event()
+        load_domain = tools.load_domain_module
+
+        def delayed_load(*args):
+            if first_load.is_set():
+                duplicate_load.set()
+            else:
+                first_load.set()
+                if not allow_load.wait(timeout=5):
+                    raise TimeoutError("lazy-load test did not release the first lookup")
+            return load_domain(*args)
+
+        def get_helper(started=None):
+            if started is not None:
+                started.set()
+            return srv._sdk_edit_command
+
+        try:
+            with patch.object(tools, "load_domain_module", side_effect=delayed_load) as loader:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(get_helper)
+                    try:
+                        self.assertTrue(first_load.wait(timeout=5))
+                        second = pool.submit(get_helper, second_lookup)
+                        self.assertTrue(second_lookup.wait(timeout=5))
+                        duplicate_load.wait(timeout=0.1)
+                    finally:
+                        allow_load.set()
+                    self.assertIs(first.result(timeout=5), second.result(timeout=5))
+                loader.assert_called_once()
+        finally:
+            _restore_server(prev)
+
+    def test_lazy_server_exports_and_core_profile_domains_stay_in_sync(self) -> None:
+        from arcgis_pro_mcp.tools import (
+            CORE_PROFILE_DOMAINS,
+            DOMAIN_MODULES,
+            LAZY_SERVER_EXPORTS,
+            collect_module_tools,
+        )
+
+        discovered_exports = {}
+        discovered_core_domains = set()
+        for domain, module_name in DOMAIN_MODULES:
+            module = importlib.import_module(f"arcgis_pro_mcp.tools.{module_name}")
+            for name in getattr(module, "SERVER_EXPORTS", ()):
+                discovered_exports[name] = (domain, module_name)
+            if any(spec.name in CORE_PROFILE_TOOLS for spec in collect_module_tools(module, domain)):
+                discovered_core_domains.add(domain)
+
+        self.assertEqual(LAZY_SERVER_EXPORTS, discovered_exports)
+        self.assertEqual(CORE_PROFILE_DOMAINS, discovered_core_domains)
+
+    def test_subprocess_cold_import_loads_only_tool_protocol_and_profile_domains(self) -> None:
+        import subprocess
+
+        probe = (
+            "import json, sys\n"
+            "import arcgis_pro_mcp.server as srv\n"
+            "from arcgis_pro_mcp.tools._registry import DOMAIN_MODULES\n"
+            "loaded_lazy_backends = sorted(\n"
+            "    m for m in srv._LAZY_BACKEND_MODULES if f'arcgis_pro_mcp.{m}' in sys.modules\n"
+            ")\n"
+            "loaded_tools = sorted(\n"
+            "    mod for _, mod in DOMAIN_MODULES if f'arcgis_pro_mcp.tools.{mod}' in sys.modules\n"
+            ")\n"
+            "print(json.dumps({\n"
+            "    'tool_protocol_loaded': 'arcgis_pro_mcp.tool_protocol' in sys.modules,\n"
+            "    'loaded_lazy_backends': loaded_lazy_backends,\n"
+            "    'loaded_tools': loaded_tools,\n"
+            "    'mcp_tool_count': len(srv.mcp._tool_manager._tools),\n"
+            "}))\n"
+        )
+        expected_tool_counts = {
+            "full": (10, 460),
+            "core": (6, len(CORE_PROFILE_TOOLS)),
+            "window": (1, 33),
+            "data": (1, 28),
+        }
+        for profile, (expected_mod_count, expected_mcp_count) in expected_tool_counts.items():
+            with self.subTest(profile=profile):
+                env = dict(os.environ)
+                env[TOOL_PROFILE_ENV] = profile
+                out = subprocess.check_output(
+                    [sys.executable, "-c", probe],
+                    env=env,
+                    text=True,
+                ).strip()
+                data = json.loads(out)
+                self.assertTrue(data["tool_protocol_loaded"])
+                self.assertEqual(data["loaded_lazy_backends"], [])
+                self.assertEqual(len(data["loaded_tools"]), expected_mod_count)
+                self.assertEqual(data["mcp_tool_count"], expected_mcp_count)
+
+    def test_lazy_backend_module_access_and_patch_object_restoration(self) -> None:
+        srv, prev = _fresh_import_server("core")
+        try:
+            self.assertNotIn("cartography", vars(srv))
+            mod = srv.cartography
+            self.assertEqual(mod.__name__, "arcgis_pro_mcp.cartography")
+            self.assertIn("cartography", vars(srv))
+
+            self.assertNotIn("gp_generic", vars(srv))
+            sentinel = SimpleNamespace(marker="patched")
+            with patch.object(srv, "gp_generic", sentinel):
+                self.assertIs(srv.gp_generic, sentinel)
+            # After patch exit, accessing srv.gp_generic cleanly resolves the real module
+            self.assertEqual(srv.gp_generic.__name__, "arcgis_pro_mcp.gp_generic")
+        finally:
+            _restore_server(prev)
+
+    def test_cross_domain_server_export_and_unloaded_callable_lazy_resolution(self) -> None:
+        srv, prev = _fresh_import_server("cartography")
+        try:
+            initial_mcp_count = len(srv.mcp._tool_manager._tools)
+            self.assertIn("project", srv._UNLOADED_TOOL_DOMAINS)
+            self.assertNotIn("_project_data_source", vars(srv))
+
+            helper = srv._project_data_source
+            self.assertTrue(callable(helper))
+            self.assertNotIn("project", srv._UNLOADED_TOOL_DOMAINS)
+            # Unrelated domains remain unloaded and MCP registration count is unchanged
+            self.assertIn("enterprise", srv._UNLOADED_TOOL_DOMAINS)
+            self.assertEqual(len(srv.mcp._tool_manager._tools), initial_mcp_count)
+
+            # Direct Python access to an unloaded arcgis_pro_* callable loads it without MCP registration
+            sdk_fn = srv.arcgis_pro_sdk_bridge_status
+            self.assertTrue(callable(sdk_fn))
+            self.assertNotIn("enterprise", srv._UNLOADED_TOOL_DOMAINS)
+            self.assertEqual(srv._TOOL_DOMAINS.get("arcgis_pro_sdk_bridge_status"), "enterprise")
+            self.assertEqual(len(srv.mcp._tool_manager._tools), initial_mcp_count)
+
+            # patch.object on a lazily loaded callable restores cleanly after exit
+            with patch.object(srv, "arcgis_pro_sdk_bridge_status", return_value='{"patched": true}') as mocked:
+                self.assertEqual(srv.arcgis_pro_sdk_bridge_status(), '{"patched": true}')
+                mocked.assert_called_once()
+            self.assertIs(srv.arcgis_pro_sdk_bridge_status, sdk_fn)
+        finally:
+            _restore_server(prev)
+
+    def test_unknown_attribute_raises_without_importing_unrelated_modules(self) -> None:
+        srv, prev = _fresh_import_server("window")
+        try:
+            unloaded_before = dict(srv._UNLOADED_TOOL_DOMAINS)
+            self.assertEqual(len(unloaded_before), 9)
+            with self.assertRaises(AttributeError):
+                _ = srv.definitely_nonexistent_attribute_xyz
+            self.assertEqual(srv._UNLOADED_TOOL_DOMAINS, unloaded_before)
+            self.assertNotIn("gp_generic", vars(srv))
+        finally:
+            _restore_server(prev)
 
 
 if __name__ == "__main__":
