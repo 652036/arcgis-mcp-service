@@ -424,17 +424,22 @@ class LazyImportAndProfileScopingTests(unittest.TestCase):
             collect_module_tools,
         )
 
-        discovered_exports = {}
-        discovered_core_domains = set()
-        for domain, module_name in DOMAIN_MODULES:
-            module = importlib.import_module(f"arcgis_pro_mcp.tools.{module_name}")
-            for name in getattr(module, "SERVER_EXPORTS", ()):
-                discovered_exports[name] = (domain, module_name)
-            if any(spec.name in CORE_PROFILE_TOOLS for spec in collect_module_tools(module, domain)):
-                discovered_core_domains.add(domain)
+        _, prev = _fresh_import_server("window")
+        try:
+            discovered_exports = {}
+            discovered_core_domains = set()
+            for domain, module_name in DOMAIN_MODULES:
+                module = importlib.import_module(f"arcgis_pro_mcp.tools.{module_name}")
+                for name in getattr(module, "SERVER_EXPORTS", ()):
+                    discovered_exports[name] = (domain, module_name)
+                if any(spec.name in CORE_PROFILE_TOOLS for spec in collect_module_tools(module, domain)):
+                    discovered_core_domains.add(domain)
 
-        self.assertEqual(LAZY_SERVER_EXPORTS, discovered_exports)
-        self.assertEqual(CORE_PROFILE_DOMAINS, discovered_core_domains)
+            self.assertEqual(LAZY_SERVER_EXPORTS, discovered_exports)
+            self.assertEqual(CORE_PROFILE_DOMAINS, discovered_core_domains)
+        finally:
+            _restore_server(prev)
+
 
     def test_subprocess_cold_import_loads_only_tool_protocol_and_profile_domains(self) -> None:
         import subprocess
@@ -524,16 +529,60 @@ class LazyImportAndProfileScopingTests(unittest.TestCase):
             _restore_server(prev)
 
     def test_unknown_attribute_raises_without_importing_unrelated_modules(self) -> None:
+        from arcgis_pro_mcp.tools import DOMAIN_MODULES
+
         srv, prev = _fresh_import_server("window")
         try:
             unloaded_before = dict(srv._UNLOADED_TOOL_DOMAINS)
+            domains_before = {
+                module for _, module in DOMAIN_MODULES if f"arcgis_pro_mcp.tools.{module}" in sys.modules
+            }
             self.assertEqual(len(unloaded_before), 9)
-            with self.assertRaises(AttributeError):
-                _ = srv.definitely_nonexistent_attribute_xyz
+            for name in ("definitely_nonexistent_attribute_xyz", "arcgis_pro_definitely_nonexistent_tool_xyz"):
+                with self.subTest(name=name), self.assertRaises(AttributeError):
+                    getattr(srv, name)
             self.assertEqual(srv._UNLOADED_TOOL_DOMAINS, unloaded_before)
+            self.assertEqual(
+                {module for _, module in DOMAIN_MODULES if f"arcgis_pro_mcp.tools.{module}" in sys.modules},
+                domains_before,
+            )
             self.assertNotIn("gp_generic", vars(srv))
         finally:
             _restore_server(prev)
+
+    def test_known_tool_loads_only_its_domain_preserving_mcp_tools(self) -> None:
+        srv, prev = _fresh_import_server("window")
+        try:
+            before = dict(srv._UNLOADED_TOOL_DOMAINS)
+            registered_before = frozenset(srv.mcp._tool_manager._tools)
+            sdk_status = srv.arcgis_pro_sdk_bridge_status
+            self.assertTrue(callable(sdk_status))
+            before.pop("enterprise")
+            self.assertEqual(srv._UNLOADED_TOOL_DOMAINS, before)
+            self.assertEqual(frozenset(srv.mcp._tool_manager._tools), registered_before)
+            with patch.object(srv, "arcgis_pro_sdk_bridge_status", return_value="patched"):
+                self.assertEqual(srv.arcgis_pro_sdk_bridge_status(), "patched")
+            self.assertIs(srv.arcgis_pro_sdk_bridge_status, sdk_status)
+        finally:
+            _restore_server(prev)
+
+    def test_lazy_tool_index_matches_every_decorated_python_export(self) -> None:
+        from arcgis_pro_mcp.tools import DOMAIN_MODULES, collect_module_tools
+        from arcgis_pro_mcp.tools._lazy_index import TOOL_DOMAIN_BY_NAME
+
+        _, prev = _fresh_import_server("window")
+        try:
+            actual: dict[str, tuple[str, str]] = {}
+            for domain, module in DOMAIN_MODULES:
+                imported = importlib.import_module(f"arcgis_pro_mcp.tools.{module}")
+                for spec in collect_module_tools(imported, domain):
+                    name = spec.fn.__name__
+                    self.assertNotIn(name, actual)
+                    actual[name] = domain, module
+            self.assertEqual(TOOL_DOMAIN_BY_NAME, actual)
+        finally:
+            _restore_server(prev)
+
 
 
 if __name__ == "__main__":
