@@ -33,6 +33,8 @@ internal static class Program
             ("Perf_QueuedTaskHopCountsForReadsMutationsAndEdits", TestQueuedTaskHopCountsAsync),
             ("Regression_LeaseValidationErrorCodesAndProjectChanged", TestLeaseValidationErrorCodesAndProjectChangedAsync),
             ("Regression_EditCommandLeaseInvalidationMidOperation", TestEditCommandLeaseInvalidationMidOperationAsync),
+            ("Parity_OidSelectionDigestBufferedAndPreSorted", TestOidSelectionDigestParityAsync),
+            ("Parity_OrdinalFieldIndexExactMissingCaseAndDuplicate", TestOrdinalFieldIndexParityAsync),
         };
 
         var passed = 0;
@@ -666,6 +668,142 @@ internal static class Program
         // EditGeneration incremented once by ProjectClosedEvent, NOT a second time by MarkEditContextChanged.
         AssertEqual(genBefore + 1, harness.Events.EditGeneration,
             "Mid-command invalidation should reject before MarkEditContextChanged.");
+    }
+
+    private static Task TestOidSelectionDigestParityAsync()
+    {
+        static string ReferenceLayerDigest(string layerUri, IEnumerable<long> objectIds)
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            hash.AppendData(Encoding.UTF8.GetBytes(layerUri));
+            hash.AppendData(new byte[] { 0 });
+            foreach (var oid in objectIds.OrderBy(value => value))
+            {
+                hash.AppendData(Encoding.UTF8.GetBytes(oid.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                hash.AppendData(new byte[] { (byte)'\n' });
+            }
+
+            return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        }
+
+        static string ReferenceAggregateDigest(IEnumerable<LayerSelectionSnapshot> layers)
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            foreach (var layer in layers.OrderBy(item => item.LayerUri, StringComparer.Ordinal))
+            {
+                hash.AppendData(Encoding.UTF8.GetBytes(layer.LayerUri));
+                hash.AppendData(new byte[] { 0 });
+                hash.AppendData(Encoding.UTF8.GetBytes(layer.OidDigest));
+                hash.AppendData(new byte[] { (byte)'\n' });
+            }
+
+            return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        }
+
+        var longUri = "CIMPATH=map/" + new string('a', 5000) + "_图层.xml";
+        var cases = new (string Name, string Uri, long[] Oids)[]
+        {
+            ("empty", "CIMPATH=map/empty.xml", Array.Empty<long>()),
+            ("single", "CIMPATH=map/single.xml", new[] { 42L }),
+            ("negative_and_extremes", "CIMPATH=map/extremes.xml", new[] { long.MaxValue, -1L, 0L, long.MinValue, 1234567890123L }),
+            ("unsorted_medium", "CIMPATH=map/unsorted.xml", new[] { 99L, 3L, 42L, 1L, 500L, 17L }),
+            ("long_uri_over_4096_bytes", longUri, new[] { 10L, 2L, 30L }),
+            ("empty_uri", string.Empty, new[] { 1L, 2L }),
+        };
+
+        foreach (var (name, uri, oids) in cases)
+        {
+            var expected = ReferenceLayerDigest(uri, oids);
+            var snapshotBefore = (long[])oids.Clone();
+            var actualUnsorted = OidSelectionDigest.ComputeLayer(uri, oids);
+            AssertEqual(expected, actualUnsorted, $"ComputeLayer mismatch for {name}");
+            // Verify ComputeLayer did not mutate caller's array
+            for (var i = 0; i < oids.Length; i++)
+            {
+                AssertEqual(snapshotBefore[i], oids[i], $"ComputeLayer mutated caller array for {name} at index {i}");
+            }
+
+            var sorted = (long[])oids.Clone();
+            Array.Sort(sorted);
+            var actualPreSorted = OidSelectionDigest.ComputeLayerPreSorted(uri, sorted);
+            AssertEqual(expected, actualPreSorted, $"ComputeLayerPreSorted mismatch for {name}");
+        }
+
+        // 100,000-OID parity check
+        var largeOids = new long[100_000];
+        for (var i = 0; i < largeOids.Length; i++)
+        {
+            largeOids[i] = 100_000 - i;
+        }
+
+        var expectedLarge = ReferenceLayerDigest("CIMPATH=map/large.xml", largeOids);
+        AssertEqual(expectedLarge, OidSelectionDigest.ComputeLayer("CIMPATH=map/large.xml", largeOids),
+            "ComputeLayer mismatch for 100k OIDs");
+        Array.Sort(largeOids);
+        AssertEqual(expectedLarge, OidSelectionDigest.ComputeLayerPreSorted("CIMPATH=map/large.xml", largeOids),
+            "ComputeLayerPreSorted mismatch for 100k OIDs");
+
+        // Multi-layer aggregate parity (including unsorted input and >4096-byte URI)
+        var snapshots = new List<LayerSelectionSnapshot>
+        {
+            new("CIMPATH=map/z_layer.xml", "Z", 2, OidSelectionDigest.ComputeLayer("CIMPATH=map/z_layer.xml", new[] { 1L, 2L })),
+            new(longUri, "Long", 3, OidSelectionDigest.ComputeLayer(longUri, new[] { 10L, 2L, 30L })),
+            new("CIMPATH=map/a_layer.xml", "A", 1, OidSelectionDigest.ComputeLayer("CIMPATH=map/a_layer.xml", new[] { 7L })),
+        };
+        var expectedAgg = ReferenceAggregateDigest(snapshots);
+        AssertEqual(expectedAgg, OidSelectionDigest.ComputeAggregate(snapshots), "ComputeAggregate mismatch");
+        var sortedSnapshots = snapshots.OrderBy(item => item.LayerUri, StringComparer.Ordinal).ToList();
+        AssertEqual(expectedAgg, OidSelectionDigest.ComputeAggregatePreSorted(sortedSnapshots),
+            "ComputeAggregatePreSorted mismatch");
+        AssertEqual(ReferenceAggregateDigest(Array.Empty<LayerSelectionSnapshot>()),
+            OidSelectionDigest.ComputeAggregatePreSorted(Array.Empty<LayerSelectionSnapshot>()),
+            "ComputeAggregatePreSorted empty mismatch");
+
+        return Task.CompletedTask;
+    }
+
+    private sealed record FakeSchemaField(string? FieldName, string Tag);
+
+    private static Task TestOrdinalFieldIndexParityAsync()
+    {
+        var fields = new[]
+        {
+            new FakeSchemaField("NAME", "upper"),
+            new FakeSchemaField("name", "lower"),
+            new FakeSchemaField("DUP", "first"),
+            new FakeSchemaField("DUP", "second"),
+            new FakeSchemaField(null, "null_name"),
+            new FakeSchemaField("STATUS", "status"),
+        };
+
+        var index = OrdinalFieldIndex.Build(fields, static f => f.FieldName);
+
+        // Exact ordinal matches
+        AssertEqual("upper", OrdinalFieldIndex.ResolveRequired(index, "NAME").Tag, "Exact ordinal match NAME");
+        AssertEqual("lower", OrdinalFieldIndex.ResolveRequired(index, "name").Tag, "Exact ordinal match name");
+        AssertEqual("status", OrdinalFieldIndex.ResolveRequired(index, "STATUS").Tag, "Exact ordinal match STATUS");
+
+        // Missing key, case mismatch, and duplicate FieldName ambiguity all throw 400 field_not_found
+        foreach (var badKey in new[] { "MISSING", "Name", "status", "DUP" })
+        {
+            ApiException? caught = null;
+            try
+            {
+                OrdinalFieldIndex.ResolveRequired(index, badKey);
+            }
+            catch (ApiException ex)
+            {
+                caught = ex;
+            }
+
+            AssertTrue(caught is not null, $"Expected ApiException for key {badKey}");
+            AssertEqual(400, caught!.StatusCode, $"Expected HTTP 400 for key {badKey}");
+            AssertEqual("field_not_found", caught.Code, $"Expected field_not_found for key {badKey}");
+            AssertEqual("Every attribute key must exactly match one field.", caught.Message,
+                $"Expected exact error message for key {badKey}");
+        }
+
+        return Task.CompletedTask;
     }
 
     private static bool? TryGetBool(JsonElement root, string section, string property)

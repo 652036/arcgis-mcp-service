@@ -228,7 +228,7 @@ internal sealed class FeatureEditService
             throw new ApiException(409, "selection_count_changed", "The selected feature count changed.");
         }
 
-        var digest = OidSelectionDigest.ComputeLayer(layer.URI, ids);
+        var digest = OidSelectionDigest.ComputeLayerPreSorted(layer.URI, ids);
         if (!SecurityTokens.FixedTimeEquals(digest, request.ExpectedOidDigest.ToLowerInvariant()))
         {
             throw new ApiException(409, "selection_digest_changed", "The selected feature OID digest changed.");
@@ -253,8 +253,8 @@ internal sealed class FeatureEditService
 
         var inspector = new Inspector();
         inspector.LoadSchema(layer);
-        var schema = inspector.ToArray();
-        var result = new Dictionary<string, object>(StringComparer.Ordinal);
+        var schemaByName = OrdinalFieldIndex.Build(inspector, static attribute => attribute.FieldName);
+        var result = new Dictionary<string, object>(requested.Count, StringComparer.Ordinal);
         foreach (var pair in requested)
         {
             if (pair.Key.Length is 0 or > 128)
@@ -262,17 +262,7 @@ internal sealed class FeatureEditService
                 throw new ApiException(400, "invalid_field_name", "Attribute field names must be bounded.");
             }
 
-            var matches = schema.Where(attribute => string.Equals(
-                    attribute.FieldName,
-                    pair.Key,
-                    StringComparison.Ordinal))
-                .ToArray();
-            if (matches.Length != 1)
-            {
-                throw new ApiException(400, "field_not_found", "Every attribute key must exactly match one field.");
-            }
-
-            var attribute = matches[0];
+            var attribute = OrdinalFieldIndex.ResolveRequired(schemaByName, pair.Key);
             if (!attribute.IsEditable || attribute.IsSystemField || attribute.IsGeometryField)
             {
                 throw new ApiException(403, "field_not_editable", "System, geometry, and non-editable fields are forbidden.");

@@ -94,11 +94,31 @@ def __getattr__(name: str) -> Any:
         mod = importlib.import_module(f"arcgis_pro_mcp.{name}")
         globals()[name] = mod
         return mod
+    from arcgis_pro_mcp.tools import DOMAIN_MODULES, LAZY_SERVER_EXPORTS, load_domain_module
+
+    srv = sys.modules[__name__]
+    if name in LAZY_SERVER_EXPORTS:
+        domain_key, module_name = LAZY_SERVER_EXPORTS[name]
+        load_domain_module(srv, domain_key, module_name)
+        if name in globals():
+            return globals()[name]
+    if name.startswith("arcgis_pro_"):
+        for domain_key, module_name in list(_UNLOADED_TOOL_DOMAINS.items()):
+            load_domain_module(srv, domain_key, module_name)
+            if name in globals():
+                return globals()[name]
+        for domain_key, module_name in DOMAIN_MODULES:
+            if f"arcgis_pro_mcp.tools.{module_name}" in sys.modules:
+                load_domain_module(srv, domain_key, module_name)
+                if name in globals():
+                    return globals()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | _LAZY_BACKEND_MODULES)
+    from arcgis_pro_mcp.tools._registry import LAZY_SERVER_EXPORTS
+
+    return sorted(set(globals()) | _LAZY_BACKEND_MODULES | set(LAZY_SERVER_EXPORTS))
 
 _DB_INSTANCE_ALLOWLIST_ENV = "ARCGIS_PRO_MCP_DB_INSTANCE_ALLOWLIST"
 _DB_USERNAME_ENV = "ARCGIS_PRO_MCP_DB_USERNAME"
@@ -638,6 +658,7 @@ def _describe_summary(arcpy: Any, dataset_path: str) -> dict[str, Any]:
 _ACTIVE_TOOL_PROFILE: str = "full"
 _AVAILABLE_TOOL_PROFILES: list[str] = []
 _TOOL_DOMAINS: dict[str, str] = {}
+_UNLOADED_TOOL_DOMAINS: dict[str, str] = {}
 
 def _register_server_tools(profile: str | None = None) -> dict[str, Any]:
     from arcgis_pro_mcp.tools import register_tools
