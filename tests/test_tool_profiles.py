@@ -4,6 +4,7 @@ import asyncio
 import importlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -18,9 +19,14 @@ from mcp.server.fastmcp.tools import Tool
 from arcgis_pro_mcp import pro_attach, tool_protocol
 from arcgis_pro_mcp.tools import (
     AVAILABLE_TOOL_PROFILES,
+    CORE_PROFILE_DOMAINS,
     CORE_PROFILE_TOOLS,
+    DOMAIN_KEYS,
+    DOMAIN_MODULES,
     TOOL_PROFILE_ENV,
+    collect_module_tools,
     parse_tool_profile,
+    required_domains_for_profile,
 )
 
 
@@ -193,6 +199,231 @@ class ToolProfileTests(unittest.TestCase):
                 self.assertEqual(call_count, 0)
             finally:
                 _restore_server(prev)
+
+    def test_required_domains_for_profile_matches_profile_scopes(self) -> None:
+        self.assertEqual(
+            CORE_PROFILE_DOMAINS,
+            frozenset({"window", "project", "data", "gp", "raster", "cartography"}),
+        )
+        self.assertEqual(required_domains_for_profile(parse_tool_profile("full")), DOMAIN_KEYS)
+        self.assertEqual(
+            required_domains_for_profile(parse_tool_profile("core")),
+            CORE_PROFILE_DOMAINS,
+        )
+        self.assertEqual(
+            required_domains_for_profile(parse_tool_profile("window")),
+            frozenset({"window"}),
+        )
+        self.assertEqual(
+            required_domains_for_profile(parse_tool_profile("data")),
+            frozenset({"data"}),
+        )
+        self.assertEqual(
+            required_domains_for_profile(parse_tool_profile("core,editing,raster")),
+            CORE_PROFILE_DOMAINS | {"editing", "raster"},
+        )
+
+    def test_cold_subprocess_import_module_counts_across_profiles(self) -> None:
+        script = (
+            "import json, sys\n"
+            "import arcgis_pro_mcp.server as srv\n"
+            "from arcgis_pro_mcp.tools._registry import DOMAIN_MODULES\n"
+            "lazy_loaded = sorted(m for m in srv._LAZY_BACKEND_MODULES if f'arcgis_pro_mcp.{m}' in sys.modules)\n"
+            "tool_mods = sorted(mn for _, mn in DOMAIN_MODULES if f'arcgis_pro_mcp.tools.{mn}' in sys.modules)\n"
+            "print(json.dumps({\n"
+            "  'lazy_loaded': lazy_loaded,\n"
+            "  'tool_protocol_loaded': 'arcgis_pro_mcp.tool_protocol' in sys.modules,\n"
+            "  'tool_mods': tool_mods,\n"
+            "  'registered_count': len(srv.mcp._tool_manager._tools),\n"
+            "}))\n"
+        )
+        cases = [
+            ("full", 10, 460),
+            ("core", 6, len(CORE_PROFILE_TOOLS)),
+            ("window", 1, 33),
+            ("data", 1, 28),
+        ]
+        for profile, expected_tool_mods, expected_reg in cases:
+            with self.subTest(profile=profile):
+                env = os.environ.copy()
+                env[TOOL_PROFILE_ENV] = profile
+                proc = subprocess.run(
+                    [sys.executable, "-c", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                data = json.loads(proc.stdout.strip())
+                self.assertEqual(data["lazy_loaded"], [])
+                self.assertTrue(data["tool_protocol_loaded"])
+                self.assertEqual(len(data["tool_mods"]), expected_tool_mods)
+                self.assertEqual(data["registered_count"], expected_reg)
+
+    def test_lazy_backend_resolution_and_patch_object_compatibility(self) -> None:
+        script = (
+            "import json, sys\n"
+            "from unittest.mock import patch\n"
+            "from arcgis_pro_mcp import server\n"
+            "before_carto = 'arcgis_pro_mcp.cartography' in sys.modules\n"
+            "before_gp = 'arcgis_pro_mcp.gp_generic' in sys.modules\n"
+            "before_srefs = 'arcgis_pro_mcp.session_refs' in sys.modules\n"
+            "try:\n"
+            "    getattr(server, 'definitely_missing_backend_attr')\n"
+            "    missing_raised = False\n"
+            "except AttributeError:\n"
+            "    missing_raised = True\n"
+            "after_missing_loaded = [m for m in server._LAZY_BACKEND_MODULES if f'arcgis_pro_mcp.{m}' in sys.modules]\n"
+            "carto_mod = server.cartography\n"
+            "sentinel = object()\n"
+            "with patch.object(server, 'gp_generic', sentinel):\n"
+            "    patched_is_sentinel = server.gp_generic is sentinel\n"
+            "restored_mod = server.gp_generic\n"
+            "with patch('arcgis_pro_mcp.server.gp_generic.generic_gp_enabled', return_value=False):\n"
+            "    patched_fn_val = server.gp_generic.generic_gp_enabled()\n"
+            "print(json.dumps({\n"
+            "  'before_carto': before_carto,\n"
+            "  'before_gp': before_gp,\n"
+            "  'before_srefs': before_srefs,\n"
+            "  'missing_raised': missing_raised,\n"
+            "  'after_missing_loaded': after_missing_loaded,\n"
+            "  'carto_ok': carto_mod.__name__ == 'arcgis_pro_mcp.cartography',\n"
+            "  'patched_is_sentinel': patched_is_sentinel,\n"
+            "  'restored_ok': restored_mod.__name__ == 'arcgis_pro_mcp.gp_generic',\n"
+            "  'patched_fn_val': patched_fn_val,\n"
+            "}))\n"
+        )
+        env = os.environ.copy()
+        env[TOOL_PROFILE_ENV] = "core"
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        data = json.loads(proc.stdout.strip())
+        self.assertFalse(data["before_carto"])
+        self.assertFalse(data["before_gp"])
+        self.assertFalse(data["before_srefs"])
+        self.assertTrue(data["missing_raised"])
+        self.assertEqual(data["after_missing_loaded"], [])
+        self.assertTrue(data["carto_ok"])
+        self.assertTrue(data["patched_is_sentinel"])
+        self.assertTrue(data["restored_ok"])
+        self.assertFalse(data["patched_fn_val"])
+
+    def test_scoped_profile_lazy_tool_and_cross_domain_server_export_resolution(self) -> None:
+        core_script = (
+            "import json, sys\n"
+            "from unittest.mock import patch\n"
+            "from arcgis_pro_mcp import server\n"
+            "ent_before = 'arcgis_pro_mcp.tools.enterprise_utility_sdk' in sys.modules\n"
+            "fn = getattr(server, 'arcgis_pro_sdk_bridge_status')\n"
+            "ent_after = 'arcgis_pro_mcp.tools.enterprise_utility_sdk' in sys.modules\n"
+            "in_mcp = 'arcgis_pro_sdk_bridge_status' in server.mcp._tool_manager._tools\n"
+            "domain = server._TOOL_DOMAINS.get('arcgis_pro_sdk_bridge_status')\n"
+            "orig_ver = server.arcgis_pro_create_version\n"
+            "with patch.object(server, 'arcgis_pro_create_version', lambda *a, **kw: 'mocked'):\n"
+            "    patched_val = server.arcgis_pro_create_version()\n"
+            "restored_same = server.arcgis_pro_create_version is orig_ver\n"
+            "try:\n"
+            "    getattr(server, 'arcgis_pro_definitely_unknown_tool_xyz')\n"
+            "    unknown_tool_raised = False\n"
+            "except AttributeError:\n"
+            "    unknown_tool_raised = True\n"
+            "print(json.dumps({\n"
+            "  'ent_before': ent_before,\n"
+            "  'callable': callable(fn),\n"
+            "  'ent_after': ent_after,\n"
+            "  'in_mcp': in_mcp,\n"
+            "  'domain': domain,\n"
+            "  'patched_val': patched_val,\n"
+            "  'restored_same': restored_same,\n"
+            "  'unknown_tool_raised': unknown_tool_raised,\n"
+            "}))\n"
+        )
+        env = os.environ.copy()
+        env[TOOL_PROFILE_ENV] = "core"
+        proc = subprocess.run(
+            [sys.executable, "-c", core_script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        core_data = json.loads(proc.stdout.strip())
+        self.assertFalse(core_data["ent_before"])
+        self.assertTrue(core_data["callable"])
+        self.assertTrue(core_data["ent_after"])
+        self.assertFalse(core_data["in_mcp"])
+        self.assertEqual(core_data["domain"], "enterprise")
+        self.assertEqual(core_data["patched_val"], "mocked")
+        self.assertTrue(core_data["restored_same"])
+        self.assertTrue(core_data["unknown_tool_raised"])
+
+        carto_script = (
+            "import json, sys\n"
+            "from unittest.mock import patch\n"
+            "from arcgis_pro_mcp import server\n"
+            "from arcgis_pro_mcp.tools._registry import DOMAIN_MODULES\n"
+            "mods_before = sorted(mn for _, mn in DOMAIN_MODULES if f'arcgis_pro_mcp.tools.{mn}' in sys.modules)\n"
+            "try:\n"
+            "    getattr(server, 'not_a_real_attr_xyz')\n"
+            "    missing_raised = False\n"
+            "except AttributeError:\n"
+            "    missing_raised = True\n"
+            "mods_after_missing = sorted(mn for _, mn in DOMAIN_MODULES if f'arcgis_pro_mcp.tools.{mn}' in sys.modules)\n"
+            "helper = server._project_data_source\n"
+            "mods_after_export = sorted(mn for _, mn in DOMAIN_MODULES if f'arcgis_pro_mcp.tools.{mn}' in sys.modules)\n"
+            "proj_in_mcp = 'arcgis_pro_project_summary' in server.mcp._tool_manager._tools\n"
+            "with patch.object(server, '_project_data_source', lambda *a, **kw: 'patched'):\n"
+            "    patched_helper = server._project_data_source()\n"
+            "restored_helper = server._project_data_source is helper\n"
+            "print(json.dumps({\n"
+            "  'mods_before': mods_before,\n"
+            "  'missing_raised': missing_raised,\n"
+            "  'mods_after_missing': mods_after_missing,\n"
+            "  'helper_callable': callable(helper),\n"
+            "  'mods_after_export': mods_after_export,\n"
+            "  'proj_in_mcp': proj_in_mcp,\n"
+            "  'patched_helper': patched_helper,\n"
+            "  'restored_helper': restored_helper,\n"
+            "}))\n"
+        )
+        env[TOOL_PROFILE_ENV] = "cartography"
+        proc = subprocess.run(
+            [sys.executable, "-c", carto_script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        carto_data = json.loads(proc.stdout.strip())
+        self.assertEqual(carto_data["mods_before"], ["cartography_publishing"])
+        self.assertTrue(carto_data["missing_raised"])
+        self.assertEqual(carto_data["mods_after_missing"], ["cartography_publishing"])
+        self.assertTrue(carto_data["helper_callable"])
+        self.assertEqual(carto_data["mods_after_export"], ["cartography_publishing", "project_map"])
+        self.assertFalse(carto_data["proj_in_mcp"])
+        self.assertEqual(carto_data["patched_helper"], "patched")
+        self.assertTrue(carto_data["restored_helper"])
+
+    def test_lazy_server_exports_and_core_profile_domains_stay_in_sync(self) -> None:
+        from arcgis_pro_mcp import server
+
+        discovered_exports: dict[str, tuple[str, str]] = {}
+        discovered_core_domains: set[str] = set()
+        for domain_key, module_name in DOMAIN_MODULES:
+            module = importlib.import_module(f"arcgis_pro_mcp.tools.{module_name}")
+            for export_name in getattr(module, "SERVER_EXPORTS", ()):
+                discovered_exports[export_name] = (domain_key, module_name)
+            specs = collect_module_tools(module, domain_key)
+            if any(spec.name in CORE_PROFILE_TOOLS for spec in specs):
+                discovered_core_domains.add(domain_key)
+
+        self.assertEqual(server._LAZY_SERVER_EXPORTS, discovered_exports)
+        self.assertEqual(CORE_PROFILE_DOMAINS, frozenset(discovered_core_domains))
 
 
 class ZeroCopyRedactionHotPathTests(unittest.TestCase):
