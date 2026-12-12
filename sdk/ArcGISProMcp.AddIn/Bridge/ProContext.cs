@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Text;
 using ArcGIS.Desktop.Core;
 using ArcGIS.Desktop.Framework;
 using ArcGIS.Desktop.Framework.Threading.Tasks;
@@ -45,17 +47,28 @@ internal static class ProContext
             ? new List<LayerSelectionSnapshot>()
             : CaptureStep("selection_snapshot", () =>
             {
-                var result = new List<LayerSelectionSnapshot>();
-                foreach (var pair in map.GetSelection().ToDictionary()
-                             .Where(pair => pair.Value.Count > 0)
-                             .OrderBy(pair => pair.Key.URI, StringComparer.Ordinal))
+                var rawSelections = map.GetSelection().ToDictionary();
+                var nonEmpty = new List<KeyValuePair<MapMember, List<long>>>(rawSelections.Count);
+                foreach (var pair in rawSelections)
                 {
-                    var ids = pair.Value.OrderBy(value => value).ToArray();
+                    if (pair.Value.Count > 0)
+                    {
+                        nonEmpty.Add(pair);
+                    }
+                }
+
+                nonEmpty.Sort(static (left, right) => StringComparer.Ordinal.Compare(left.Key.URI, right.Key.URI));
+                var result = new List<LayerSelectionSnapshot>(nonEmpty.Count);
+                foreach (var pair in nonEmpty)
+                {
+                    var ids = new long[pair.Value.Count];
+                    pair.Value.CopyTo(ids, 0);
+                    Array.Sort(ids);
                     result.Add(new LayerSelectionSnapshot(
                         pair.Key.URI,
                         pair.Key.Name,
                         ids.Length,
-                        OidSelectionDigest.ComputeLayer(pair.Key.URI, ids)));
+                        OidSelectionDigest.ComputeLayerPreSorted(pair.Key.URI, ids)));
                 }
 
                 return result;
@@ -98,7 +111,7 @@ internal static class ProContext
             selectedLayers.Count,
             new SelectionSnapshot(
                 totalSelected,
-                OidSelectionDigest.ComputeAggregate(selectionLayers),
+                OidSelectionDigest.ComputeAggregatePreSorted(selectionLayers),
                 selectionLayers),
             time is null
                 ? null
@@ -136,36 +149,145 @@ internal static class ProContext
 
 internal static class OidSelectionDigest
 {
+    private const int StackBufferSize = 4096;
+    private const int MaxFormattedInt64WithNewline = 21; // "-9223372036854775808\n"
+
     internal static string ComputeLayer(string layerUri, IEnumerable<long> objectIds)
     {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        Append(hash, layerUri);
-        hash.AppendData(new byte[] { 0 });
-        foreach (var objectId in objectIds.OrderBy(value => value))
+        long[] sorted;
+        if (objectIds is ICollection<long> collection)
         {
-            Append(hash, objectId.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            hash.AppendData(new byte[] { (byte)'\n' });
+            sorted = new long[collection.Count];
+            collection.CopyTo(sorted, 0);
+        }
+        else
+        {
+            sorted = objectIds.ToArray();
         }
 
-        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        Array.Sort(sorted);
+        return ComputeLayerPreSorted(layerUri, sorted);
+    }
+
+    internal static string ComputeLayerPreSorted(string layerUri, ReadOnlySpan<long> sortedObjectIds)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> buffer = stackalloc byte[StackBufferSize];
+        var buffered = 0;
+
+        AppendUtf8String(hash, buffer, ref buffered, layerUri);
+        AppendByte(hash, buffer, ref buffered, 0);
+
+        for (var i = 0; i < sortedObjectIds.Length; i++)
+        {
+            if (buffer.Length - buffered < MaxFormattedInt64WithNewline)
+            {
+                hash.AppendData(buffer[..buffered]);
+                buffered = 0;
+            }
+
+            if (!Utf8Formatter.TryFormat(sortedObjectIds[i], buffer[buffered..], out var written))
+            {
+                throw new InvalidOperationException("Failed to format Int64 object ID into UTF-8 buffer.");
+            }
+
+            buffered += written;
+            buffer[buffered++] = (byte)'\n';
+        }
+
+        if (buffered > 0)
+        {
+            hash.AppendData(buffer[..buffered]);
+        }
+
+        return FinalizeHex(hash);
     }
 
     internal static string ComputeAggregate(IEnumerable<LayerSelectionSnapshot> layers)
     {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach (var layer in layers.OrderBy(item => item.LayerUri, StringComparer.Ordinal))
-        {
-            Append(hash, layer.LayerUri);
-            hash.AppendData(new byte[] { 0 });
-            Append(hash, layer.OidDigest);
-            hash.AppendData(new byte[] { (byte)'\n' });
-        }
-
-        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        var sorted = layers.OrderBy(item => item.LayerUri, StringComparer.Ordinal).ToArray();
+        return ComputeAggregatePreSorted(sorted);
     }
 
-    private static void Append(IncrementalHash hash, string value) =>
-        hash.AppendData(Encoding.UTF8.GetBytes(value));
+    internal static string ComputeAggregatePreSorted(IReadOnlyList<LayerSelectionSnapshot> sortedLayers)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> buffer = stackalloc byte[StackBufferSize];
+        var buffered = 0;
+
+        for (var i = 0; i < sortedLayers.Count; i++)
+        {
+            var layer = sortedLayers[i];
+            AppendUtf8String(hash, buffer, ref buffered, layer.LayerUri);
+            AppendByte(hash, buffer, ref buffered, 0);
+            AppendUtf8String(hash, buffer, ref buffered, layer.OidDigest);
+            AppendByte(hash, buffer, ref buffered, (byte)'\n');
+        }
+
+        if (buffered > 0)
+        {
+            hash.AppendData(buffer[..buffered]);
+        }
+
+        return FinalizeHex(hash);
+    }
+
+    private static void AppendByte(IncrementalHash hash, Span<byte> buffer, ref int buffered, byte value)
+    {
+        if (buffered == buffer.Length)
+        {
+            hash.AppendData(buffer);
+            buffered = 0;
+        }
+
+        buffer[buffered++] = value;
+    }
+
+    private static void AppendUtf8String(IncrementalHash hash, Span<byte> buffer, ref int buffered, string value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return;
+        }
+
+        var maxByteCount = Encoding.UTF8.GetMaxByteCount(value.Length);
+        if (maxByteCount <= buffer.Length - buffered)
+        {
+            buffered += Encoding.UTF8.GetBytes(value, buffer[buffered..]);
+            return;
+        }
+
+        if (buffered > 0)
+        {
+            hash.AppendData(buffer[..buffered]);
+            buffered = 0;
+        }
+
+        var exactByteCount = Encoding.UTF8.GetByteCount(value);
+        if (exactByteCount <= buffer.Length)
+        {
+            buffered = Encoding.UTF8.GetBytes(value, buffer);
+            return;
+        }
+
+        var rented = ArrayPool<byte>.Shared.Rent(exactByteCount);
+        try
+        {
+            var written = Encoding.UTF8.GetBytes(value, rented);
+            hash.AppendData(rented.AsSpan(0, written));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private static string FinalizeHex(IncrementalHash hash)
+    {
+        Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+        hash.GetHashAndReset(digest);
+        return Convert.ToHexString(digest).ToLowerInvariant();
+    }
 }
 
 internal static class ProjectIdentity

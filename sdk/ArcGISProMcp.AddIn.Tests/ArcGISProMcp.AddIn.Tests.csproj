@@ -20,6 +20,7 @@
     <Compile Include="../ArcGISProMcp.AddIn/Bridge/SecretRedactor.cs" Link="AddIn/Bridge/SecretRedactor.cs" />
     <Compile Include="../ArcGISProMcp.AddIn/Bridge/SecurityTokens.cs" Link="AddIn/Bridge/SecurityTokens.cs" />
     <Compile Include="../ArcGISProMcp.AddIn/Editing/EditCommandService.cs" Link="AddIn/Editing/EditCommandService.cs" />
+    <Compile Include="../ArcGISProMcp.AddIn/Editing/OrdinalFieldIndex.cs" Link="AddIn/Editing/OrdinalFieldIndex.cs" />
     <Compile Include="../ArcGISProMcp.AddIn/Events/ProEventController.cs" Link="AddIn/Events/ProEventController.cs" />
     <Compile Include="../ArcGISProMcp.AddIn/Jobs/GpJobController.cs" Link="AddIn/Jobs/GpJobController.cs" />
     <Compile Include="../ArcGISProMcp.AddIn/Window/LiveWindowService.cs" Link="AddIn/Window/LiveWindowService.cs" />
