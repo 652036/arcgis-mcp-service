@@ -212,8 +212,8 @@ internal sealed class FeatureEditService
 
         var ids = (matches.FirstOrDefault().Value ?? new List<long>())
             .Distinct()
-            .OrderBy(value => value)
             .ToArray();
+        Array.Sort(ids);
         var limit = operationName == "delete" ? MaximumDeletedFeatures : MaximumModifiedFeatures;
         if (ids.Length == 0 || ids.Length > limit)
         {
@@ -237,7 +237,7 @@ internal sealed class FeatureEditService
         return ids;
     }
 
-    private static Dictionary<string, object> ValidateAttributes(
+    internal static Dictionary<string, object> ValidateAttributes(
         FeatureLayer layer,
         IReadOnlyDictionary<string, JsonElement>? requested)
     {

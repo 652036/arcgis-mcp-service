@@ -9,6 +9,7 @@ import tempfile
 import threading
 import unittest
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -375,6 +376,66 @@ class ProjectCacheLruTests(unittest.TestCase):
 
 
 class LazyImportAndProfileScopingTests(unittest.TestCase):
+    def test_concurrent_lazy_lookups_attach_a_domain_once(self) -> None:
+        from arcgis_pro_mcp import tools
+
+        srv, prev = _fresh_import_server("window")
+        first_load = threading.Event()
+        duplicate_load = threading.Event()
+        allow_load = threading.Event()
+        second_lookup = threading.Event()
+        load_domain = tools.load_domain_module
+
+        def delayed_load(*args):
+            if first_load.is_set():
+                duplicate_load.set()
+            else:
+                first_load.set()
+                if not allow_load.wait(timeout=5):
+                    raise TimeoutError("lazy-load test did not release the first lookup")
+            return load_domain(*args)
+
+        def get_helper(started=None):
+            if started is not None:
+                started.set()
+            return srv._sdk_edit_command
+
+        try:
+            with patch.object(tools, "load_domain_module", side_effect=delayed_load) as loader:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(get_helper)
+                    try:
+                        self.assertTrue(first_load.wait(timeout=5))
+                        second = pool.submit(get_helper, second_lookup)
+                        self.assertTrue(second_lookup.wait(timeout=5))
+                        duplicate_load.wait(timeout=0.1)
+                    finally:
+                        allow_load.set()
+                    self.assertIs(first.result(timeout=5), second.result(timeout=5))
+                loader.assert_called_once()
+        finally:
+            _restore_server(prev)
+
+    def test_lazy_server_exports_and_core_profile_domains_stay_in_sync(self) -> None:
+        from arcgis_pro_mcp.tools import (
+            CORE_PROFILE_DOMAINS,
+            DOMAIN_MODULES,
+            LAZY_SERVER_EXPORTS,
+            collect_module_tools,
+        )
+
+        discovered_exports = {}
+        discovered_core_domains = set()
+        for domain, module_name in DOMAIN_MODULES:
+            module = importlib.import_module(f"arcgis_pro_mcp.tools.{module_name}")
+            for name in getattr(module, "SERVER_EXPORTS", ()):
+                discovered_exports[name] = (domain, module_name)
+            if any(spec.name in CORE_PROFILE_TOOLS for spec in collect_module_tools(module, domain)):
+                discovered_core_domains.add(domain)
+
+        self.assertEqual(LAZY_SERVER_EXPORTS, discovered_exports)
+        self.assertEqual(CORE_PROFILE_DOMAINS, discovered_core_domains)
+
     def test_subprocess_cold_import_loads_only_tool_protocol_and_profile_domains(self) -> None:
         import subprocess
 

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using ArcGIS.Core.Data;
 using ArcGIS.Desktop.Core;
 using ArcGIS.Desktop.Core.Events;
 using ArcGIS.Desktop.Core.Geoprocessing;
@@ -35,6 +36,7 @@ internal static class Program
             ("Regression_EditCommandLeaseInvalidationMidOperation", TestEditCommandLeaseInvalidationMidOperationAsync),
             ("Parity_OidSelectionDigestBufferedAndPreSorted", TestOidSelectionDigestParityAsync),
             ("Parity_OrdinalFieldIndexExactMissingCaseAndDuplicate", TestOrdinalFieldIndexParityAsync),
+            ("Regression_FeatureEditOrdinalSchemaLookupParity", TestFeatureEditOrdinalSchemaLookupParityAsync),
         };
 
         var passed = 0;
@@ -670,7 +672,7 @@ internal static class Program
             "Mid-command invalidation should reject before MarkEditContextChanged.");
     }
 
-    private static Task TestOidSelectionDigestParityAsync()
+    private static async Task TestOidSelectionDigestParityAsync()
     {
         static string ReferenceLayerDigest(string layerUri, IEnumerable<long> objectIds)
         {
@@ -759,7 +761,31 @@ internal static class Program
             OidSelectionDigest.ComputeAggregatePreSorted(Array.Empty<LayerSelectionSnapshot>()),
             "ComputeAggregatePreSorted empty mismatch");
 
-        return Task.CompletedTask;
+        // End-to-end ProContext.CaptureAsync parity with unsorted multi-layer selection and an empty layer.
+        await using var harness = await BridgeTestHarness.StartAsync().ConfigureAwait(false);
+        var layerZ = new FeatureLayer { URI = "CIMPATH=map/z_layer.xml", Name = "Z" };
+        var layerA = new FeatureLayer { URI = "CIMPATH=map/a_layer.xml", Name = "A" };
+        var layerEmpty = new FeatureLayer { URI = "CIMPATH=map/empty_layer.xml", Name = "Empty" };
+        MapView.Active!.Map.Selection = new Dictionary<MapMember, List<long>>
+        {
+            [layerZ] = new() { 9, 4 },
+            [layerEmpty] = new(),
+            [layerA] = new() { 100, 10 },
+        };
+
+        var snapshot = await ProContext.CaptureAsync(harness.Events).ConfigureAwait(false);
+        AssertEqual(4, snapshot.Selection.TotalCount, "ProContext.Capture totalCount mismatch.");
+        AssertEqual(2, snapshot.Selection.Layers.Count, "ProContext.Capture should exclude empty selection layers.");
+        AssertEqual("CIMPATH=map/a_layer.xml", snapshot.Selection.Layers[0].LayerUri, "Selection layers should be ordinal-sorted.");
+        AssertEqual("CIMPATH=map/z_layer.xml", snapshot.Selection.Layers[1].LayerUri, "Selection layers should be ordinal-sorted.");
+        AssertEqual(
+            ReferenceLayerDigest("CIMPATH=map/a_layer.xml", new[] { 100L, 10L }),
+            snapshot.Selection.Layers[0].OidDigest,
+            "ProContext.Capture layer A digest mismatch.");
+        AssertEqual(
+            ReferenceAggregateDigest(snapshot.Selection.Layers),
+            snapshot.Selection.OidDigest,
+            "ProContext.Capture aggregate digest mismatch.");
     }
 
     private sealed record FakeSchemaField(string? FieldName, string Tag);
@@ -804,6 +830,158 @@ internal static class Program
         }
 
         return Task.CompletedTask;
+    }
+
+    private static async Task TestFeatureEditOrdinalSchemaLookupParityAsync()
+    {
+        static Dictionary<string, JsonElement> ParseAttributes(string json)
+        {
+            using var doc = JsonDocument.Parse(json);
+            var dict = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                dict[prop.Name] = prop.Value.Clone();
+            }
+
+            return dict;
+        }
+
+        static void AssertApiError(Action action, int expectedStatus, string expectedCode, string expectedMessage, string context)
+        {
+            try
+            {
+                action();
+            }
+            catch (ApiException ex)
+            {
+                AssertEqual(expectedStatus, ex.StatusCode, $"{context}: status code mismatch.");
+                AssertEqual(expectedCode, ex.Code, $"{context}: error code mismatch.");
+                AssertEqual(expectedMessage, ex.Message, $"{context}: error message mismatch.");
+                return;
+            }
+
+            throw new InvalidOperationException($"{context}: expected ApiException({expectedStatus}, {expectedCode}) but none was thrown.");
+        }
+
+        var layer = new FeatureLayer
+        {
+            URI = "CIMPATH=map/parcels.xml",
+            Name = "Parcels",
+            SchemaAttributes = new List<ArcGIS.Desktop.Editing.Attributes.Attribute>
+            {
+                new() { FieldName = "NAME", FieldType = FieldType.String, IsEditable = true, IsNullable = true },
+                new() { FieldName = "COUNT", FieldType = FieldType.Integer, IsEditable = true, IsNullable = false },
+                new() { FieldName = "SCORE", FieldType = FieldType.Double, IsEditable = true, IsNullable = true },
+                new() { FieldName = "DUP_TWO", FieldType = FieldType.String, IsEditable = true },
+                new() { FieldName = "DUP_TWO", FieldType = FieldType.String, IsEditable = true },
+                new() { FieldName = "DUP_THREE", FieldType = FieldType.String, IsEditable = true },
+                new() { FieldName = "DUP_THREE", FieldType = FieldType.String, IsEditable = true },
+                new() { FieldName = "DUP_THREE", FieldType = FieldType.String, IsEditable = true },
+                new() { FieldName = "READONLY_FIELD", FieldType = FieldType.String, IsEditable = false },
+                new() { FieldName = "OBJECTID", FieldType = FieldType.OID, IsEditable = true, IsSystemField = true },
+                new() { FieldName = "SHAPE", FieldType = FieldType.Geometry, IsEditable = true, IsGeometryField = true },
+            },
+        };
+
+        // 1. Exact ordinal match succeeds and converts types accurately.
+        var validated = FeatureEditService.ValidateAttributes(
+            layer,
+            ParseAttributes("""{"NAME":"Alpha","COUNT":7,"SCORE":null}"""));
+        AssertEqual(3, validated.Count, "Exact match should validate all three attributes.");
+        AssertEqual("Alpha", (string)validated["NAME"], "String attribute mismatch.");
+        AssertEqual(7, (int)validated["COUNT"], "Integer attribute mismatch.");
+        AssertEqual(DBNull.Value, validated["SCORE"], "Nullable null attribute should map to DBNull.Value.");
+
+        // 2. Missing key throws 400 field_not_found.
+        AssertApiError(
+            () => FeatureEditService.ValidateAttributes(layer, ParseAttributes("""{"MISSING":"x"}""")),
+            400,
+            "field_not_found",
+            "Every attribute key must exactly match one field.",
+            "Missing key");
+
+        // 3. Case mismatch throws 400 field_not_found (strict StringComparison.Ordinal).
+        AssertApiError(
+            () => FeatureEditService.ValidateAttributes(layer, ParseAttributes("""{"name":"Alpha"}""")),
+            400,
+            "field_not_found",
+            "Every attribute key must exactly match one field.",
+            "Case mismatch");
+
+        // 4. Duplicate FieldName ambiguity (2x and 3x) throws 400 field_not_found.
+        AssertApiError(
+            () => FeatureEditService.ValidateAttributes(layer, ParseAttributes("""{"DUP_TWO":"x"}""")),
+            400,
+            "field_not_found",
+            "Every attribute key must exactly match one field.",
+            "Duplicate FieldName (2x)");
+        AssertApiError(
+            () => FeatureEditService.ValidateAttributes(layer, ParseAttributes("""{"DUP_THREE":"x"}""")),
+            400,
+            "field_not_found",
+            "Every attribute key must exactly match one field.",
+            "Duplicate FieldName (3x)");
+
+        // 5. Non-editable, system, and geometry fields still throw 403 field_not_editable.
+        foreach (var forbiddenField in new[] { "READONLY_FIELD", "OBJECTID", "SHAPE" })
+        {
+            AssertApiError(
+                () => FeatureEditService.ValidateAttributes(layer, ParseAttributes($$"""{"{{forbiddenField}}":"x"}""")),
+                403,
+                "field_not_editable",
+                "System, geometry, and non-editable fields are forbidden.",
+                $"Forbidden field {forbiddenField}");
+        }
+
+        // 6. End-to-end FeatureEditService.ModifyAsync validates pre-sorted selection digest.
+        await using var harness = await BridgeTestHarness.StartAsync().ConfigureAwait(false);
+        var map = MapView.Active!.Map;
+        map.Layers = new List<Layer> { layer };
+        map.Selection = new Dictionary<MapMember, List<long>>
+        {
+            [layer] = new() { 30, 10, 20, 10 },
+        };
+
+        var expectedDigest = OidSelectionDigest.ComputeLayer(layer.URI, new[] { 10L, 20L, 30L });
+        var service = new FeatureEditService(harness.Events);
+        var modifyResult = await service.ModifyAsync(new ModifyFeaturesRequest
+        {
+            Confirm = true,
+            ExpectedMapUri = map.URI,
+            LayerUri = layer.URI,
+            ExpectedContextGeneration = harness.Events.ContextGeneration,
+            ExpectedEditGeneration = harness.Events.EditGeneration,
+            ExpectedSelectionGeneration = harness.Events.SelectionGeneration,
+            ExpectedCount = 3,
+            ExpectedOidDigest = expectedDigest,
+            Attributes = ParseAttributes("""{"NAME":"Updated"}"""),
+        }).ConfigureAwait(false);
+        AssertEqual(3, modifyResult.AffectedCount, "ModifyAsync should apply to 3 distinct selected features.");
+        AssertEqual(expectedDigest, modifyResult.OidDigest, "ModifyAsync should echo the validated OID digest.");
+
+        // Mismatched digest is rejected with 409 selection_digest_changed.
+        var badDigestThrew = false;
+        try
+        {
+            await service.ModifyAsync(new ModifyFeaturesRequest
+            {
+                Confirm = true,
+                ExpectedMapUri = map.URI,
+                LayerUri = layer.URI,
+                ExpectedContextGeneration = harness.Events.ContextGeneration,
+                ExpectedEditGeneration = harness.Events.EditGeneration,
+                ExpectedSelectionGeneration = harness.Events.SelectionGeneration,
+                ExpectedCount = 3,
+                ExpectedOidDigest = new string('0', 64),
+                Attributes = ParseAttributes("""{"NAME":"Updated"}"""),
+            }).ConfigureAwait(false);
+        }
+        catch (ApiException ex)
+        {
+            badDigestThrew = ex.StatusCode == 409 && ex.Code == "selection_digest_changed";
+        }
+
+        AssertTrue(badDigestThrew, "ModifyAsync should reject a mismatched OID digest with 409 selection_digest_changed.");
     }
 
     private static bool? TryGetBool(JsonElement root, string section, string property)

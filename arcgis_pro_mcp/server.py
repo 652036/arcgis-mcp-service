@@ -88,6 +88,8 @@ _LAZY_BACKEND_MODULES: frozenset[str] = frozenset(
     }
 )
 
+_LAZY_TOOL_LOCK = threading.RLock()
+
 
 def __getattr__(name: str) -> Any:
     if name in _LAZY_BACKEND_MODULES:
@@ -96,22 +98,26 @@ def __getattr__(name: str) -> Any:
         return mod
     from arcgis_pro_mcp.tools import DOMAIN_MODULES, LAZY_SERVER_EXPORTS, load_domain_module
 
-    srv = sys.modules[__name__]
-    if name in LAZY_SERVER_EXPORTS:
-        domain_key, module_name = LAZY_SERVER_EXPORTS[name]
-        load_domain_module(srv, domain_key, module_name)
-        if name in globals():
-            return globals()[name]
-    if name.startswith("arcgis_pro_"):
-        for domain_key, module_name in list(_UNLOADED_TOOL_DOMAINS.items()):
-            load_domain_module(srv, domain_key, module_name)
+    if name in LAZY_SERVER_EXPORTS or name.startswith("arcgis_pro_"):
+        srv = sys.modules[__name__]
+        with _LAZY_TOOL_LOCK:
             if name in globals():
                 return globals()[name]
-        for domain_key, module_name in DOMAIN_MODULES:
-            if f"arcgis_pro_mcp.tools.{module_name}" in sys.modules:
+            if name in LAZY_SERVER_EXPORTS:
+                domain_key, module_name = LAZY_SERVER_EXPORTS[name]
                 load_domain_module(srv, domain_key, module_name)
                 if name in globals():
                     return globals()[name]
+            else:
+                for domain_key, module_name in list(_UNLOADED_TOOL_DOMAINS.items()):
+                    load_domain_module(srv, domain_key, module_name)
+                    if name in globals():
+                        return globals()[name]
+                for domain_key, module_name in DOMAIN_MODULES:
+                    if f"arcgis_pro_mcp.tools.{module_name}" in sys.modules:
+                        load_domain_module(srv, domain_key, module_name)
+                        if name in globals():
+                            return globals()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
