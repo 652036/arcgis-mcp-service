@@ -167,31 +167,6 @@ def _detect_sql_pagination_dialect(arcpy: Any, dataset_path: str) -> str | None:
         current_path = parent_path
     return None
 
-def _supports_sql_distinct(arcpy: Any, dataset_path: str) -> bool:
-    describe = getattr(arcpy, 'Describe', None)
-    if not callable(describe):
-        return False
-    current_path = dataset_path
-    seen_paths: set[str] = set()
-    for _ in range(3):
-        if not current_path or current_path in seen_paths:
-            break
-        seen_paths.add(current_path)
-        try:
-            desc = describe(current_path)
-        except Exception:
-            return False
-        ws_type = str(getattr(desc, 'workspaceType', '') or '')
-        parent_path = str(getattr(desc, 'path', '') or '')
-        if ws_type in ('LocalDatabase', 'RemoteDatabase'):
-            return True
-        if ws_type:
-            return False
-        if not parent_path or parent_path == current_path:
-            break
-        current_path = parent_path
-    return False
-
 def _build_sql_pagination_clause(
     dialect: str,
     order_by: str,
@@ -345,24 +320,10 @@ def distinct_values(arcpy: Any, dataset_path: str, field_name: str, where_clause
     types = _validate_and_map_fields(arcpy, dataset_path, [fn])
     if types.get(fn) in _SKIP_TYPES:
         raise RuntimeError('不支持对几何/栅格字段做 distinct')
-    where_arg = w or None
-    if mscan >= 50000 and _supports_sql_distinct(arcpy, dataset_path):
-        try:
-            seen_distinct: set[Any] = set()
-            ordered_distinct: list[Any] = []
-            with arcpy.da.SearchCursor(dataset_path, [fn], where_arg, sql_clause=('DISTINCT', None)) as cur:
-                for row in itertools.islice(cur, mv):
-                    v = row[0]
-                    if v in seen_distinct:
-                        continue
-                    seen_distinct.add(v)
-                    ordered_distinct.append(v)
-            return ordered_distinct
-        except Exception:
-            pass
     seen: set[Any] = set()
     ordered: list[Any] = []
-    with arcpy.da.SearchCursor(dataset_path, [fn], where_arg) as cur:
+    # Count source rows before deduplication so the scan budget also applies to repeated values.
+    with arcpy.da.SearchCursor(dataset_path, [fn], w or None) as cur:
         for row in itertools.islice(cur, mscan):
             v = row[0]
             if v in seen:

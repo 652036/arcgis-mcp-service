@@ -331,6 +331,8 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
             var waitMilliseconds = (int)QueryLong(uri, "waitMs", 0, 0, 30_000);
             var events = await _events.ReadAsync(after, limit, waitMilliseconds, cancellationToken)
                 .ConfigureAwait(false);
+            // The project URI can change while a long poll is waiting or before its event fires.
+            await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
             return Ok(new { ok = true, batch = events });
         }
 
@@ -348,6 +350,7 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
         {
             if (request.Method == "GET" && !cancel)
             {
+                await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
                 return Ok(new { ok = true, job = _jobs.Get(jobId) });
             }
 

@@ -404,7 +404,7 @@ internal static class Program
         var eventsResponse = await harness.GetAsync("/v1/events", lease).ConfigureAwait(false);
         AssertEqual(200, eventsResponse.StatusCode, $"events failed: {eventsResponse.Body}");
         var eventsHops = QueuedTask.RunCount;
-        AssertEqual(0, eventsHops, "GET /v1/events should validate lease in memory with 0 QueuedTask hops.");
+        AssertEqual(1, eventsHops, "GET /v1/events should validate the project URI before returning events.");
 
         QueuedTask.ResetRunCount();
         var contextResponse = await harness.GetAsync("/v1/context", lease).ConfigureAwait(false);
@@ -444,7 +444,7 @@ internal static class Program
         var getJobResponse = await harness.GetAsync($"/v1/jobs/{jobId}", lease).ConfigureAwait(false);
         AssertEqual(200, getJobResponse.StatusCode, $"get job failed: {getJobResponse.Body}");
         var getJobHops = QueuedTask.RunCount;
-        AssertEqual(0, getJobHops, "GET /v1/jobs/{id} should validate lease in memory with 0 QueuedTask hops.");
+        AssertEqual(1, getJobHops, "GET /v1/jobs/{id} should validate the project URI before returning job status.");
 
         QueuedTask.ResetRunCount();
         var cancelJobResponse = await harness.PostAsync($"/v1/jobs/{jobId}/cancel", new { confirm = true }, lease)
@@ -643,6 +643,16 @@ internal static class Program
         var contextMismatch = await harness.GetAsync("/v1/context", lease).ConfigureAwait(false);
         AssertEqual(409, contextMismatch.StatusCode, $"Expected 409 on project_changed: {contextMismatch.Body}");
         AssertEqual("project_changed", contextMismatch.ErrorCode, "A normal read must reject a stale project lease.");
+
+        foreach (var path in new[] { "/v1/events", $"/v1/jobs/{Guid.NewGuid():N}" })
+        {
+            project.URI = originalUri;
+            var staleLease = await harness.AcquireLeaseAsync().ConfigureAwait(false);
+            project.URI = differentUri;
+            var result = await harness.GetAsync(path, staleLease).ConfigureAwait(false);
+            AssertEqual(409, result.StatusCode, $"Expected 409 for {path}: {result.Body}");
+            AssertEqual("project_changed", result.ErrorCode, $"{path} must reject a stale project lease.");
+        }
 
         project.HasEdits = true;
         var attemptedWrites = 0;

@@ -642,7 +642,13 @@ def arcgis_pro_clear_map_selection(aprx_path: str, map_name: str, scope: str='al
                         layers_to_refresh.append(lyr)
                 except Exception as exc:
                     layer_label = str(getattr(lyr, 'longName', None) or getattr(lyr, 'name', ''))
-                    raise RuntimeError(f'清除图层 {layer_label!r} 的选择失败；此前已清除 {cleared} 个图层：{_srv._safe_error(exc, 300)}') from exc
+                    message = f'清除图层 {layer_label!r} 的选择失败；此前已清除 {cleared} 个图层：{_srv._safe_error(exc, 300)}'
+                    if layers_to_refresh:
+                        try:
+                            _srv._refresh_layers_after_window_change(arcpy, aprx_path, layers_to_refresh)
+                        except Exception as refresh_error:
+                            message += f'；已处理的图层刷新也失败：{_srv._safe_error(refresh_error, 300)}'
+                    raise RuntimeError(message) from exc
                 cleared += 1
         if layers_to_refresh:
             _srv._refresh_layers_after_window_change(arcpy, aprx_path, layers_to_refresh)

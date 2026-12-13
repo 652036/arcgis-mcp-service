@@ -1,4 +1,4 @@
-"""Regression tests for follow-up performance optimizations (SQL DISTINCT, bounded OID cursors,
+"""Regression tests for follow-up performance optimizations (bounded DISTINCT and OID cursors,
 selection fast paths, RootModel skip, and pro_host snapshot filtering).
 """
 from __future__ import annotations
@@ -47,87 +47,34 @@ class _FailAfterNCursor:
             yield (i + 1,)
 
 
-class DistinctPushdownTests(unittest.TestCase):
-    def test_distinct_values_uses_sql_distinct_on_local_database_and_caps_at_max_values(self) -> None:
-        calls: list[dict[str, object]] = []
+class DistinctScanBudgetTests(unittest.TestCase):
+    def test_distinct_values_caps_source_rows_before_deduplication_by_default(self) -> None:
+        class Cursor:
+            def __enter__(self):
+                return self
 
-        def fake_search_cursor(path, fields, where_clause=None, sql_clause=None):
-            calls.append({"path": path, "fields": fields, "where_clause": where_clause, "sql_clause": sql_clause})
-            # Simulate 20 distinct values returned by DB; max_values=5 should stop after 5 rows.
-            return _FailAfterNCursor(total_rows=20, max_allowed=5)
+            def __exit__(self, *_exc):
+                return False
 
+            def __iter__(self):
+                yield ("first",)
+                for _ in range(49_998):
+                    yield ("second",)
+                yield ("third",)
+                yield ("outside the scan budget",)
+
+        search_cursor = MagicMock(return_value=Cursor())
         fake_arcpy = SimpleNamespace(
             ListFields=lambda _p: [SimpleNamespace(name="TYPE", type="String")],
-            Describe=lambda p: SimpleNamespace(
-                path=r"C:\data\test.gdb" if p != r"C:\data\test.gdb" else r"C:\data",
-                workspaceType="LocalDatabase" if p == r"C:\data\test.gdb" else "",
-            ),
-            da=SimpleNamespace(SearchCursor=fake_search_cursor),
+            Describe=lambda _p: SimpleNamespace(workspaceType="LocalDatabase"),
+            da=SimpleNamespace(SearchCursor=search_cursor),
         )
 
-        result = da_read.distinct_values(
-            fake_arcpy, r"C:\data\test.gdb\Roads", "TYPE", max_values=5, max_rows_scanned=50000
-        )
+        dataset = r"C:\data\test.gdb\Roads"
+        result = da_read.distinct_values(fake_arcpy, dataset, "TYPE", "ACTIVE = 1")
 
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["sql_clause"], ("DISTINCT", None))
-        self.assertEqual(result, [1, 2, 3, 4, 5])
-
-    def test_distinct_values_falls_back_when_sql_distinct_raises(self) -> None:
-        calls: list[object] = []
-
-        def fake_search_cursor(path, fields, where_clause=None, sql_clause=None):
-            calls.append(sql_clause)
-            if sql_clause is not None:
-                raise RuntimeError("SQL DISTINCT unsupported")
-            return _FailAfterNCursor(total_rows=3, max_allowed=3)
-
-        fake_arcpy = SimpleNamespace(
-            ListFields=lambda _p: [SimpleNamespace(name="ZONE", type="String")],
-            Describe=lambda p: SimpleNamespace(
-                path=r"C:\data\sde.sde" if p != r"C:\data\sde.sde" else r"C:\data",
-                workspaceType="RemoteDatabase" if p == r"C:\data\sde.sde" else "",
-            ),
-            da=SimpleNamespace(SearchCursor=fake_search_cursor),
-        )
-
-        result = da_read.distinct_values(
-            fake_arcpy, r"C:\data\sde.sde\Parcels", "ZONE", max_values=10, max_rows_scanned=50000
-        )
-
-        self.assertEqual(calls, [("DISTINCT", None), None])
-        self.assertEqual(result, [1, 2, 3])
-
-    def test_distinct_values_skips_sql_distinct_for_filesystem_or_small_max_scan(self) -> None:
-        calls: list[object] = []
-
-        def fake_search_cursor(path, fields, where_clause=None, sql_clause=None):
-            calls.append(sql_clause)
-            return _FailAfterNCursor(total_rows=10, max_allowed=4)
-
-        fake_arcpy_fs = SimpleNamespace(
-            ListFields=lambda _p: [SimpleNamespace(name="TYPE", type="String")],
-            Describe=lambda p: SimpleNamespace(path=r"C:\shapes", workspaceType="FileSystem"),
-            da=SimpleNamespace(SearchCursor=fake_search_cursor),
-        )
-        res_fs = da_read.distinct_values(
-            fake_arcpy_fs, r"C:\shapes\roads.shp", "TYPE", max_values=10, max_rows_scanned=4
-        )
-        self.assertEqual(calls, [None])
-        self.assertEqual(res_fs, [1, 2, 3, 4])
-
-        calls.clear()
-        fake_arcpy_gdb = SimpleNamespace(
-            ListFields=lambda _p: [SimpleNamespace(name="TYPE", type="String")],
-            Describe=lambda p: SimpleNamespace(path=r"C:\data\test.gdb", workspaceType="LocalDatabase"),
-            da=SimpleNamespace(SearchCursor=fake_search_cursor),
-        )
-        # Small custom max_rows_scanned (< 50000) must preserve exact source-order row budget without SQL DISTINCT.
-        res_small = da_read.distinct_values(
-            fake_arcpy_gdb, r"C:\data\test.gdb\Roads", "TYPE", max_values=10, max_rows_scanned=4
-        )
-        self.assertEqual(calls, [None])
-        self.assertEqual(res_small, [1, 2, 3, 4])
+        search_cursor.assert_called_once_with(dataset, ["TYPE"], "ACTIVE = 1")
+        self.assertEqual(result, ["first", "second", "third"])
 
 
 class BoundedOidCursorTests(unittest.TestCase):
@@ -221,6 +168,29 @@ class BoundedOidCursorTests(unittest.TestCase):
 
 
 class SelectionAndRefreshFastPathTests(unittest.TestCase):
+    def test_partial_selection_clear_refreshes_previously_updated_layers(self) -> None:
+        roads_selection = {1}
+        roads = SimpleNamespace(name="Roads", isFeatureLayer=True, getSelectionSet=lambda: roads_selection)
+        parcels = SimpleNamespace(name="Parcels", isFeatureLayer=True, getSelectionSet=lambda: {2})
+
+        def clear_selection(layer, *_args):
+            if layer is parcels:
+                raise RuntimeError("selection edit failed")
+            roads_selection.clear()
+
+        fake_arcpy = SimpleNamespace(
+            management=SimpleNamespace(SelectLayerByAttribute=clear_selection),
+            RefreshLayer=MagicMock(),
+        )
+        fake_map = SimpleNamespace(listLayers=lambda: [roads, parcels])
+        with patch.object(
+            project_map, "open_map", return_value=(fake_arcpy, object(), "project.aprx", fake_map)
+        ), self.assertRaisesRegex(RuntimeError, "Parcels.*selection edit failed"):
+            project_map.arcgis_pro_clear_map_selection("CURRENT", "Map")
+
+        self.assertEqual(roads_selection, set())
+        fake_arcpy.RefreshLayer.assert_called_once_with(["Roads"])
+
     def test_layer_has_no_selection_skips_describe_when_selection_set_non_empty(self) -> None:
         describe = MagicMock(side_effect=AssertionError("Describe should not be called"))
         fake_arcpy = SimpleNamespace(da=SimpleNamespace(Describe=describe))
