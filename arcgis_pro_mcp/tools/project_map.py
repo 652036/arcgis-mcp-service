@@ -598,6 +598,14 @@ def _clear_layer_selection(arcpy: Any, lyr: Any) -> bool:
 
 
 def _layer_has_no_selection(arcpy: Any, lyr: Any) -> bool:
+    getter = getattr(lyr, 'getSelectionSet', None)
+    if callable(getter):
+        try:
+            selected = getter()
+        except Exception:
+            selected = None
+        if selected:
+            return False
     try:
         # FIDSet is None for no selection and [] for an applied selection with no matches.
         return arcpy.da.Describe(lyr)['FIDSet'] is None
@@ -622,6 +630,7 @@ def arcgis_pro_clear_map_selection(aprx_path: str, map_name: str, scope: str='al
         _srv._refresh_layer_after_window_change(arcpy, aprx_path, lyr)
         cleared = 1
     elif sc == 'all_layers':
+        layers_to_refresh: list[Any] = []
         for lyr in m.listLayers():
             if getattr(lyr, 'isGroupLayer', False):
                 continue
@@ -630,11 +639,13 @@ def arcgis_pro_clear_map_selection(aprx_path: str, map_name: str, scope: str='al
                     if not _layer_has_no_selection(arcpy, lyr):
                         if not _clear_layer_selection(arcpy, lyr):
                             raise RuntimeError('清除后仍有选中要素')
-                        _srv._refresh_layer_after_window_change(arcpy, aprx_path, lyr)
+                        layers_to_refresh.append(lyr)
                 except Exception as exc:
                     layer_label = str(getattr(lyr, 'longName', None) or getattr(lyr, 'name', ''))
                     raise RuntimeError(f'清除图层 {layer_label!r} 的选择失败；此前已清除 {cleared} 个图层：{_srv._safe_error(exc, 300)}') from exc
                 cleared += 1
+        if layers_to_refresh:
+            _srv._refresh_layers_after_window_change(arcpy, aprx_path, layers_to_refresh)
     else:
         raise RuntimeError('scope 须为 "layer" 或 "all_layers"')
     return _srv._json_dumps({'ok': True, 'aprx_path': path, 'map_name': map_name, 'layers_cleared': cleared, 'selection_verified': True})

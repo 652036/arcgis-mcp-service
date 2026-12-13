@@ -1,6 +1,7 @@
 """Describe, workspace listing, Data Access cursors, metadata, geocoding, and LiDAR tools."""
 from __future__ import annotations
 
+import itertools
 from typing import Any
 
 from arcgis_pro_mcp.tools._registry import SERVER_PROXY as _srv
@@ -99,15 +100,21 @@ def arcgis_pro_da_delete_selected(dataset_path: str, where_clause: str, max_rows
     _srv.require_allow_destructive()
     if expected_count is None:
         raise RuntimeError('该工具实际按 where_clause 删除，不读取 Pro 图层选择集；必须提供 expected_count。新工作流请使用 arcgis_pro_edit_preflight/apply。')
+    expected = int(expected_count)
+    max_rows = int(max_rows_deleted)
+    if expected < 0:
+        raise RuntimeError('expected_count 不能小于 0；未删除')
+    if expected > max_rows:
+        raise RuntimeError('expected_count 超过 max_rows_deleted；未删除')
     arcpy = _srv._arcpy()
     p = _srv.validate_input_path_optional(dataset_path, 'dataset_path')
     with arcpy.da.SearchCursor(p, ['OID@'], where_clause) as cursor:
-        actual_count = sum(1 for _ in cursor)
-    if actual_count != int(expected_count):
-        raise RuntimeError(f'expected_count={expected_count}，实际命中 {actual_count} 行；未删除')
-    if actual_count > int(max_rows_deleted):
-        raise RuntimeError('实际命中行数超过 max_rows_deleted；未删除')
-    n, truncated = _srv.da_write.delete_selected(arcpy, dataset_path, where_clause, max_rows_deleted)
+        actual_count = sum(1 for _ in itertools.islice(cursor, expected + 1))
+    if actual_count != expected:
+        if actual_count > expected:
+            raise RuntimeError(f'expected_count={expected}，实际命中至少 {actual_count} 行；未删除')
+        raise RuntimeError(f'expected_count={expected}，实际命中 {actual_count} 行；未删除')
+    n, truncated = _srv.da_write.delete_selected(arcpy, dataset_path, where_clause, max_rows)
     return _srv._json_dumps({'ok': True, 'dataset_path': _srv.normalize_path(dataset_path), 'rows_deleted': n, 'truncated': truncated})
 @tool(name='arcgis_pro_get_metadata')
 def arcgis_pro_get_metadata(dataset_path: str) -> str:

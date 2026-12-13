@@ -16,7 +16,7 @@ internal sealed class EditCommandService
         _getEditGeneration = getEditGeneration;
     }
 
-    internal async Task<EditStatusSnapshot> GetStatusAsync()
+    internal async Task<EditStatusSnapshot> GetStatusAsync(Action<string?>? confirmProjectUri = null)
     {
         for (var attempt = 0; attempt < 2; attempt++)
         {
@@ -24,6 +24,7 @@ internal sealed class EditCommandService
             var captured = await QueuedTask.Run(() =>
             {
                 var project = Project.Current;
+                confirmProjectUri?.Invoke(project?.URI);
                 var map = ActiveMapView()?.Map;
                 var operations = map?.OperationManager;
                 return new EditStatusSnapshot(
@@ -47,10 +48,10 @@ internal sealed class EditCommandService
         throw new ApiException(409, "edit_context_busy", "The active edit context changed; retry status.");
     }
 
-    internal async Task UndoAsync(ConfirmedCommandRequest request)
+    internal async Task UndoAsync(ConfirmedCommandRequest request, Action<string?>? confirmProjectUri = null)
     {
         var expectedGeneration = RequireExpectedGeneration(request);
-        var manager = await GetOperationManagerAsync(request, expectedGeneration).ConfigureAwait(false);
+        var manager = await GetOperationManagerAsync(request, expectedGeneration, confirmProjectUri).ConfigureAwait(false);
         if (!manager.CanUndo)
         {
             throw new ApiException(409, "nothing_to_undo", "The active map has no operation to undo.");
@@ -60,10 +61,10 @@ internal sealed class EditCommandService
         await manager.UndoAsync().ConfigureAwait(false);
     }
 
-    internal async Task RedoAsync(ConfirmedCommandRequest request)
+    internal async Task RedoAsync(ConfirmedCommandRequest request, Action<string?>? confirmProjectUri = null)
     {
         var expectedGeneration = RequireExpectedGeneration(request);
-        var manager = await GetOperationManagerAsync(request, expectedGeneration).ConfigureAwait(false);
+        var manager = await GetOperationManagerAsync(request, expectedGeneration, confirmProjectUri).ConfigureAwait(false);
         if (!manager.CanRedo)
         {
             throw new ApiException(409, "nothing_to_redo", "The active map has no operation to redo.");
@@ -109,7 +110,8 @@ internal sealed class EditCommandService
 
     private async Task<OperationManager> GetOperationManagerAsync(
         ConfirmedCommandRequest request,
-        long expectedGeneration)
+        long expectedGeneration,
+        Action<string?>? confirmProjectUri)
     {
         if (string.IsNullOrWhiteSpace(request.ExpectedMapUri))
         {
@@ -119,6 +121,7 @@ internal sealed class EditCommandService
         var expectedMapUri = request.ExpectedMapUri;
         var result = await QueuedTask.Run(() =>
         {
+            confirmProjectUri?.Invoke(Project.Current?.URI);
             var map = ActiveMapView()?.Map;
             if (map is null)
             {

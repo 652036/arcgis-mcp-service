@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Collections.Concurrent;
 using System.Net;
@@ -154,7 +155,7 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
                     requestsServed++;
 
                     var keepAlive = ShouldKeepAlive(request, response.StatusCode, requestsServed, cancellationToken);
-                    await WriteResponseAsync(stream, response.StatusCode, response.Payload, keepAlive, cancellationToken)
+                    await WriteResponseAsync(stream, response.StatusCode, response.Payload, keepAlive, requestsServed, cancellationToken)
                         .ConfigureAwait(false);
 
                     if (!keepAlive)
@@ -317,14 +318,14 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
             }, cancellationToken).ConfigureAwait(false);
         }
 
-        await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
+        var lease = ValidateLeaseInMemory(request);
 
         if (request.Method == "GET" && path == "/v1/context")
         {
             return Ok(new
             {
                 ok = true,
-                context = await ProContext.CaptureAsync(_events).ConfigureAwait(false),
+                context = await ProContext.CaptureAsync(_events, CreateProjectUriConfirmer(lease)).ConfigureAwait(false),
             });
         }
 
@@ -343,8 +344,8 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
             var body = Deserialize<StartGpJobRequest>(request);
             return await WithMutationGateAsync(async () =>
             {
-                var lease = await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
-                return Ok(new { ok = true, job = _jobs.Start(body, lease, _leases.IsCurrent) });
+                var activeLease = await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
+                return Ok(new { ok = true, job = _jobs.Start(body, activeLease, _leases.IsCurrent) });
             }, cancellationToken).ConfigureAwait(false);
         }
 
@@ -369,7 +370,11 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
 
         if (request.Method == "GET" && path == "/v1/edit/status")
         {
-            return Ok(new { ok = true, edit = await _edits.GetStatusAsync().ConfigureAwait(false) });
+            return Ok(new
+            {
+                ok = true,
+                edit = await _edits.GetStatusAsync(CreateProjectUriConfirmer(lease)).ConfigureAwait(false),
+            });
         }
 
         if (request.Method == "POST" && path.StartsWith("/v1/features/", StringComparison.Ordinal))
@@ -402,21 +407,25 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
 
             return await WithMutationGateAsync(async () =>
             {
-                var lease = await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
+                var activeLease = ValidateLeaseInMemory(request);
+                var confirmProjectUri = CreateProjectUriConfirmer(activeLease);
                 FeatureEditSnapshot result = path switch
                 {
                     "/v1/features/create" => await _featureEdits.CreateAsync(
-                            Deserialize<CreateFeatureRequest>(request))
+                            Deserialize<CreateFeatureRequest>(request),
+                            confirmProjectUri)
                         .ConfigureAwait(false),
                     "/v1/features/modify" => await _featureEdits.ModifyAsync(
-                            Deserialize<ModifyFeaturesRequest>(request))
+                            Deserialize<ModifyFeaturesRequest>(request),
+                            confirmProjectUri)
                         .ConfigureAwait(false),
                     "/v1/features/delete" => await _featureEdits.DeleteAsync(
-                            Deserialize<DeleteFeaturesRequest>(request))
+                            Deserialize<DeleteFeaturesRequest>(request),
+                            confirmProjectUri)
                         .ConfigureAwait(false),
                     _ => throw new ApiException(404, "route_not_found", "Bridge route was not found."),
                 };
-                if (!_leases.IsCurrent(lease))
+                if (!_leases.IsCurrent(activeLease))
                 {
                     throw new ApiException(
                         409,
@@ -438,16 +447,17 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
             if (path == "/v1/view/refresh")
             {
                 var body = Deserialize<RefreshViewRequest>(request);
-                var (lease, afterDrawGeneration) = await WithMutationGateAsync(async () =>
+                var (activeLease, afterDrawGeneration) = await WithMutationGateAsync(async () =>
                 {
-                    var activeLease = await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
-                    var drawGeneration = await _window.StartRefreshAsync(body).ConfigureAwait(false);
-                    return (activeLease, drawGeneration);
+                    var gatedLease = ValidateLeaseInMemory(request);
+                    var drawGeneration = await _window.StartRefreshAsync(body, CreateProjectUriConfirmer(gatedLease))
+                        .ConfigureAwait(false);
+                    return (gatedLease, drawGeneration);
                 }, cancellationToken).ConfigureAwait(false);
 
                 var refreshResult = await _window.CompleteRefreshAsync(body, afterDrawGeneration, cancellationToken)
                     .ConfigureAwait(false);
-                if (!_leases.IsCurrent(lease))
+                if (!_leases.IsCurrent(activeLease))
                 {
                     throw new ApiException(
                         409,
@@ -460,22 +470,29 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
 
             return await WithMutationGateAsync(async () =>
             {
-                var lease = await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
+                var activeLease = ValidateLeaseInMemory(request);
+                var confirmProjectUri = CreateProjectUriConfirmer(activeLease);
                 ViewMutationSnapshot result = path switch
                 {
-                    "/v1/view/camera" => await _window.SetCameraAsync(Deserialize<SetCameraRequest>(request))
+                    "/v1/view/camera" => await _window.SetCameraAsync(
+                            Deserialize<SetCameraRequest>(request),
+                            confirmProjectUri)
                         .ConfigureAwait(false),
-                    "/v1/view/zoom-layer" => await _window.ZoomLayerAsync(Deserialize<ZoomLayerRequest>(request))
+                    "/v1/view/zoom-layer" => await _window.ZoomLayerAsync(
+                            Deserialize<ZoomLayerRequest>(request),
+                            confirmProjectUri)
                         .ConfigureAwait(false),
                     "/v1/view/time" => await _window.SetActiveTimeAsync(
-                            Deserialize<SetActiveTimeRequest>(request))
+                            Deserialize<SetActiveTimeRequest>(request),
+                            confirmProjectUri)
                         .ConfigureAwait(false),
                     "/v1/view/open-table" => await _window.OpenStandaloneTableAsync(
-                            Deserialize<OpenStandaloneTableRequest>(request))
+                            Deserialize<OpenStandaloneTableRequest>(request),
+                            confirmProjectUri)
                         .ConfigureAwait(false),
                     _ => throw new ApiException(404, "route_not_found", "Bridge route was not found."),
                 };
-                if (!_leases.IsCurrent(lease))
+                if (!_leases.IsCurrent(activeLease))
                 {
                     throw new ApiException(
                         409,
@@ -521,31 +538,40 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
 
             return await WithMutationGateAsync(async () =>
             {
-                var lease = await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
-                if (!_leases.IsCurrent(lease))
-                {
-                    throw new ApiException(409, "lease_changed", "The project lease changed.");
-                }
-
+                LeaseSnapshot activeLease;
                 switch (path)
                 {
                     case "/v1/edit/undo":
-                        await _edits.UndoAsync(body).ConfigureAwait(false);
+                        activeLease = ValidateLeaseInMemory(request);
+                        await _edits.UndoAsync(body, CreateProjectUriConfirmer(activeLease)).ConfigureAwait(false);
                         break;
                     case "/v1/edit/redo":
-                        await _edits.RedoAsync(body).ConfigureAwait(false);
+                        activeLease = ValidateLeaseInMemory(request);
+                        await _edits.RedoAsync(body, CreateProjectUriConfirmer(activeLease)).ConfigureAwait(false);
                         break;
                     case "/v1/edit/save":
+                        activeLease = await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
+                        if (!_leases.IsCurrent(activeLease))
+                        {
+                            throw new ApiException(409, "lease_changed", "The project lease changed.");
+                        }
+
                         await _edits.SaveAsync(body).ConfigureAwait(false);
                         break;
                     case "/v1/edit/discard":
+                        activeLease = await RequireLeaseAsync(request, renew: false).ConfigureAwait(false);
+                        if (!_leases.IsCurrent(activeLease))
+                        {
+                            throw new ApiException(409, "lease_changed", "The project lease changed.");
+                        }
+
                         await _edits.DiscardAsync(body).ConfigureAwait(false);
                         break;
                     default:
                         throw new ApiException(404, "route_not_found", "Bridge route was not found.");
                 }
 
-                if (!_leases.IsCurrent(lease))
+                if (!_leases.IsCurrent(activeLease))
                 {
                     throw new ApiException(
                         409,
@@ -582,6 +608,34 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
             throw new ApiException(401, "unauthorized", "A valid bearer token is required.");
         }
     }
+
+    private LeaseSnapshot ValidateLeaseInMemory(HttpRequestData request)
+    {
+        try
+        {
+            return _leases.ValidateInMemory(
+                Header(request, "X-ArcGIS-Pro-Session"),
+                Header(request, "X-ArcGIS-Pro-Lease"));
+        }
+        catch (ApiException ex) when (ex.Code is "project_changed" or "lease_expired" or "lease_changed")
+        {
+            _jobs.CancelAll();
+            throw;
+        }
+    }
+
+    private Action<string?> CreateProjectUriConfirmer(LeaseSnapshot lease) => rawProjectUri =>
+    {
+        try
+        {
+            _leases.ConfirmProjectUri(lease, rawProjectUri);
+        }
+        catch (ApiException ex) when (ex.Code is "project_changed" or "lease_expired" or "lease_changed")
+        {
+            _jobs.CancelAll();
+            throw;
+        }
+    };
 
     private async Task<LeaseSnapshot> RequireLeaseAsync(HttpRequestData request, bool renew)
     {
@@ -653,66 +707,80 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
         bool isKeepAliveFollowUp,
         CancellationToken cancellationToken)
     {
-        var received = new List<byte>(4096);
-        var buffer = new byte[4096];
-
-        if (isKeepAliveFollowUp)
+        var buffer = ArrayPool<byte>.Shared.Rent(_options.MaxHeaderBytes + 4096);
+        try
         {
-            using var idleDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            idleDeadline.CancelAfter(_options.KeepAliveIdleTimeout);
-            int firstRead;
+            var receivedCount = 0;
+
+            if (isKeepAliveFollowUp)
+            {
+                using var idleDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                idleDeadline.CancelAfter(_options.KeepAliveIdleTimeout);
+                int firstRead;
+                try
+                {
+                    firstRead = await stream.ReadAsync(buffer.AsMemory(0), idleDeadline.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    return null;
+                }
+
+                if (firstRead == 0)
+                {
+                    return null;
+                }
+
+                receivedCount = firstRead;
+            }
+
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(_options.RequestReadTimeout);
             try
             {
-                firstRead = await stream.ReadAsync(buffer, idleDeadline.Token).ConfigureAwait(false);
+                return await ReadRequestAsync(stream, buffer, receivedCount, deadline.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                return null;
+                throw new ApiException(408, "request_timeout", "HTTP request headers or body timed out.");
             }
-
-            if (firstRead == 0)
-            {
-                return null;
-            }
-
-            received.AddRange(buffer.AsSpan(0, firstRead).ToArray());
         }
-
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(_options.RequestReadTimeout);
-        try
+        finally
         {
-            return await ReadRequestAsync(stream, received, buffer, deadline.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new ApiException(408, "request_timeout", "HTTP request headers or body timed out.");
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
     }
 
     private async Task<HttpRequestData> ReadRequestAsync(
         NetworkStream stream,
-        List<byte> received,
         byte[] buffer,
+        int receivedCount,
         CancellationToken cancellationToken)
     {
-        var headerEnd = received.Count > 0 ? FindHeaderEnd(received) : -1;
-        if (headerEnd < 0 && received.Count > _options.MaxHeaderBytes)
+        var headerEnd = receivedCount > 0 ? FindHeaderEnd(buffer.AsSpan(0, receivedCount)) : -1;
+        if (headerEnd < 0 && receivedCount > _options.MaxHeaderBytes)
         {
             throw new ApiException(431, "headers_too_large", "HTTP headers exceed the bridge limit.");
         }
 
         while (headerEnd < 0)
         {
-            var count = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            var remainingSpace = buffer.Length - receivedCount;
+            if (remainingSpace <= 0)
+            {
+                throw new ApiException(431, "headers_too_large", "HTTP headers exceed the bridge limit.");
+            }
+
+            var count = await stream.ReadAsync(buffer.AsMemory(receivedCount, remainingSpace), cancellationToken)
+                .ConfigureAwait(false);
             if (count == 0)
             {
                 throw new ApiException(400, "incomplete_request", "HTTP request ended before its headers.");
             }
 
-            received.AddRange(buffer.AsSpan(0, count).ToArray());
-            headerEnd = FindHeaderEnd(received);
-            if (headerEnd < 0 && received.Count > _options.MaxHeaderBytes)
+            receivedCount += count;
+            headerEnd = FindHeaderEnd(buffer.AsSpan(0, receivedCount));
+            if (headerEnd < 0 && receivedCount > _options.MaxHeaderBytes)
             {
                 throw new ApiException(431, "headers_too_large", "HTTP headers exceed the bridge limit.");
             }
@@ -723,7 +791,7 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
             throw new ApiException(431, "headers_too_large", "HTTP headers exceed the bridge limit.");
         }
 
-        var headerText = Encoding.ASCII.GetString(received.Take(headerEnd).ToArray());
+        var headerText = Encoding.ASCII.GetString(buffer, 0, headerEnd);
         var lines = headerText.Split("\r\n", StringSplitOptions.None);
         var requestLine = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (requestLine.Length != 3 || requestLine[2] != "HTTP/1.1")
@@ -785,16 +853,16 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
         }
 
         var bodyOffset = headerEnd + 4;
-        var alreadyRead = received.Count - bodyOffset;
+        var alreadyRead = receivedCount - bodyOffset;
         if (alreadyRead > contentLength)
         {
             throw new ApiException(400, "pipelining_forbidden", "HTTP pipelining is not supported.");
         }
 
-        var body = new byte[contentLength];
+        var body = contentLength == 0 ? Array.Empty<byte>() : new byte[contentLength];
         if (alreadyRead > 0)
         {
-            received.CopyTo(bodyOffset, body, 0, alreadyRead);
+            Buffer.BlockCopy(buffer, bodyOffset, body, 0, alreadyRead);
         }
 
         var offset = alreadyRead;
@@ -812,19 +880,7 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
         return new HttpRequestData(method, requestLine[1], headers, body);
     }
 
-    private static int FindHeaderEnd(IReadOnlyList<byte> bytes)
-    {
-        for (var index = Math.Max(0, bytes.Count - 8192); index <= bytes.Count - 4; index++)
-        {
-            if (bytes[index] == '\r' && bytes[index + 1] == '\n' &&
-                bytes[index + 2] == '\r' && bytes[index + 3] == '\n')
-            {
-                return index;
-            }
-        }
-
-        return -1;
-    }
+    private static int FindHeaderEnd(ReadOnlySpan<byte> bytes) => bytes.IndexOf("\r\n\r\n"u8);
 
     private static Uri ParseTarget(string target)
     {
@@ -894,15 +950,18 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
 
     private static HttpResponseData Ok(object payload) => new(200, payload);
 
-    private static async Task WriteResponseAsync(
+    private async Task WriteResponseAsync(
         NetworkStream stream,
         int statusCode,
         object payload,
         bool keepAlive,
+        int requestsServed,
         CancellationToken cancellationToken)
     {
         var body = JsonSerializer.SerializeToUtf8Bytes(payload, BridgeJson.Options);
-        var connectionHeader = keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+        var connectionHeader = keepAlive
+            ? $"Connection: keep-alive\r\nKeep-Alive: timeout={Math.Max(1, (int)_options.KeepAliveIdleTimeout.TotalSeconds)}, max={Math.Max(0, _options.MaxRequestsPerConnection - requestsServed)}\r\n"
+            : "Connection: close\r\n";
         var header = Encoding.ASCII.GetBytes(
             $"HTTP/1.1 {statusCode} {StatusText(statusCode)}\r\n" +
             "Content-Type: application/json; charset=utf-8\r\n" +
@@ -915,7 +974,7 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
         await stream.WriteAsync(body, cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task TryWriteErrorAsync(
+    private async Task TryWriteErrorAsync(
         NetworkStream stream,
         int statusCode,
         string code,
@@ -929,6 +988,7 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
                     statusCode,
                     new { ok = false, error = new { code, message } },
                     keepAlive: false,
+                    requestsServed: 0,
                     cancellationToken)
                 .ConfigureAwait(false);
         }

@@ -209,8 +209,18 @@ def _active_view_snapshot(project: Any) -> dict[str, Any] | None:
         selections: list[dict[str, Any]] = []
         try:
             for layer in view_map.listLayers():
+                if (
+                    getattr(layer, 'isGroupLayer', False)
+                    or getattr(layer, 'isRasterLayer', False)
+                    or getattr(layer, 'isBasemapLayer', False)
+                    or getattr(layer, 'isFeatureLayer', None) is False
+                ):
+                    continue
+                get_selection = getattr(layer, 'getSelectionSet', None)
+                if not callable(get_selection):
+                    continue
                 try:
-                    selected = layer.getSelectionSet()
+                    selected = get_selection()
                 except Exception:
                     continue
                 if selected:
@@ -863,7 +873,9 @@ def _run_host_main() -> None:
                     _LIVE['last_error'] = None
                 job.finish('SUCCEEDED', result=result)
                 job.reply.put({'ok': True, 'protocol_version': PROTOCOL_VERSION, 'session_id': session_id, 'request_id': job.request_id, 'result': result})
-                context_dirty = True
+                from arcgis_pro_mcp import tool_protocol
+                if not tool_protocol.tool_policy(tool)['read_only']:
+                    context_dirty = True
             except BaseException as exc:
                 fatal = not isinstance(exc, Exception)
                 detail = safe_error(str(exc).strip(), 4000)

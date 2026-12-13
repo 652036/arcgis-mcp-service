@@ -404,19 +404,19 @@ internal static class Program
         var eventsResponse = await harness.GetAsync("/v1/events", lease).ConfigureAwait(false);
         AssertEqual(200, eventsResponse.StatusCode, $"events failed: {eventsResponse.Body}");
         var eventsHops = QueuedTask.RunCount;
-        AssertEqual(1, eventsHops, "GET /v1/events should verify the current project URI.");
+        AssertEqual(0, eventsHops, "GET /v1/events should validate lease in memory with 0 QueuedTask hops.");
 
         QueuedTask.ResetRunCount();
         var contextResponse = await harness.GetAsync("/v1/context", lease).ConfigureAwait(false);
         AssertEqual(200, contextResponse.StatusCode, $"context failed: {contextResponse.Body}");
         var contextHops = QueuedTask.RunCount;
-        AssertEqual(2, contextHops, "GET /v1/context should verify the URI and read the context.");
+        AssertEqual(1, contextHops, "GET /v1/context should coalesce URI verification and context capture into 1 hop.");
 
         QueuedTask.ResetRunCount();
         var editStatusResponse = await harness.GetAsync("/v1/edit/status", lease).ConfigureAwait(false);
         AssertEqual(200, editStatusResponse.StatusCode, $"edit status failed: {editStatusResponse.Body}");
         var editStatusHops = QueuedTask.RunCount;
-        AssertEqual(2, editStatusHops, "GET /v1/edit/status should verify the URI and read the status.");
+        AssertEqual(1, editStatusHops, "GET /v1/edit/status should coalesce URI verification and status read into 1 hop.");
 
         var jobRelease = new TaskCompletionSource<IGPResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         Geoprocessing.ExecuteToolHandler = async (_, _, _, ct, _, _) =>
@@ -437,21 +437,21 @@ internal static class Program
             lease).ConfigureAwait(false);
         AssertEqual(200, startJobResponse.StatusCode, $"start job failed: {startJobResponse.Body}");
         var startJobHops = QueuedTask.RunCount;
-        AssertEqual(2, startJobHops, "POST /v1/jobs should validate the URI before and inside the mutation gate.");
+        AssertEqual(1, startJobHops, "POST /v1/jobs should validate the URI once inside the mutation gate.");
         var jobId = startJobResponse.Json.GetProperty("job").GetProperty("jobId").GetString()!;
 
         QueuedTask.ResetRunCount();
         var getJobResponse = await harness.GetAsync($"/v1/jobs/{jobId}", lease).ConfigureAwait(false);
         AssertEqual(200, getJobResponse.StatusCode, $"get job failed: {getJobResponse.Body}");
         var getJobHops = QueuedTask.RunCount;
-        AssertEqual(1, getJobHops, "GET /v1/jobs/{id} should verify the current project URI.");
+        AssertEqual(0, getJobHops, "GET /v1/jobs/{id} should validate lease in memory with 0 QueuedTask hops.");
 
         QueuedTask.ResetRunCount();
         var cancelJobResponse = await harness.PostAsync($"/v1/jobs/{jobId}/cancel", new { confirm = true }, lease)
             .ConfigureAwait(false);
         AssertEqual(200, cancelJobResponse.StatusCode, $"cancel job failed: {cancelJobResponse.Body}");
         var cancelJobHops = QueuedTask.RunCount;
-        AssertEqual(2, cancelJobHops, "Job cancellation should validate the URI before and inside the mutation gate.");
+        AssertEqual(1, cancelJobHops, "Job cancellation should validate the URI once inside the mutation gate.");
 
         // Wait briefly for the canceled GP job to exit so HasRunningJob is false before edit commands.
         for (var attempt = 0; attempt < 50; attempt++)
@@ -466,7 +466,7 @@ internal static class Program
             await Task.Delay(20).ConfigureAwait(false);
         }
 
-        // Two lease checks, operation-manager lookup, and one response status read.
+        // Coalesced operation-manager lookup + URI check (1 hop) and response status read (1 hop).
         var genBeforeUndo = harness.Events.EditGeneration;
         QueuedTask.ResetRunCount();
         var undoResponse = await harness.PostAsync(
@@ -480,7 +480,7 @@ internal static class Program
             lease).ConfigureAwait(false);
         AssertEqual(200, undoResponse.StatusCode, $"undo failed: {undoResponse.Body}");
         var undoHops = QueuedTask.RunCount;
-        AssertEqual(4, undoHops, "POST /v1/edit/undo should run 4 QueuedTask hops.");
+        AssertEqual(2, undoHops, "POST /v1/edit/undo should run 2 QueuedTask hops.");
         AssertEqual(genBeforeUndo + 1, undoResponse.Json.GetProperty("edit").GetProperty("editGeneration").GetInt64(),
             "POST /v1/edit/undo should return incremented editGeneration.");
 
@@ -497,11 +497,11 @@ internal static class Program
             lease).ConfigureAwait(false);
         AssertEqual(200, redoResponse.StatusCode, $"redo failed: {redoResponse.Body}");
         var redoHops = QueuedTask.RunCount;
-        AssertEqual(4, redoHops, "POST /v1/edit/redo should run 4 QueuedTask hops.");
+        AssertEqual(2, redoHops, "POST /v1/edit/redo should run 2 QueuedTask hops.");
         AssertEqual(genBeforeRedo + 1, redoResponse.Json.GetProperty("edit").GetProperty("editGeneration").GetInt64(),
             "POST /v1/edit/redo should return incremented editGeneration.");
 
-        // Two lease checks and one response status read.
+        // One in-gate lease check and one response status read.
         project.HasEdits = true;
         var genBeforeSave = harness.Events.EditGeneration;
         QueuedTask.ResetRunCount();
@@ -515,7 +515,7 @@ internal static class Program
             lease).ConfigureAwait(false);
         AssertEqual(200, saveResponse.StatusCode, $"save failed: {saveResponse.Body}");
         var saveHops = QueuedTask.RunCount;
-        AssertEqual(3, saveHops, "POST /v1/edit/save should run 3 QueuedTask hops.");
+        AssertEqual(2, saveHops, "POST /v1/edit/save should run 2 QueuedTask hops.");
         AssertEqual(genBeforeSave + 1, saveResponse.Json.GetProperty("edit").GetProperty("editGeneration").GetInt64(),
             "POST /v1/edit/save should return incremented editGeneration.");
         AssertEqual(false, saveResponse.Json.GetProperty("edit").GetProperty("hasEdits").GetBoolean(),
@@ -535,16 +535,67 @@ internal static class Program
             lease).ConfigureAwait(false);
         AssertEqual(200, discardResponse.StatusCode, $"discard failed: {discardResponse.Body}");
         var discardHops = QueuedTask.RunCount;
-        AssertEqual(3, discardHops, "POST /v1/edit/discard should run 3 QueuedTask hops.");
+        AssertEqual(2, discardHops, "POST /v1/edit/discard should run 2 QueuedTask hops.");
         AssertEqual(genBeforeDiscard + 1, discardResponse.Json.GetProperty("edit").GetProperty("editGeneration").GetInt64(),
             "POST /v1/edit/discard should return incremented editGeneration.");
         AssertEqual(false, discardResponse.Json.GetProperty("edit").GetProperty("hasEdits").GetBoolean(),
             "POST /v1/edit/discard should report the cleared edit status.");
 
+        // Coalesced view mutation: camera update + URI confirmation + ProContext capture in 1 hop.
+        QueuedTask.ResetRunCount();
+        var cameraResponse = await harness.PostAsync(
+            "/v1/view/camera",
+            new
+            {
+                confirm = true,
+                expectedMapUri = activeView.Map.URI,
+                expectedContextGeneration = harness.Events.ContextGeneration,
+                expectedSpatialReferenceWkid = activeView.Camera.SpatialReference!.Wkid,
+                scale = 5000.0,
+                durationMilliseconds = 0,
+            },
+            lease).ConfigureAwait(false);
+        AssertEqual(200, cameraResponse.StatusCode, $"camera failed: {cameraResponse.Body}");
+        var cameraHops = QueuedTask.RunCount;
+        AssertEqual(1, cameraHops, "POST /v1/view/camera should coalesce URI check, mutation, and context capture into 1 hop.");
+
+        // Coalesced feature edit: modify + URI confirmation + ProContext capture in 1 hop.
+        var editLayer = new FeatureLayer
+        {
+            URI = "CIMPATH=map/hop_parcels.xml",
+            Name = "HopParcels",
+            SchemaAttributes = new List<ArcGIS.Desktop.Editing.Attributes.Attribute>
+            {
+                new() { FieldName = "NAME", FieldType = FieldType.String, IsEditable = true, IsNullable = true },
+            },
+        };
+        activeView.Map.Layers = new List<Layer> { editLayer };
+        activeView.Map.Selection = new Dictionary<MapMember, List<long>> { [editLayer] = new() { 1L, 2L } };
+        var editDigest = OidSelectionDigest.ComputeLayer(editLayer.URI, new[] { 1L, 2L });
+        QueuedTask.ResetRunCount();
+        var modifyResponse = await harness.PostAsync(
+            "/v1/features/modify",
+            new
+            {
+                confirm = true,
+                expectedMapUri = activeView.Map.URI,
+                layerUri = editLayer.URI,
+                expectedContextGeneration = harness.Events.ContextGeneration,
+                expectedEditGeneration = harness.Events.EditGeneration,
+                expectedSelectionGeneration = harness.Events.SelectionGeneration,
+                expectedCount = 2,
+                expectedOidDigest = editDigest,
+                attributes = new Dictionary<string, string> { ["NAME"] = "Coalesced" },
+            },
+            lease).ConfigureAwait(false);
+        AssertEqual(200, modifyResponse.StatusCode, $"feature modify failed: {modifyResponse.Body}");
+        var modifyHops = QueuedTask.RunCount;
+        AssertEqual(1, modifyHops, "POST /v1/features/modify should coalesce URI check, edit, and context capture into 1 hop.");
+
         Console.WriteLine(
             $"  Hop counts: acquire={acquireHops}, renew={renewHops}, events={eventsHops}, context={contextHops}, " +
             $"editStatus={editStatusHops}, startJob={startJobHops}, getJob={getJobHops}, cancelJob={cancelJobHops}, " +
-            $"undo={undoHops}, redo={redoHops}, save={saveHops}, discard={discardHops}");
+            $"undo={undoHops}, redo={redoHops}, save={saveHops}, discard={discardHops}, camera={cameraHops}, modify={modifyHops}");
     }
 
     private static async Task TestLeaseValidationErrorCodesAndProjectChangedAsync()
@@ -668,8 +719,8 @@ internal static class Program
 
         AssertEqual(409, response.StatusCode, $"Expected 409 mutation_context_changed: {response.Body}");
         AssertEqual("mutation_context_changed", response.ErrorCode, $"Expected mutation_context_changed: {response.Body}");
-        // Two lease checks and operation manager lookup, without a final status read.
-        AssertEqual(3, QueuedTask.RunCount, "Mid-command invalidation should reject before GetStatusAsync.");
+        // Single coalesced operation-manager lookup + URI check, without a final status read.
+        AssertEqual(1, QueuedTask.RunCount, "Mid-command invalidation should reject before GetStatusAsync.");
         // EditGeneration incremented once by ProjectClosedEvent, NOT a second time by MarkEditContextChanged.
         AssertEqual(genBefore + 1, harness.Events.EditGeneration,
             "Mid-command invalidation should reject before MarkEditContextChanged.");
@@ -1077,7 +1128,10 @@ internal static class Program
         public string Token => _token;
         public string ServerSessionId => _serverSessionId;
 
-        public static async Task<BridgeTestHarness> StartAsync()
+        public static async Task<BridgeTestHarness> StartAsync(
+            TimeSpan? keepAliveIdleTimeout = null,
+            TimeSpan? requestReadTimeout = null,
+            int? maxRequestsPerConnection = null)
         {
             var tempRoot = Path.Combine(Path.GetTempPath(), "arcgis-mcp-bridge-test-" + Guid.NewGuid().ToString("N"));
             var outputDir = Path.Combine(tempRoot, "out");
@@ -1100,6 +1154,7 @@ internal static class Program
             Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_ALLOW_WRITE", "1");
             Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_SDK_ALLOW_EDIT_COMMANDS", "1");
             Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_SDK_ALLOW_DISCARD_EDITS", "1");
+            Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_SDK_ALLOW_FEATURE_EDITS", "1");
             Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_ALLOW_DESTRUCTIVE", "1");
             Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_INPUT_ROOTS", tempRoot);
             Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_PROJECT_ROOTS", tempRoot);
@@ -1107,6 +1162,20 @@ internal static class Program
             Environment.SetEnvironmentVariable("ARCGIS_PRO_MCP_SDK_GP_ALLOWLIST", "management.CopyFeatures");
 
             var options = BridgeOptions.FromEnvironment();
+            if (keepAliveIdleTimeout.HasValue)
+            {
+                options.KeepAliveIdleTimeout = keepAliveIdleTimeout.Value;
+            }
+
+            if (requestReadTimeout.HasValue)
+            {
+                options.RequestReadTimeout = requestReadTimeout.Value;
+            }
+
+            if (maxRequestsPerConnection.HasValue)
+            {
+                options.MaxRequestsPerConnection = maxRequestsPerConnection.Value;
+            }
             var serverSessionId = SecurityTokens.Create();
             var events = new ProEventController(options.EventCapacity);
             var leases = new ProjectLeaseManager(serverSessionId, options.LeaseTtl, options.ProjectRoots);
@@ -1288,6 +1357,11 @@ internal static class Program
                     headers.TryGetValue("Connection", out var conn) &&
                     string.Equals(conn, "keep-alive", StringComparison.OrdinalIgnoreCase),
                     $"Expected Connection: keep-alive on GET #{i + 1}, got '{conn}'");
+                AssertTrue(
+                    headers.TryGetValue("Keep-Alive", out var keepAliveHeader) &&
+                    keepAliveHeader.Contains("timeout=", StringComparison.OrdinalIgnoreCase) &&
+                    keepAliveHeader.Contains("max=", StringComparison.OrdinalIgnoreCase),
+                    $"Expected Keep-Alive: timeout=..., max=... on GET #{i + 1}, got '{keepAliveHeader}'");
                 using var doc = JsonDocument.Parse(body);
                 AssertEqual(true, doc.RootElement.GetProperty("ok").GetBoolean(), $"GET #{i + 1} ok != true");
             }
@@ -1345,6 +1419,71 @@ internal static class Program
             var eofBuf = new byte[1];
             var eofRead = await stream.ReadAsync(eofBuf).ConfigureAwait(false);
             AssertEqual(0, eofRead, "Expected server to close socket after POST response");
+        }
+
+        // 4. Pipelined bytes on a single write are rejected with 400 pipelining_forbidden.
+        using (var pipeTcp = new TcpClient())
+        {
+            await pipeTcp.ConnectAsync(IPAddress.Loopback, harness.Port).ConfigureAwait(false);
+            using var stream = pipeTcp.GetStream();
+            var singleGet =
+                $"GET /v1/status HTTP/1.1\r\n" +
+                $"Host: 127.0.0.1:{harness.Port}\r\n" +
+                $"Authorization: Bearer {harness.Token}\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(singleGet + singleGet)).ConfigureAwait(false);
+            var (pipeStatus, _, pipeBody) = await ReadRawHttpResponseAsync(stream).ConfigureAwait(false);
+            AssertEqual(400, pipeStatus, $"Expected 400 on pipelined requests: {pipeBody}");
+            using var pipeDoc = JsonDocument.Parse(pipeBody);
+            AssertEqual(
+                "pipelining_forbidden",
+                pipeDoc.RootElement.GetProperty("error").GetProperty("code").GetString(),
+                $"Expected pipelining_forbidden, got {pipeBody}");
+        }
+
+        // 5. Silent idle close before next-request bytes vs 408 request_timeout on stalled partial headers.
+        await using var shortHarness = await BridgeTestHarness.StartAsync(
+            keepAliveIdleTimeout: TimeSpan.FromMilliseconds(150),
+            requestReadTimeout: TimeSpan.FromMilliseconds(150)).ConfigureAwait(false);
+
+        using (var idleTcp = new TcpClient())
+        {
+            await idleTcp.ConnectAsync(IPAddress.Loopback, shortHarness.Port).ConfigureAwait(false);
+            using var stream = idleTcp.GetStream();
+            var getReq =
+                $"GET /v1/status HTTP/1.1\r\n" +
+                $"Host: 127.0.0.1:{shortHarness.Port}\r\n" +
+                $"Authorization: Bearer {shortHarness.Token}\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(getReq)).ConfigureAwait(false);
+            var (idleStatus, _, idleBody) = await ReadRawHttpResponseAsync(stream).ConfigureAwait(false);
+            AssertEqual(200, idleStatus, $"Initial GET before idle timeout failed: {idleBody}");
+
+            // Do not send any bytes; server should close silently with 0 bytes (EOF) after idle timeout.
+            var eofBuf = new byte[16];
+            var eofRead = await stream.ReadAsync(eofBuf).ConfigureAwait(false);
+            AssertEqual(0, eofRead, "Expected silent EOF close after keep-alive idle timeout.");
+        }
+
+        using (var stallTcp = new TcpClient())
+        {
+            await stallTcp.ConnectAsync(IPAddress.Loopback, shortHarness.Port).ConfigureAwait(false);
+            using var stream = stallTcp.GetStream();
+            var getReq =
+                $"GET /v1/status HTTP/1.1\r\n" +
+                $"Host: 127.0.0.1:{shortHarness.Port}\r\n" +
+                $"Authorization: Bearer {shortHarness.Token}\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(getReq)).ConfigureAwait(false);
+            var (firstStatus, _, firstBody) = await ReadRawHttpResponseAsync(stream).ConfigureAwait(false);
+            AssertEqual(200, firstStatus, $"Initial GET before stalled follow-up failed: {firstBody}");
+
+            // Send partial headers and stall: server should return 408 request_timeout.
+            await stream.WriteAsync(Encoding.ASCII.GetBytes("GET /v1/status HTTP/1.1\r\nHost: ")).ConfigureAwait(false);
+            var (stallStatus, _, stallBody) = await ReadRawHttpResponseAsync(stream).ConfigureAwait(false);
+            AssertEqual(408, stallStatus, $"Expected 408 on stalled partial headers: {stallBody}");
+            using var stallDoc = JsonDocument.Parse(stallBody);
+            AssertEqual(
+                "request_timeout",
+                stallDoc.RootElement.GetProperty("error").GetProperty("code").GetString(),
+                $"Expected request_timeout, got {stallBody}");
         }
     }
 

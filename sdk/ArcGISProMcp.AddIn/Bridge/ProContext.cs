@@ -14,12 +14,14 @@ internal static class ProContext
     internal static Task<string> CaptureProjectUriAsync() =>
         QueuedTask.Run(() => ProjectIdentity.Canonicalize(Project.Current?.URI));
 
-    internal static async Task<ProContextSnapshot> CaptureAsync(ProEventController events)
+    internal static async Task<ProContextSnapshot> CaptureAsync(
+        ProEventController events,
+        Action<string?>? confirmProjectUri = null)
     {
         for (var attempt = 0; attempt < 2; attempt++)
         {
             var generations = events.Generations;
-            var captured = await QueuedTask.Run(() => Capture(generations)).ConfigureAwait(false);
+            var captured = await QueuedTask.Run(() => Capture(generations, confirmProjectUri)).ConfigureAwait(false);
             if (generations == events.Generations)
             {
                 return captured;
@@ -29,9 +31,12 @@ internal static class ProContext
         throw new ApiException(409, "context_busy", "The active ArcGIS Pro context changed; retry the snapshot.");
     }
 
-    private static ProContextSnapshot Capture(ContextGenerations generations)
+    internal static ProContextSnapshot Capture(
+        ContextGenerations generations,
+        Action<string?>? confirmProjectUri = null)
     {
         var project = CaptureStep("project", () => Project.Current);
+        confirmProjectUri?.Invoke(project?.URI);
         var activeTablePane = CaptureStep(
             "active_table_pane",
             () => FrameworkApplication.Panes.ActivePane as ITablePane);

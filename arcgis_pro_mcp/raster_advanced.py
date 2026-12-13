@@ -7,6 +7,7 @@ the documented derived output after the tool returns.
 """
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import re
@@ -500,13 +501,15 @@ def build_mosaic_overviews(arcpy: Any, in_mosaic_dataset: str, where_clause: str
         result = arcpy.management.BuildOverviews(mosaic, clause or '#', 'DEFINE_MISSING_TILES' if define_missing_tiles else 'NO_DEFINE_MISSING_TILES', 'GENERATE_OVERVIEWS' if generate_overviews else 'NO_GENERATE_OVERVIEWS', 'GENERATE_MISSING_IMAGES' if generate_missing_images else 'IGNORE_MISSING_IMAGES', 'REGENERATE_STALE_IMAGES' if regenerate_stale_images else 'IGNORE_STALE_IMAGES')
     return {**_verify_in_place(arcpy, mosaic, 'in_mosaic_dataset', result), 'operation': 'BuildOverviews'}
 
-def _matching_oid_count(arcpy: Any, mosaic: Any, where_clause: str) -> int:
+def _matching_oid_count(arcpy: Any, mosaic: Any, where_clause: str, *, max_count: int | None=None) -> int:
     da = getattr(arcpy, 'da', None)
     cursor_factory = getattr(da, 'SearchCursor', None)
     if not callable(cursor_factory):
         raise RuntimeError('当前 arcpy 不支持 da.SearchCursor，无法执行删除前精确计数')
     try:
         with cursor_factory(mosaic, ['OID@'], where_clause=where_clause) as rows:
+            if max_count is not None:
+                return sum(1 for _row in itertools.islice(rows, max(0, int(max_count))))
             return sum(1 for _row in rows)
     except Exception as exc:
         raise RuntimeError(f'无法按 where_clause 核验 mosaic item 数量：{str(exc)[:300]}') from exc
@@ -525,13 +528,13 @@ def remove_rasters_from_mosaic_dataset(arcpy: Any, in_mosaic_dataset: str, where
         raise RuntimeError('expected_item_count 必须大于 0')
     mosaic = _input(arcpy, in_mosaic_dataset, 'in_mosaic_dataset')
     before_total = _try_count(arcpy, mosaic)
-    matched = _matching_oid_count(arcpy, mosaic, clause)
+    matched = _matching_oid_count(arcpy, mosaic, clause, max_count=expected + 1)
     if matched != expected:
         raise RuntimeError(f'expected_item_count={expected}，实际命中 {matched} 项；未删除')
     with scoped_environment(arcpy, environment):
         result = arcpy.management.RemoveRastersFromMosaicDataset(mosaic, clause, 'UPDATE_BOUNDARY' if update_boundary else 'NO_BOUNDARY', 'MARK_OVERVIEW_ITEMS' if mark_overview_items else 'NO_MARK_OVERVIEW_ITEMS', 'DELETE_OVERVIEW_IMAGES' if delete_overview_images else 'NO_DELETE_OVERVIEW_IMAGES', 'DELETE_ITEM_CACHE' if delete_item_cache else 'NO_DELETE_ITEM_CACHE', 'REMOVE_MOSAICDATASET_ITEMS', 'UPDATE_CELL_SIZES' if update_cellsize_ranges else 'NO_CELL_SIZES')
     _require_existing(arcpy, mosaic, 'in_mosaic_dataset')
-    remaining_matches = _matching_oid_count(arcpy, mosaic, clause)
+    remaining_matches = _matching_oid_count(arcpy, mosaic, clause, max_count=1)
     if remaining_matches != 0:
         raise RuntimeError(f'RemoveRastersFromMosaicDataset 已返回，但查询仍命中 {remaining_matches} 项；结果未知')
     after_total = _try_count(arcpy, mosaic)

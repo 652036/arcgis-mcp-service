@@ -18,7 +18,9 @@ internal sealed class LiveWindowService
         _events = events;
     }
 
-    internal async Task<ViewMutationSnapshot> SetCameraAsync(SetCameraRequest request)
+    internal async Task<ViewMutationSnapshot> SetCameraAsync(
+        SetCameraRequest request,
+        Action<string?>? confirmProjectUri = null)
     {
         ValidateViewRequest(request);
         if (request.X is null && request.Y is null && request.Z is null && request.Scale is null &&
@@ -53,8 +55,9 @@ internal sealed class LiveWindowService
         }
 
         var duration = ValidateDuration(request.DurationMilliseconds);
-        var completed = await QueuedTask.Run(() =>
+        var (completed, context, contextStable) = await QueuedTask.Run(() =>
         {
+            confirmProjectUri?.Invoke(Project.Current?.URI);
             var view = RequireActiveMap(request);
             var camera = view.Camera;
             if (camera.SpatialReference?.Wkid != request.ExpectedSpatialReferenceWkid)
@@ -73,17 +76,22 @@ internal sealed class LiveWindowService
             camera.Pitch = request.Pitch ?? camera.Pitch;
             camera.Roll = NormalizeSignedDegrees(request.Roll ?? camera.Roll);
             RequireGeneration(request.ExpectedContextGeneration!.Value);
-            return view.ZoomTo(camera, duration);
+            var zoomed = view.ZoomTo(camera, duration);
+            RequireSameMap(request.ExpectedMapUri);
+            var generations = _events.Generations;
+            var captured = ProContext.Capture(generations);
+            return (zoomed, captured, generations == _events.Generations);
         }).ConfigureAwait(false);
 
-        RequireSameMap(request.ExpectedMapUri);
-        return new ViewMutationSnapshot(
-            completed,
-            null,
-            await ProContext.CaptureAsync(_events).ConfigureAwait(false));
+        var snapshot = contextStable
+            ? context
+            : await ProContext.CaptureAsync(_events).ConfigureAwait(false);
+        return new ViewMutationSnapshot(completed, null, snapshot);
     }
 
-    internal async Task<ViewMutationSnapshot> ZoomLayerAsync(ZoomLayerRequest request)
+    internal async Task<ViewMutationSnapshot> ZoomLayerAsync(
+        ZoomLayerRequest request,
+        Action<string?>? confirmProjectUri = null)
     {
         ValidateViewRequest(request);
         if (string.IsNullOrWhiteSpace(request.LayerUri) || request.LayerUri.Length > 4096)
@@ -92,8 +100,9 @@ internal sealed class LiveWindowService
         }
 
         var duration = ValidateDuration(request.DurationMilliseconds);
-        var completed = await QueuedTask.Run(() =>
+        var (completed, context, contextStable) = await QueuedTask.Run(() =>
         {
+            confirmProjectUri?.Invoke(Project.Current?.URI);
             var view = RequireActiveMap(request);
             var matches = view.Map.GetLayersAsFlattenedList()
                 .Where(layer => string.Equals(layer.URI, request.LayerUri, StringComparison.Ordinal))
@@ -107,30 +116,36 @@ internal sealed class LiveWindowService
             }
 
             RequireGeneration(request.ExpectedContextGeneration!.Value);
-            return view.ZoomTo(
+            var zoomed = view.ZoomTo(
                 matches[0],
                 request.SelectedOnly,
                 duration,
                 request.MaintainViewDirection);
+            RequireSameMap(request.ExpectedMapUri);
+            var generations = _events.Generations;
+            var captured = ProContext.Capture(generations);
+            return (zoomed, captured, generations == _events.Generations);
         }).ConfigureAwait(false);
 
-        RequireSameMap(request.ExpectedMapUri);
-        return new ViewMutationSnapshot(
-            completed,
-            null,
-            await ProContext.CaptureAsync(_events).ConfigureAwait(false));
+        var snapshot = contextStable
+            ? context
+            : await ProContext.CaptureAsync(_events).ConfigureAwait(false);
+        return new ViewMutationSnapshot(completed, null, snapshot);
     }
 
     internal async Task<ViewMutationSnapshot> RefreshAsync(
         RefreshViewRequest request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<string?>? confirmProjectUri = null)
     {
-        var afterDrawGeneration = await StartRefreshAsync(request).ConfigureAwait(false);
+        var afterDrawGeneration = await StartRefreshAsync(request, confirmProjectUri).ConfigureAwait(false);
         return await CompleteRefreshAsync(request, afterDrawGeneration, cancellationToken)
             .ConfigureAwait(false);
     }
 
-    internal async Task<long> StartRefreshAsync(RefreshViewRequest request)
+    internal async Task<long> StartRefreshAsync(
+        RefreshViewRequest request,
+        Action<string?>? confirmProjectUri = null)
     {
         ValidateViewRequest(request);
         if (request.WaitMilliseconds is < 1 or > 30_000)
@@ -140,6 +155,7 @@ internal sealed class LiveWindowService
 
         return await QueuedTask.Run(() =>
         {
+            confirmProjectUri?.Invoke(Project.Current?.URI);
             var view = RequireActiveMap(request);
             RequireGeneration(request.ExpectedContextGeneration!.Value);
             var generation = _events.DrawGeneration;
@@ -166,7 +182,9 @@ internal sealed class LiveWindowService
             await ProContext.CaptureAsync(_events).ConfigureAwait(false));
     }
 
-    internal async Task<ViewMutationSnapshot> SetActiveTimeAsync(SetActiveTimeRequest request)
+    internal async Task<ViewMutationSnapshot> SetActiveTimeAsync(
+        SetActiveTimeRequest request,
+        Action<string?>? confirmProjectUri = null)
     {
         ValidateViewRequest(request);
         var start = ParseTime(request.Start, "start");
@@ -176,8 +194,9 @@ internal sealed class LiveWindowService
             throw new ApiException(400, "invalid_time_range", "start must not be later than end.");
         }
 
-        await QueuedTask.Run(() =>
+        var (context, contextStable) = await QueuedTask.Run(() =>
         {
+            confirmProjectUri?.Invoke(Project.Current?.URI);
             var view = RequireActiveMap(request);
             if (view.Time is null && (start.HasValue || end.HasValue))
             {
@@ -190,16 +209,21 @@ internal sealed class LiveWindowService
                 Start = start?.UtcDateTime,
                 End = end?.UtcDateTime,
             };
+            RequireSameMap(request.ExpectedMapUri);
+            var generations = _events.Generations;
+            var captured = ProContext.Capture(generations);
+            return (captured, generations == _events.Generations);
         }).ConfigureAwait(false);
 
-        RequireSameMap(request.ExpectedMapUri);
-        return new ViewMutationSnapshot(
-            true,
-            null,
-            await ProContext.CaptureAsync(_events).ConfigureAwait(false));
+        var snapshot = contextStable
+            ? context
+            : await ProContext.CaptureAsync(_events).ConfigureAwait(false);
+        return new ViewMutationSnapshot(true, null, snapshot);
     }
 
-    internal async Task<ViewMutationSnapshot> OpenStandaloneTableAsync(OpenStandaloneTableRequest request)
+    internal async Task<ViewMutationSnapshot> OpenStandaloneTableAsync(
+        OpenStandaloneTableRequest request,
+        Action<string?>? confirmProjectUri = null)
     {
         ValidateViewRequest(request);
         if (string.IsNullOrWhiteSpace(request.TableUri) || request.TableUri.Length > 4096)
@@ -209,6 +233,7 @@ internal sealed class LiveWindowService
 
         var table = await QueuedTask.Run(() =>
         {
+            confirmProjectUri?.Invoke(Project.Current?.URI);
             var view = RequireActiveMap(request);
             var matches = view.Map.GetStandaloneTablesAsFlattenedList()
                 .Where(item => string.Equals(item.URI, request.TableUri, StringComparison.Ordinal))

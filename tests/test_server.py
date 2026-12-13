@@ -481,7 +481,7 @@ class ServerToolTests(unittest.TestCase):
         self.assertEqual([invocation.args for invocation in clear.call_args_list], [
             (active, "CLEAR_SELECTION", ""), (empty_selection, "CLEAR_SELECTION", ""),
         ])
-        self.assertEqual([invocation.args for invocation in fake_arcpy.RefreshLayer.call_args_list], [("Roads",), ("Signs",)])
+        self.assertEqual([invocation.args for invocation in fake_arcpy.RefreshLayer.call_args_list], [(["Roads", "Signs"],)])
         self.assertEqual(payload["layers_cleared"], 3)
         self.assertIs(payload["selection_verified"], True)
 
@@ -522,9 +522,9 @@ class ServerToolTests(unittest.TestCase):
             payload = json.loads(server.arcgis_pro_clear_map_selection("CURRENT", "Map", scope="all_layers"))
 
         self.assertEqual(clear.call_count, 2)
-        self.assertEqual(refresh.call_count, 2)
+        self.assertEqual(refresh.call_count, 1)
         self.assertEqual([call.args[0].name for call in clear.call_args_list], ["Layer3", "Layer14"])
-        self.assertEqual([call.args for call in refresh.call_args_list], [("Layer3",), ("Layer14",)])
+        self.assertEqual([call.args for call in refresh.call_args_list], [(["Layer3", "Layer14"],)])
         self.assertEqual(payload["layers_cleared"], 20)
         self.assertIs(payload["selection_verified"], True)
 

@@ -26,43 +26,54 @@ internal sealed class FeatureEditService
         _events = events;
     }
 
-    internal Task<FeatureEditSnapshot> CreateAsync(CreateFeatureRequest request) =>
-        ExecuteAsync("create", request, null);
+    internal Task<FeatureEditSnapshot> CreateAsync(
+        CreateFeatureRequest request,
+        Action<string?>? confirmProjectUri = null) =>
+        ExecuteAsync("create", request, null, confirmProjectUri);
 
-    internal Task<FeatureEditSnapshot> ModifyAsync(ModifyFeaturesRequest request) =>
-        ExecuteAsync("modify", request, request);
+    internal Task<FeatureEditSnapshot> ModifyAsync(
+        ModifyFeaturesRequest request,
+        Action<string?>? confirmProjectUri = null) =>
+        ExecuteAsync("modify", request, request, confirmProjectUri);
 
-    internal Task<FeatureEditSnapshot> DeleteAsync(DeleteFeaturesRequest request) =>
-        ExecuteAsync("delete", request, request);
+    internal Task<FeatureEditSnapshot> DeleteAsync(
+        DeleteFeaturesRequest request,
+        Action<string?>? confirmProjectUri = null) =>
+        ExecuteAsync("delete", request, request, confirmProjectUri);
 
     private async Task<FeatureEditSnapshot> ExecuteAsync(
         string operationName,
         FeatureEditRequest request,
-        SelectedFeatureEditRequest? selectedRequest)
+        SelectedFeatureEditRequest? selectedRequest,
+        Action<string?>? confirmProjectUri)
     {
         ValidateBaseRequest(request);
         ValidateSelectionRequest(operationName, selectedRequest);
-        var result = await QueuedTask.Run(() => ExecuteOnMct(operationName, request, selectedRequest))
+        var result = await QueuedTask.Run(() => ExecuteOnMct(operationName, request, selectedRequest, confirmProjectUri))
             .ConfigureAwait(false);
         if (!result.Succeeded)
         {
             throw new ApiException(409, "edit_operation_failed", "The ArcGIS Pro EditOperation failed atomically.");
         }
 
-        _events.MarkEditContextChanged($"feature_{operationName}_completed");
+        var context = result.ContextStable && result.Context is not null
+            ? result.Context
+            : await ProContext.CaptureAsync(_events).ConfigureAwait(false);
         return new FeatureEditSnapshot(
             operationName,
             request.LayerUri,
             result.AffectedCount,
             result.OidDigest,
-            await ProContext.CaptureAsync(_events).ConfigureAwait(false));
+            context);
     }
 
     private EditExecutionResult ExecuteOnMct(
         string operationName,
         FeatureEditRequest request,
-        SelectedFeatureEditRequest? selectedRequest)
+        SelectedFeatureEditRequest? selectedRequest,
+        Action<string?>? confirmProjectUri)
     {
+        confirmProjectUri?.Invoke(Project.Current?.URI);
         RequireGenerations(request, selectedRequest);
         var project = Project.Current ??
                       throw new ApiException(409, "no_project", "No ArcGIS Pro project is open.");
@@ -189,10 +200,26 @@ internal sealed class FeatureEditService
 
         RequireGenerations(request, selectedRequest);
         var succeeded = edit.Execute();
+        if (!succeeded)
+        {
+            return new EditExecutionResult(
+                false,
+                operationName == "create" ? 1 : selectedIds.Length,
+                selectedRequest?.ExpectedOidDigest.ToLowerInvariant(),
+                null,
+                false);
+        }
+
+        _events.MarkEditContextChanged($"feature_{operationName}_completed");
+        var generations = _events.Generations;
+        var context = ProContext.Capture(generations);
+        var contextStable = generations == _events.Generations;
         return new EditExecutionResult(
-            succeeded,
+            true,
             operationName == "create" ? 1 : selectedIds.Length,
-            selectedRequest?.ExpectedOidDigest.ToLowerInvariant());
+            selectedRequest?.ExpectedOidDigest.ToLowerInvariant(),
+            context,
+            contextStable);
     }
 
     private long[] GetAndValidateSelectedIds(
@@ -540,5 +567,10 @@ internal sealed class FeatureEditService
         }
     }
 
-    private sealed record EditExecutionResult(bool Succeeded, int AffectedCount, string? OidDigest);
+    private sealed record EditExecutionResult(
+        bool Succeeded,
+        int AffectedCount,
+        string? OidDigest,
+        ProContextSnapshot? Context,
+        bool ContextStable);
 }
