@@ -313,18 +313,28 @@ namespace ArcGIS.Desktop.Framework.Threading.Tasks
 
         public static int RunCount => Volatile.Read(ref _runCount);
 
+        public static Action? OnBeforeRun { get; set; }
+
         public static void ResetRunCount() => Interlocked.Exchange(ref _runCount, 0);
 
         public static Task<T> Run<T>(Func<T> action)
         {
             Interlocked.Increment(ref _runCount);
-            return Task.Run(action);
+            return Task.Run(() =>
+            {
+                OnBeforeRun?.Invoke();
+                return action();
+            });
         }
 
         public static Task Run(Action action)
         {
             Interlocked.Increment(ref _runCount);
-            return Task.Run(action);
+            return Task.Run(() =>
+            {
+                OnBeforeRun?.Invoke();
+                action();
+            });
         }
     }
 }

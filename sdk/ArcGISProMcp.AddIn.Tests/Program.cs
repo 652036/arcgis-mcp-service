@@ -1303,6 +1303,7 @@ internal static class Program
             Events.Dispose();
             await _jobs.DisposeAsync().ConfigureAwait(false);
             Geoprocessing.ExecuteToolHandler = null;
+            QueuedTask.OnBeforeRun = null;
             MapView.Active = null;
             Project.Current = null;
             try
@@ -1484,6 +1485,60 @@ internal static class Program
                 "request_timeout",
                 stallDoc.RootElement.GetProperty("error").GetProperty("code").GetString(),
                 $"Expected request_timeout, got {stallBody}");
+        }
+
+        // 6. Idle peer disconnect on keep-alive closes cleanly, while an IOException during dispatch
+        //    on a follow-up keep-alive request still returns HTTP 500 internal_error (not silent EOF).
+        using (var disconnectTcp = new TcpClient())
+        {
+            await disconnectTcp.ConnectAsync(IPAddress.Loopback, harness.Port).ConfigureAwait(false);
+            using var stream = disconnectTcp.GetStream();
+            var getReq =
+                $"GET /v1/status HTTP/1.1\r\n" +
+                $"Host: 127.0.0.1:{harness.Port}\r\n" +
+                $"Authorization: Bearer {harness.Token}\r\n" +
+                "Connection: keep-alive\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(getReq)).ConfigureAwait(false);
+            var (firstStatus, _, firstBody) = await ReadRawHttpResponseAsync(stream).ConfigureAwait(false);
+            AssertEqual(200, firstStatus, $"Initial GET before idle disconnect failed: {firstBody}");
+
+            // Abruptly reset the socket while idle; server should clean up without breaking subsequent clients.
+            disconnectTcp.Client.LingerState = new LingerOption(true, 0);
+        }
+
+        using (var ioErrTcp = new TcpClient())
+        {
+            await ioErrTcp.ConnectAsync(IPAddress.Loopback, harness.Port).ConfigureAwait(false);
+            using var stream = ioErrTcp.GetStream();
+            var getReq =
+                $"GET /v1/status HTTP/1.1\r\n" +
+                $"Host: 127.0.0.1:{harness.Port}\r\n" +
+                $"Authorization: Bearer {harness.Token}\r\n" +
+                "Connection: keep-alive\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(getReq)).ConfigureAwait(false);
+            var (firstStatus, _, firstBody) = await ReadRawHttpResponseAsync(stream).ConfigureAwait(false);
+            AssertEqual(200, firstStatus, $"Initial GET before dispatch IOException failed: {firstBody}");
+
+            QueuedTask.OnBeforeRun = () => throw new FileNotFoundException("Simulated missing file during dispatch.");
+            try
+            {
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(getReq)).ConfigureAwait(false);
+                var (errStatus, errHeaders, errBody) = await ReadRawHttpResponseAsync(stream).ConfigureAwait(false);
+                AssertEqual(500, errStatus, $"Expected HTTP 500 when dispatch throws FileNotFoundException on follow-up keep-alive GET: {errBody}");
+                AssertTrue(
+                    errHeaders.TryGetValue("Connection", out var errConn) &&
+                    string.Equals(errConn, "close", StringComparison.OrdinalIgnoreCase),
+                    $"Expected Connection: close on 500 error, got '{errConn}'");
+                using var errDoc = JsonDocument.Parse(errBody);
+                AssertEqual(
+                    "internal_error",
+                    errDoc.RootElement.GetProperty("error").GetProperty("code").GetString(),
+                    $"Expected internal_error code, got {errBody}");
+            }
+            finally
+            {
+                QueuedTask.OnBeforeRun = null;
+            }
         }
     }
 

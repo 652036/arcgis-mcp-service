@@ -180,11 +180,6 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
                     // Add-in shutdown closes the connection.
                     return;
                 }
-                catch (Exception ex) when (isKeepAliveFollowUp && ex is IOException or SocketException)
-                {
-                    // Peer disconnected while idle on a keep-alive socket.
-                    return;
-                }
                 catch (Exception ex)
                 {
                     // Do not return exception messages: they can contain request arguments or credentials.
@@ -723,6 +718,11 @@ internal sealed class AuthenticatedLoopbackBridge : IAsyncDisposable
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
+                    return null;
+                }
+                catch (Exception ex) when (ex is IOException or SocketException)
+                {
+                    // Peer disconnected while idle on a keep-alive socket.
                     return null;
                 }
 

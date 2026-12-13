@@ -176,9 +176,11 @@ def _hash_sorted_oids(selected: Any) -> str:
     sorted_oids = sorted(int(value) for value in selected)
     hasher = hashlib.sha256()
     hasher.update(b'[')
-    if sorted_oids:
-        hasher.update(str(sorted_oids[0]).encode('ascii'))
-        for oid in sorted_oids[1:]:
+    oids_iter = iter(sorted_oids)
+    first = next(oids_iter, None)
+    if first is not None:
+        hasher.update(str(first).encode('ascii'))
+        for oid in oids_iter:
             hasher.update(f', {oid}'.encode('ascii'))
     hasher.update(b']')
     return hasher.hexdigest()
