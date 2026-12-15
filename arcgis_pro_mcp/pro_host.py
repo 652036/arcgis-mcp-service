@@ -870,14 +870,18 @@ def _run_host_main() -> None:
                     result = _invoke_tool(tool, arguments, job.payload.get('environment'), current_project, current_path)
                 finally:
                     del current_project
+                try:
+                    from arcgis_pro_mcp import tool_protocol
+                    mark_context_dirty = not tool_protocol.tool_policy(tool)['read_only']
+                except Exception:
+                    mark_context_dirty = True
+                if mark_context_dirty:
+                    context_dirty = True
                 with _LIVE_LOCK:
                     _LIVE['completed_calls'] = int(_LIVE['completed_calls']) + 1
                     _LIVE['last_error'] = None
                 job.finish('SUCCEEDED', result=result)
                 job.reply.put({'ok': True, 'protocol_version': PROTOCOL_VERSION, 'session_id': session_id, 'request_id': job.request_id, 'result': result})
-                from arcgis_pro_mcp import tool_protocol
-                if not tool_protocol.tool_policy(tool)['read_only']:
-                    context_dirty = True
             except BaseException as exc:
                 fatal = not isinstance(exc, Exception)
                 detail = safe_error(str(exc).strip(), 4000)

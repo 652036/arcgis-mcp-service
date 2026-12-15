@@ -4,11 +4,13 @@ selection fast paths, RootModel skip, and pro_host snapshot filtering).
 from __future__ import annotations
 
 import datetime
+import enum
 import json
 import os
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 from mcp.types import CallToolResult
@@ -283,6 +285,89 @@ class ToolProtocolFastPathTests(unittest.TestCase):
             self.assertEqual(spy.call_count, 1)
             self.assertIsInstance(converted, CallToolResult)
             self.assertEqual(converted.structuredContent, {"ok": True, "value": 7})
+
+    def test_non_finite_floats_normalize_to_null_and_valid_json(self) -> None:
+        shared_model = tool_protocol._shared_output_model()
+        shared_meta = SimpleNamespace(output_schema={"type": "object"}, output_model=shared_model)
+
+        def strict_loads(text: str) -> Any:
+            def _reject_constant(constant: str) -> Any:
+                raise ValueError(f"Invalid JSON constant: {constant}")
+
+            return json.loads(text, parse_constant=_reject_constant)
+
+        # 1. Pre-redacted fast path via server._json_dumps inside structured tool
+        token = tool_protocol._IN_STRUCTURED_TOOL.set(True)
+        try:
+            pre = server._json_dumps({"ok": True, "nan": float("nan"), "pos_inf": float("inf"), "neg_inf": float("-inf"), "finite": 1.5})
+        finally:
+            tool_protocol._IN_STRUCTURED_TOOL.reset(token)
+        coerced = tool_protocol._coerce_structured_result(pre)
+        self.assertIs(type(coerced), tool_protocol._JsonNativePreRedactedDict)
+        with patch.object(shared_model, "model_validate", side_effect=AssertionError("should stay on fast path")):
+            converted = tool_protocol._convert_structured_result(shared_meta, coerced)
+        self.assertEqual(
+            converted.structuredContent,
+            {"ok": True, "nan": None, "pos_inf": None, "neg_inf": None, "finite": 1.5},
+        )
+        self.assertEqual(strict_loads(converted.content[0].text), converted.structuredContent)
+
+        # 2. Raw dict with non-finite floats falls back to model_validate -> None
+        raw_payload = {"ok": True, "mean": float("nan"), "max": float("inf")}
+        with patch.object(shared_model, "model_validate", wraps=shared_model.model_validate) as spy:
+            converted_raw = tool_protocol._convert_structured_result(shared_meta, raw_payload)
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(converted_raw.structuredContent, {"ok": True, "mean": None, "max": None})
+        self.assertEqual(strict_loads(converted_raw.content[0].text), converted_raw.structuredContent)
+
+        # 3. Error payload with non-finite float or datetime normalizes cleanly
+        err_result = tool_protocol._error_call_tool_result(
+            {"ok": False, "error": "boom", "metric": float("nan"), "ts": datetime.datetime(2026, 1, 1, 0, 0, 0)}
+        )
+        self.assertTrue(err_result.isError)
+        self.assertEqual(err_result.structuredContent["metric"], None)
+        self.assertEqual(err_result.structuredContent["ts"], "2026-01-01T00:00:00")
+        self.assertEqual(strict_loads(err_result.content[0].text), err_result.structuredContent)
+
+    def test_primitive_subclasses_are_redacted_and_normalized_in_json_dumps(self) -> None:
+        class _SecretText(str, enum.Enum):
+            CONN = "password=supersecret"
+
+        class _Code(int, enum.Enum):
+            OK = 200
+
+        class _TaggedFloat(float):
+            pass
+
+        shared_model = tool_protocol._shared_output_model()
+        shared_meta = SimpleNamespace(output_schema={"type": "object"}, output_model=shared_model)
+
+        token = tool_protocol._IN_STRUCTURED_TOOL.set(True)
+        try:
+            pre = server._json_dumps(
+                {
+                    "ok": True,
+                    "secret": _SecretText.CONN,
+                    "code": _Code.OK,
+                    "score": _TaggedFloat(3.5),
+                    "bad": _TaggedFloat("nan"),
+                }
+            )
+        finally:
+            tool_protocol._IN_STRUCTURED_TOOL.reset(token)
+
+        coerced = tool_protocol._coerce_structured_result(pre)
+        converted = tool_protocol._convert_structured_result(shared_meta, coerced)
+        sc = converted.structuredContent
+        self.assertNotIn("supersecret", sc["secret"])
+        self.assertIn("[REDACTED]", sc["secret"])
+        self.assertIs(type(sc["secret"]), str)
+        self.assertIs(type(sc["code"]), int)
+        self.assertEqual(sc["code"], 200)
+        self.assertIs(type(sc["score"]), float)
+        self.assertEqual(sc["score"], 3.5)
+        self.assertIsNone(sc["bad"])
+        self.assertEqual(json.loads(converted.content[0].text), sc)
 
 
 class ProHostSnapshotAndPolicyTests(unittest.TestCase):

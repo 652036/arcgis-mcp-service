@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import re
 import types
 import typing
@@ -45,8 +46,10 @@ class _PreRedactedPayload:
 
 def _is_json_native(value: Any) -> bool:
     t = type(value)
-    if value is None or t is str or t is int or t is float or t is bool:
+    if value is None or t is str or t is int or t is bool:
         return True
+    if t is float:
+        return math.isfinite(value)
     if t is list:
         return all(_is_json_native(item) for item in value)
     if t is dict or t is _JsonNativePreRedactedDict:
@@ -217,12 +220,18 @@ def _compact_summary_text(payload: dict[str, Any], payload_bytes: int) -> str:
 
 
 def _error_call_tool_result(payload: dict[str, Any]) -> CallToolResult:
-    serialized = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), default=str)
+    if type(payload) is _JsonNativePreRedactedDict:
+        normalized: dict[str, Any] = dict(payload)
+    elif _is_json_native(payload):
+        normalized = payload
+    else:
+        normalized = _shared_output_model().model_validate(payload).model_dump(mode='json', by_alias=True)
+    serialized = json.dumps(normalized, ensure_ascii=False, separators=(',', ':'), default=str)
     byte_len = len(serialized.encode('utf-8'))
-    text = serialized if byte_len <= _LARGE_RESULT_TEXT_BYTES else _compact_summary_text(payload, byte_len)
+    text = serialized if byte_len <= _LARGE_RESULT_TEXT_BYTES else _compact_summary_text(normalized, byte_len)
     return CallToolResult(
         content=[TextContent(type='text', text=text)],
-        structuredContent=payload,
+        structuredContent=normalized,
         isError=True,
     )
 

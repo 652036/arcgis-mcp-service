@@ -1,6 +1,7 @@
 """Small, dependency-free redaction helpers for public MCP responses."""
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 from urllib.parse import unquote
@@ -80,7 +81,11 @@ def redact_text_values(value: Any, json_compatible: bool=False) -> Any:
     t = type(value)
     if t is str:
         return redact_text(value)
-    if value is None or t is int or t is float or t is bool:
+    if value is None or t is int or t is bool:
+        return value
+    if t is float:
+        if json_compatible and not math.isfinite(value):
+            return None
         return value
     if t is dict or isinstance(value, dict):
         return {
@@ -89,11 +94,19 @@ def redact_text_values(value: Any, json_compatible: bool=False) -> Any:
         }
     if t is list or isinstance(value, (list, tuple, set)):
         return [redact_text_values(item, json_compatible) for item in value]
+    if isinstance(value, str):
+        return redact_text(str.__str__(value))
     if json_compatible:
         if isinstance(value, frozenset):
             return [redact_text_values(item, json_compatible) for item in value]
-        if not isinstance(value, (str, int, float, bool)):
-            return redact_text(value)
+        if isinstance(value, bool):
+            return bool(value)
+        if isinstance(value, int):
+            return int(value)
+        if isinstance(value, float):
+            fval = float(value)
+            return None if not math.isfinite(fval) else fval
+        return redact_text(value)
     return value
 
 def safe_error(value: Any, limit: int=1000) -> str:
