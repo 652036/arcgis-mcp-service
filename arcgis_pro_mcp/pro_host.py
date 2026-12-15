@@ -172,6 +172,19 @@ def _project_identity(path: str) -> str:
         return value.upper()
     return os.path.normcase(os.path.realpath(os.path.abspath(value))).lower()
 
+def _hash_sorted_oids(selected: Any) -> str:
+    sorted_oids = sorted(int(value) for value in selected)
+    hasher = hashlib.sha256()
+    hasher.update(b'[')
+    oids_iter = iter(sorted_oids)
+    first = next(oids_iter, None)
+    if first is not None:
+        hasher.update(str(first).encode('ascii'))
+        for oid in oids_iter:
+            hasher.update(f', {oid}'.encode('ascii'))
+    hasher.update(b']')
+    return hasher.hexdigest()
+
 def _active_view_snapshot(project: Any) -> dict[str, Any] | None:
     view = getattr(project, 'activeView', None)
     if view is None:
@@ -198,12 +211,22 @@ def _active_view_snapshot(project: Any) -> dict[str, Any] | None:
         selections: list[dict[str, Any]] = []
         try:
             for layer in view_map.listLayers():
+                if (
+                    getattr(layer, 'isGroupLayer', False)
+                    or getattr(layer, 'isRasterLayer', False)
+                    or getattr(layer, 'isBasemapLayer', False)
+                    or getattr(layer, 'isFeatureLayer', None) is False
+                ):
+                    continue
+                get_selection = getattr(layer, 'getSelectionSet', None)
+                if not callable(get_selection):
+                    continue
                 try:
-                    selected = layer.getSelectionSet()
+                    selected = get_selection()
                 except Exception:
                     continue
                 if selected:
-                    selections.append({'name': str(getattr(layer, 'name', '')), 'uri': str(getattr(layer, 'URI', '') or ''), 'count': len(selected), 'oid_digest': __import__('hashlib').sha256(json.dumps(sorted(int(value) for value in selected)).encode('utf-8')).hexdigest()})
+                    selections.append({'name': str(getattr(layer, 'name', '')), 'uri': str(getattr(layer, 'URI', '') or ''), 'count': len(selected), 'oid_digest': _hash_sorted_oids(selected)})
         except Exception:
             pass
         out['selections'] = selections
@@ -847,12 +870,18 @@ def _run_host_main() -> None:
                     result = _invoke_tool(tool, arguments, job.payload.get('environment'), current_project, current_path)
                 finally:
                     del current_project
+                try:
+                    from arcgis_pro_mcp import tool_protocol
+                    mark_context_dirty = not tool_protocol.tool_policy(tool)['read_only']
+                except Exception:
+                    mark_context_dirty = True
+                if mark_context_dirty:
+                    context_dirty = True
                 with _LIVE_LOCK:
                     _LIVE['completed_calls'] = int(_LIVE['completed_calls']) + 1
                     _LIVE['last_error'] = None
                 job.finish('SUCCEEDED', result=result)
                 job.reply.put({'ok': True, 'protocol_version': PROTOCOL_VERSION, 'session_id': session_id, 'request_id': job.request_id, 'result': result})
-                context_dirty = True
             except BaseException as exc:
                 fatal = not isinstance(exc, Exception)
                 detail = safe_error(str(exc).strip(), 4000)

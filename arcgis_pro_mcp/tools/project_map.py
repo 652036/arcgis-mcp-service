@@ -10,6 +10,7 @@ from typing import Any
 
 from arcgis_pro_mcp.tools._registry import SERVER_PROXY as _srv
 from arcgis_pro_mcp.tools._registry import call_arcpy, open_layer, open_layout, open_map, tool
+from arcgis_pro_mcp.tools._registry import clamp_list_items as _clamp_list_items
 from arcgis_pro_mcp.tools._registry import layer_kind_label as _layer_kind_label
 from arcgis_pro_mcp.tools._registry import layer_supports as _layer_supports
 from arcgis_pro_mcp.tools._registry import non_empty_error as _non_empty_error
@@ -33,10 +34,6 @@ def arcgis_pro_list_projects(max_items: int=100) -> str:
                 if len(projects) >= cap:
                     return _srv._json_dumps({'roots': roots, 'project_count': len(projects), 'projects': projects})
     return _srv._json_dumps({'roots': roots, 'project_count': len(projects), 'projects': projects})
-def _clamp_list_items(max_items: int) -> int:
-    return max(1, min(int(max_items), 2000))
-
-
 @tool(name='arcgis_pro_list_maps')
 def arcgis_pro_list_maps(aprx_path: str, max_items: int=200) -> str:
     cap = _clamp_list_items(max_items)
@@ -122,21 +119,25 @@ def arcgis_pro_set_project_defaults(aprx_path: str, home_folder: str='', default
         project.defaultToolbox = _srv.project_catalog.validate_safe_toolbox_path(default_toolbox, 'default_toolbox')
     return _srv._json_dumps({'ok': True, 'aprx_path': path, 'home_folder': getattr(project, 'homeFolder', None), 'default_geodatabase': getattr(project, 'defaultGeodatabase', None), 'default_toolbox': getattr(project, 'defaultToolbox', None)})
 @tool(name='arcgis_pro_project_summary')
-def arcgis_pro_project_summary(aprx_path: str, max_broken_list: int=50) -> str:
+def arcgis_pro_project_summary(aprx_path: str, max_broken_list: int=50, max_items: int=200) -> str:
+    item_cap = _clamp_list_items(max_items)
     _, project, path = _srv._open_project(aprx_path)
-    maps = [m.name for m in project.listMaps()]
-    layouts = [lyt.name for lyt in project.listLayouts()]
-    reports: list[str] = []
+    all_maps = [m.name for m in project.listMaps()]
+    all_layouts = [lyt.name for lyt in project.listLayouts()]
+    all_reports: list[str] = []
     if hasattr(project, 'listReports'):
-        reports = [r.name for r in project.listReports()]
+        all_reports = [r.name for r in project.listReports()]
+    maps = all_maps[:item_cap]
+    layouts = all_layouts[:item_cap]
+    reports = all_reports[:item_cap]
     try:
         cap = max(0, min(int(max_broken_list), 500))
     except (TypeError, ValueError):
         cap = 50
     broken_items: list[dict[str, Any]] = []
     try:
-        broken_layers = project.listBrokenDataSources()
-        for lyr in broken_layers[:cap] if cap else broken_layers:
+        broken_layers = list(project.listBrokenDataSources())
+        for lyr in broken_layers[:cap]:
             item: dict[str, Any] = {'name': getattr(lyr, 'name', str(lyr))}
             try:
                 item['long_name'] = lyr.longName
@@ -151,7 +152,27 @@ def arcgis_pro_project_summary(aprx_path: str, max_broken_list: int=50) -> str:
     except Exception as ex:
         broken_total = -1
         broken_error = _srv._safe_error(ex, 500)
-    payload: dict[str, Any] = {'aprx_path': path, 'map_count': len(maps), 'layout_count': len(layouts), 'report_count': len(reports), 'maps': maps, 'layouts': layouts, 'reports': reports, 'broken_data_source_total': broken_total, 'broken_data_sources_sample': broken_items}
+    maps_truncated = len(all_maps) > len(maps)
+    layouts_truncated = len(all_layouts) > len(layouts)
+    reports_truncated = len(all_reports) > len(reports)
+    broken_truncated = broken_total > len(broken_items) if broken_total >= 0 else False
+    payload: dict[str, Any] = {
+        'aprx_path': path,
+        'map_count': len(all_maps),
+        'layout_count': len(all_layouts),
+        'report_count': len(all_reports),
+        'maps': maps,
+        'layouts': layouts,
+        'reports': reports,
+        'maps_truncated': maps_truncated,
+        'layouts_truncated': layouts_truncated,
+        'reports_truncated': reports_truncated,
+        'broken_data_source_total': broken_total,
+        'broken_data_sources_sample': broken_items,
+        'broken_data_sources_truncated': broken_truncated,
+        'total_count': len(all_maps) + len(all_layouts) + len(all_reports),
+        'truncated': maps_truncated or layouts_truncated or reports_truncated or broken_truncated,
+    }
     if broken_total < 0:
         payload['broken_data_sources_error'] = broken_error
     return _srv._json_dumps(payload)
@@ -577,6 +598,14 @@ def _clear_layer_selection(arcpy: Any, lyr: Any) -> bool:
 
 
 def _layer_has_no_selection(arcpy: Any, lyr: Any) -> bool:
+    getter = getattr(lyr, 'getSelectionSet', None)
+    if callable(getter):
+        try:
+            selected = getter()
+        except Exception:
+            selected = None
+        if selected:
+            return False
     try:
         # FIDSet is None for no selection and [] for an applied selection with no matches.
         return arcpy.da.Describe(lyr)['FIDSet'] is None
@@ -601,6 +630,7 @@ def arcgis_pro_clear_map_selection(aprx_path: str, map_name: str, scope: str='al
         _srv._refresh_layer_after_window_change(arcpy, aprx_path, lyr)
         cleared = 1
     elif sc == 'all_layers':
+        layers_to_refresh: list[Any] = []
         for lyr in m.listLayers():
             if getattr(lyr, 'isGroupLayer', False):
                 continue
@@ -609,11 +639,19 @@ def arcgis_pro_clear_map_selection(aprx_path: str, map_name: str, scope: str='al
                     if not _layer_has_no_selection(arcpy, lyr):
                         if not _clear_layer_selection(arcpy, lyr):
                             raise RuntimeError('清除后仍有选中要素')
-                        _srv._refresh_layer_after_window_change(arcpy, aprx_path, lyr)
+                        layers_to_refresh.append(lyr)
                 except Exception as exc:
                     layer_label = str(getattr(lyr, 'longName', None) or getattr(lyr, 'name', ''))
-                    raise RuntimeError(f'清除图层 {layer_label!r} 的选择失败；此前已清除 {cleared} 个图层：{_srv._safe_error(exc, 300)}') from exc
+                    message = f'清除图层 {layer_label!r} 的选择失败；此前已清除 {cleared} 个图层：{_srv._safe_error(exc, 300)}'
+                    if layers_to_refresh:
+                        try:
+                            _srv._refresh_layers_after_window_change(arcpy, aprx_path, layers_to_refresh)
+                        except Exception as refresh_error:
+                            message += f'；已处理的图层刷新也失败：{_srv._safe_error(refresh_error, 300)}'
+                    raise RuntimeError(message) from exc
                 cleared += 1
+        if layers_to_refresh:
+            _srv._refresh_layers_after_window_change(arcpy, aprx_path, layers_to_refresh)
     else:
         raise RuntimeError('scope 须为 "layer" 或 "all_layers"')
     return _srv._json_dumps({'ok': True, 'aprx_path': path, 'map_name': map_name, 'layers_cleared': cleared, 'selection_verified': True})
@@ -839,11 +877,14 @@ def arcgis_pro_update_layer_cim(aprx_path: str, map_name: str, layer_name: str, 
     lyr.setDefinition(cim_def)
     return _srv._json_dumps({'ok': True, 'aprx_path': path, 'layer_name': layer_name, 'cim_path': cp})
 @tool(name='arcgis_pro_list_broken_sources')
-def arcgis_pro_list_broken_sources(aprx_path: str) -> str:
+def arcgis_pro_list_broken_sources(aprx_path: str, max_items: int=200) -> str:
+    cap = _clamp_list_items(max_items)
     _, project, path = _srv._open_project(aprx_path)
     broken: list[dict[str, Any]] = []
     try:
-        for lyr in project.listBrokenDataSources():
+        all_broken = list(project.listBrokenDataSources())
+        total_count = len(all_broken)
+        for lyr in all_broken[:cap]:
             item: dict[str, Any] = {'name': getattr(lyr, 'name', str(lyr))}
             try:
                 item['long_name'] = lyr.longName
@@ -856,7 +897,7 @@ def arcgis_pro_list_broken_sources(aprx_path: str) -> str:
             broken.append(item)
     except Exception as ex:
         raise RuntimeError(f'列出损坏数据源失败（{path}）：{_srv._safe_error(ex, 500)}') from ex
-    return _srv._json_dumps({'aprx_path': path, 'broken_count': len(broken), 'broken_sources': broken})
+    return _srv._json_dumps({'aprx_path': path, 'broken_count': len(broken), 'total_count': total_count, 'truncated': total_count > len(broken), 'broken_sources': broken})
 @tool(name='arcgis_pro_repair_layer_source')
 def arcgis_pro_repair_layer_source(aprx_path: str, map_name: str, layer_name: str, new_workspace_path: str, new_dataset_name: str='', workspace_type: str='FILEGDB_WORKSPACE') -> str:
     _, project, path, m, lyr = open_layer(aprx_path, map_name, layer_name, write=True)

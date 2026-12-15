@@ -9,7 +9,9 @@ internal sealed class BridgeOptions
     internal int MaxBodyBytes { get; private init; } = 1_048_576;
     internal int MaxHeaderBytes { get; private init; } = 16_384;
     internal int MaxConcurrentClients { get; private init; } = 24;
-    internal TimeSpan RequestReadTimeout { get; private init; } = TimeSpan.FromSeconds(10);
+    internal TimeSpan RequestReadTimeout { get; set; } = TimeSpan.FromSeconds(10);
+    internal TimeSpan KeepAliveIdleTimeout { get; set; } = TimeSpan.FromSeconds(30);
+    internal int MaxRequestsPerConnection { get; set; } = 100;
     internal TimeSpan LeaseTtl { get; private init; } = TimeSpan.FromSeconds(45);
     internal string DiscoveryDirectory { get; private init; } = string.Empty;
     internal string? GpOutputRoot { get; private init; }

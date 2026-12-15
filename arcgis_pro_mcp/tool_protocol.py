@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import re
 import types
 import typing
@@ -31,17 +32,36 @@ try:
 except Exception:
     _FAST_MCP_TOOL = None
 
-class _PreRedactedPayload:
-    __slots__ = ('value',)
+class _JsonNativePreRedactedDict(dict[str, Any]):
+    __slots__ = ()
 
-    def __init__(self, value: Any) -> None:
+
+class _PreRedactedPayload:
+    __slots__ = ('value', 'json_native')
+
+    def __init__(self, value: Any, *, json_native: bool = False) -> None:
         self.value = value
+        self.json_native = bool(json_native)
+
+
+def _is_json_native(value: Any) -> bool:
+    t = type(value)
+    if value is None or t is str or t is int or t is bool:
+        return True
+    if t is float:
+        return math.isfinite(value)
+    if t is list:
+        return all(_is_json_native(item) for item in value)
+    if t is dict or t is _JsonNativePreRedactedDict:
+        return all(type(k) is str and _is_json_native(v) for k, v in value.items())
+    return False
+
 
 def is_in_structured_tool() -> bool:
     return _IN_STRUCTURED_TOOL.get()
 
-def pre_redacted_payload(value: Any) -> _PreRedactedPayload:
-    return _PreRedactedPayload(value)
+def pre_redacted_payload(value: Any, *, json_native: bool = False) -> _PreRedactedPayload:
+    return _PreRedactedPayload(value, json_native=json_native)
 _ACTION_LABELS: dict[str, str] = {'add': '添加', 'alter': '修改', 'apply': '应用', 'check': '检查', 'clear': '清除', 'clip': '裁剪', 'close': '关闭', 'copy': '复制', 'create': '创建', 'delete': '删除', 'describe': '描述', 'detach': '断开', 'distinct': '读取唯一值', 'duplicate': '复制', 'enable': '启用', 'environment': '读取环境', 'exists': '检查存在性', 'export': '导出', 'get': '读取', 'import': '导入', 'insert': '插入', 'list': '列出', 'make': '创建', 'move': '移动', 'open': '打开', 'pan': '平移', 'properties': '读取属性', 'query': '查询', 'refresh': '刷新', 'release': '释放', 'reload': '重新加载', 'remove': '移除', 'rename': '重命名', 'repair': '修复', 'run': '运行', 'save': '保存', 'select': '选择', 'set': '设置', 'solve': '求解', 'stage': '暂存', 'status': '读取状态', 'summary': '读取摘要', 'submit': '提交', 'toggle': '切换', 'truncate': '清空', 'update': '更新', 'validate': '验证', 'verify': '核验', 'wait': '等待', 'zoom': '缩放'}
 _OBJECT_LABELS: dict[str, str] = {'active_view': '活动视图', 'bookmark': '书签', 'bookmarks': '书签', 'capabilities': '服务能力', 'chart': '图表', 'cim': 'CIM 定义', 'dataset': '数据集', 'domain': '属性域', 'environment': '地理处理环境', 'extension': '扩展许可', 'feature': '要素', 'features': '要素', 'field': '字段', 'fields': '字段', 'job': '任务', 'label': '标注', 'layer': '图层', 'layout': '布局', 'map': '地图', 'mapframe': '地图框', 'map_series': '地图系列', 'metadata': '元数据', 'portal': 'Portal', 'project': '工程', 'raster': '栅格', 'report': '报表', 'selection': '选择集', 'service': '服务', 'subtype': '子类型', 'table': '表', 'time': '时间范围', 'tool': '工具', 'topology': '拓扑', 'travel_modes': '出行模式', 'view': '视图', 'workspace': '工作空间'}
 _OBJECT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple((re.compile(f'(?:^|_){re.escape(k)}(?:_|$)'), _OBJECT_LABELS[k]) for k in sorted(_OBJECT_LABELS, key=len, reverse=True))
@@ -150,17 +170,23 @@ def _coerce_structured_result(value: Any) -> dict[str, Any]:
     if isinstance(value, _PreRedactedPayload):
         payload = value.value
         if isinstance(payload, dict):
+            if value.json_native or _is_json_native(payload):
+                return payload if type(payload) is _JsonNativePreRedactedDict else _JsonNativePreRedactedDict(payload)
             return payload
-        return {'ok': True} if payload is None else {'ok': True, 'result': payload}
+        wrapped = {'ok': True} if payload is None else {'ok': True, 'result': payload}
+        if value.json_native or _is_json_native(wrapped):
+            return _JsonNativePreRedactedDict(wrapped)
+        return wrapped
     if isinstance(value, dict):
         return redact_text_values(value)
     if isinstance(value, str):
         try:
             decoded = json.loads(value)
         except json.JSONDecodeError:
-            return {'ok': True, 'result': redact_text_values(value)}
+            return _JsonNativePreRedactedDict({'ok': True, 'result': redact_text_values(value)})
         redacted = redact_text_values(decoded)
-        return redacted if isinstance(redacted, dict) else {'ok': True, 'result': redacted}
+        wrapped = redacted if isinstance(redacted, dict) else {'ok': True, 'result': redacted}
+        return _JsonNativePreRedactedDict(wrapped) if _is_json_native(wrapped) else wrapped
     return {'ok': True} if value is None else {'ok': True, 'result': redact_text_values(value)}
 
 def _is_structured_error_payload(payload: Any) -> bool:
@@ -194,12 +220,18 @@ def _compact_summary_text(payload: dict[str, Any], payload_bytes: int) -> str:
 
 
 def _error_call_tool_result(payload: dict[str, Any]) -> CallToolResult:
-    serialized = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), default=str)
+    if type(payload) is _JsonNativePreRedactedDict:
+        normalized: dict[str, Any] = dict(payload)
+    elif _is_json_native(payload):
+        normalized = payload
+    else:
+        normalized = _shared_output_model().model_validate(payload).model_dump(mode='json', by_alias=True)
+    serialized = json.dumps(normalized, ensure_ascii=False, separators=(',', ':'), default=str)
     byte_len = len(serialized.encode('utf-8'))
-    text = serialized if byte_len <= _LARGE_RESULT_TEXT_BYTES else _compact_summary_text(payload, byte_len)
+    text = serialized if byte_len <= _LARGE_RESULT_TEXT_BYTES else _compact_summary_text(normalized, byte_len)
     return CallToolResult(
         content=[TextContent(type='text', text=text)],
-        structuredContent=payload,
+        structuredContent=normalized,
         isError=True,
     )
 
@@ -245,6 +277,8 @@ def _structured_callable(fn: Any) -> Any:
     wrapper.__annotations__ = annotations
     wrapper.__arcgis_structured_output__ = True
     wrapper.__arcgis_raw_fn__ = fn
+    if getattr(fn, '__arcgis_always_offload__', False):
+        wrapper.__arcgis_always_offload__ = True
     with suppress(AttributeError, TypeError):
         fn.__arcgis_structured_wrapper__ = wrapper
     return wrapper
@@ -274,6 +308,32 @@ _STR_ANNOTATION_SCHEMAS: dict[str, dict[str, Any]] = {
     'list[float] | None': {'anyOf': [{'items': {'type': 'number'}, 'type': 'array'}, {'type': 'null'}]},
     'list[str | int | float]': {'items': {'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'number'}]}, 'type': 'array'},
     'list[str | int | float] | None': {'anyOf': [{'items': {'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'number'}]}, 'type': 'array'}, {'type': 'null'}]},
+    'list[list[str | int | float | bool | None]]': {
+        'items': {
+            'items': {'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'number'}, {'type': 'boolean'}, {'type': 'null'}]},
+            'type': 'array',
+        },
+        'type': 'array',
+    },
+    'list[list[int | float | str]]': {
+        'items': {
+            'items': {'anyOf': [{'type': 'integer'}, {'type': 'number'}, {'type': 'string'}]},
+            'type': 'array',
+        },
+        'type': 'array',
+    },
+    'list[list[str | int | float]] | None': {
+        'anyOf': [
+            {
+                'items': {
+                    'items': {'anyOf': [{'type': 'string'}, {'type': 'integer'}, {'type': 'number'}]},
+                    'type': 'array',
+                },
+                'type': 'array',
+            },
+            {'type': 'null'},
+        ]
+    },
     'list[Any]': {'items': {}, 'type': 'array'},
     'dict[str, Any]': {'additionalProperties': True, 'type': 'object'},
     'dict[str, Any] | None': {'anyOf': [{'additionalProperties': True, 'type': 'object'}, {'type': 'null'}]},
@@ -436,33 +496,54 @@ async def _call_with_strict_validation_and_offload(
     if fn_is_async:
         return await fn(**arguments_parsed_dict)
     # In-process tools can share cached ArcPy objects and environment state.
-    # Keep them on the server thread; only an explicitly routed IPC call is
-    # safe to run on a worker, since ArcPy stays in the Pro host process.
-    offload = getattr(fn, '__arcgis_should_offload__', None)
-    if offload is not None and offload(arguments_parsed_dict):
+    # Keep them on the server thread; only an explicitly routed IPC call or
+    # loopback-only tool marked __arcgis_always_offload__ is safe to run on a
+    # worker thread, since ArcPy stays in the Pro host process.
+    raw = getattr(fn, '__arcgis_raw_fn__', fn)
+    should_offload = bool(
+        getattr(fn, '__arcgis_always_offload__', False)
+        or getattr(raw, '__arcgis_always_offload__', False)
+    )
+    if not should_offload:
+        offload = getattr(fn, '__arcgis_should_offload__', None)
+        should_offload = offload is not None and bool(offload(arguments_parsed_dict))
+    if should_offload:
         return await anyio.to_thread.run_sync(partial(fn, **arguments_parsed_dict))
     return fn(**arguments_parsed_dict)
+
+
+def _is_fast_json_native_dict(payload: Any) -> bool:
+    return type(payload) is _JsonNativePreRedactedDict or (isinstance(payload, dict) and _is_json_native(payload))
 
 
 def _convert_structured_result(real_metadata: Any, result: Any) -> Any:
     if isinstance(result, CallToolResult):
         if real_metadata.output_schema is not None and result.structuredContent is not None:
             assert real_metadata.output_model is not None
-            real_metadata.output_model.model_validate(result.structuredContent)
+            if not (
+                real_metadata.output_model is _shared_output_model()
+                and _is_fast_json_native_dict(result.structuredContent)
+            ):
+                real_metadata.output_model.model_validate(result.structuredContent)
         return result
     if isinstance(result, dict):
-        if _is_structured_error_payload(result):
-            validated = real_metadata.output_model.model_validate(result).model_dump(mode='json', by_alias=True)
+        output_model = real_metadata.output_model
+        if output_model is None:
+            validated = result
+        elif output_model is _shared_output_model() and _is_fast_json_native_dict(result):
+            validated = dict(result) if type(result) is _JsonNativePreRedactedDict else result
+        else:
+            validated = output_model.model_validate(result).model_dump(mode='json', by_alias=True)
+        if _is_structured_error_payload(validated):
             return _error_call_tool_result(validated)
-        serialized = json.dumps(result, ensure_ascii=False, separators=(',', ':'), default=str)
+        serialized = json.dumps(validated, ensure_ascii=False, separators=(',', ':'), default=str)
         byte_len = len(serialized.encode('utf-8'))
-        if byte_len > _LARGE_RESULT_TEXT_BYTES:
-            validated = real_metadata.output_model.model_validate(result).model_dump(mode='json', by_alias=True)
-            return CallToolResult(
-                content=[TextContent(type='text', text=_compact_summary_text(validated, byte_len))],
-                structuredContent=validated,
-                isError=False,
-            )
+        text = serialized if byte_len <= _LARGE_RESULT_TEXT_BYTES else _compact_summary_text(validated, byte_len)
+        return CallToolResult(
+            content=[TextContent(type='text', text=text)],
+            structuredContent=validated,
+            isError=False,
+        )
     return real_metadata.convert_result(result)
 
 

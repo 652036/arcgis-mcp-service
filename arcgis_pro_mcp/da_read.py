@@ -322,6 +322,7 @@ def distinct_values(arcpy: Any, dataset_path: str, field_name: str, where_clause
         raise RuntimeError('不支持对几何/栅格字段做 distinct')
     seen: set[Any] = set()
     ordered: list[Any] = []
+    # Count source rows before deduplication so the scan budget also applies to repeated values.
     with arcpy.da.SearchCursor(dataset_path, [fn], w or None) as cur:
         for row in itertools.islice(cur, mscan):
             v = row[0]

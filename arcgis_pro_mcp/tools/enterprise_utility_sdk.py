@@ -91,84 +91,84 @@ def arcgis_pro_add_global_ids(dataset_paths: list[str], confirm: bool=False, con
     result = _srv.schema_maintenance.add_global_ids(_srv._arcpy(), dataset_paths, confirm=confirm, confirm_dataset_paths=confirm_dataset_paths)
     result['ok'] = True
     return _srv._json_dumps(result)
-@tool(name='arcgis_pro_sdk_bridge_status', description='发现可选 ArcGIS Pro SDK Add-In 并读取脱敏状态；不会返回 bearer token 或 lease secret。')
+@tool(name='arcgis_pro_sdk_bridge_status', description='发现可选 ArcGIS Pro SDK Add-In 并读取脱敏状态；不会返回 bearer token 或 lease secret。', offload=True)
 def arcgis_pro_sdk_bridge_status(process_id: int=0) -> str:
     return _srv._json_dumps(_srv.sdk_bridge.bridge_status(process_id))
-@tool(name='arcgis_pro_sdk_acquire_project_lease', description='为一个精确已保存 .aprx 获取 SDK 独占短租约，返回不透明的进程内 session 引用。')
+@tool(name='arcgis_pro_sdk_acquire_project_lease', description='为一个精确已保存 .aprx 获取 SDK 独占短租约，返回不透明的进程内 session 引用。', offload=True)
 def arcgis_pro_sdk_acquire_project_lease(expected_project_uri: str, process_id: int=0, ttl_seconds: int=45) -> str:
     return _srv._json_dumps(_srv.sdk_bridge.acquire_lease(expected_project_uri, process_id=process_id, ttl_seconds=ttl_seconds))
-@tool(name='arcgis_pro_sdk_renew_project_lease', description='续期 SDK 工程租约；工程切换、过期或 Add-In 重启会失败关闭。')
+@tool(name='arcgis_pro_sdk_renew_project_lease', description='续期 SDK 工程租约；工程切换、过期或 Add-In 重启会失败关闭。', offload=True)
 def arcgis_pro_sdk_renew_project_lease(sdk_session_ref: str) -> str:
     return _srv._json_dumps(_srv.sdk_bridge.renew_lease(sdk_session_ref))
-@tool(name='arcgis_pro_sdk_release_project_lease', description='释放 SDK 工程租约并销毁 MCP 进程内的不透明会话引用。')
+@tool(name='arcgis_pro_sdk_release_project_lease', description='释放 SDK 工程租约并销毁 MCP 进程内的不透明会话引用。', offload=True)
 def arcgis_pro_sdk_release_project_lease(sdk_session_ref: str) -> str:
     return _srv._json_dumps(_srv.sdk_bridge.release_lease(sdk_session_ref))
-@tool(name='arcgis_pro_sdk_wait_events', description='长轮询 SDK 原生事件：活动视图、相机、选择、DrawComplete、编辑和工程开关。')
+@tool(name='arcgis_pro_sdk_wait_events', description='长轮询 SDK 原生事件：活动视图、相机、选择、DrawComplete、编辑和工程开关。', offload=True)
 def arcgis_pro_sdk_wait_events(sdk_session_ref: str, after: int=0, limit: int=128, wait_ms: int=30000) -> str:
     return _srv._json_dumps(_srv.sdk_bridge.wait_events(sdk_session_ref, after=after, limit=limit, wait_ms=wait_ms))
-@tool(name='arcgis_pro_sdk_context', description='读取 SDK 原生活动视图、相机、活动图层、选择摘要、时间与 CAS generations。')
+@tool(name='arcgis_pro_sdk_context', description='读取 SDK 原生活动视图、相机、活动图层、选择摘要、时间与 CAS generations。', offload=True)
 def arcgis_pro_sdk_context(sdk_session_ref: str) -> str:
     return _srv._json_dumps(_srv.sdk_bridge.context_snapshot(sdk_session_ref))
-@tool(name='arcgis_pro_sdk_set_camera', description='用 map/context/WKID compare-and-swap 设置原生 MapView 相机；不猜测或投影坐标。')
+@tool(name='arcgis_pro_sdk_set_camera', description='用 map/context/WKID compare-and-swap 设置原生 MapView 相机；不猜测或投影坐标。', offload=True)
 def arcgis_pro_sdk_set_camera(sdk_session_ref: str, expected_map_uri: str, expected_context_generation: int, expected_spatial_reference_wkid: int, x: float | None=None, y: float | None=None, z: float | None=None, scale: float | None=None, heading: float | None=None, pitch: float | None=None, roll: float | None=None, duration_milliseconds: int=0, confirm: bool=False) -> str:
     _srv.require_allow_write()
     return _srv._json_dumps(_srv.sdk_bridge.set_camera(sdk_session_ref, expected_map_uri, expected_context_generation, expected_spatial_reference_wkid, x=x, y=y, z=z, scale=scale, heading=heading, pitch=pitch, roll=roll, duration_milliseconds=duration_milliseconds, confirm=confirm))
-@tool(name='arcgis_pro_sdk_zoom_layer', description='按精确 layer URI 缩放原生 MapView，可只缩放当前选择并保持观察方向。')
+@tool(name='arcgis_pro_sdk_zoom_layer', description='按精确 layer URI 缩放原生 MapView，可只缩放当前选择并保持观察方向。', offload=True)
 def arcgis_pro_sdk_zoom_layer(sdk_session_ref: str, expected_map_uri: str, expected_context_generation: int, layer_uri: str, selected_only: bool=False, duration_milliseconds: int=0, maintain_view_direction: bool=True, confirm: bool=False) -> str:
     _srv.require_allow_write()
     return _srv._json_dumps(_srv.sdk_bridge.zoom_layer(sdk_session_ref, expected_map_uri, expected_context_generation, layer_uri, selected_only=selected_only, duration_milliseconds=duration_milliseconds, maintain_view_direction=maintain_view_direction, confirm=confirm))
-@tool(name='arcgis_pro_sdk_refresh_view', description='请求原生 MapView redraw，并等待同一地图的后续 DrawComplete 或明确报告超时。')
+@tool(name='arcgis_pro_sdk_refresh_view', description='请求原生 MapView redraw，并等待同一地图的后续 DrawComplete 或明确报告超时。', offload=True)
 def arcgis_pro_sdk_refresh_view(sdk_session_ref: str, expected_map_uri: str, expected_context_generation: int, clear_cache: bool=False, wait_milliseconds: int=10000, confirm: bool=False) -> str:
     _srv.require_allow_write()
     return _srv._json_dumps(_srv.sdk_bridge.refresh_view(sdk_session_ref, expected_map_uri, expected_context_generation, clear_cache=clear_cache, wait_milliseconds=wait_milliseconds, confirm=confirm))
-@tool(name='arcgis_pro_sdk_set_active_time', description='设置原生活动 MapView 的 offset-aware 时间范围；起止同时留空时禁用时间。')
+@tool(name='arcgis_pro_sdk_set_active_time', description='设置原生活动 MapView 的 offset-aware 时间范围；起止同时留空时禁用时间。', offload=True)
 def arcgis_pro_sdk_set_active_time(sdk_session_ref: str, expected_map_uri: str, expected_context_generation: int, start_time: str='', end_time: str='', confirm: bool=False) -> str:
     _srv.require_allow_write()
     return _srv._json_dumps(_srv.sdk_bridge.set_active_time(sdk_session_ref, expected_map_uri, expected_context_generation, start_time=start_time, end_time=end_time, confirm=confirm))
-@tool(name='arcgis_pro_sdk_open_table', description='按预期地图中已加载 standalone table 的精确 URI 打开原生表窗格。')
+@tool(name='arcgis_pro_sdk_open_table', description='按预期地图中已加载 standalone table 的精确 URI 打开原生表窗格。', offload=True)
 def arcgis_pro_sdk_open_table(sdk_session_ref: str, expected_map_uri: str, expected_context_generation: int, table_uri: str, confirm: bool=False) -> str:
     _srv.require_allow_write()
     return _srv._json_dumps(_srv.sdk_bridge.open_table(sdk_session_ref, expected_map_uri, expected_context_generation, table_uri, confirm=confirm))
-@tool(name='arcgis_pro_sdk_create_feature', description='用 ArcGIS Pro EditOperation 创建一个 2D 要素，形成原生 Undo 项；字段和几何均受限。')
+@tool(name='arcgis_pro_sdk_create_feature', description='用 ArcGIS Pro EditOperation 创建一个 2D 要素，形成原生 Undo 项；字段和几何均受限。', offload=True)
 def arcgis_pro_sdk_create_feature(sdk_session_ref: str, expected_map_uri: str, expected_context_generation: int, layer_uri: str, expected_edit_generation: int, geometry: dict[str, Any], attributes: dict[str, Any] | None=None, confirm: bool=False) -> str:
     _srv.require_allow_write()
     return _srv._json_dumps(_srv.sdk_bridge.create_feature(sdk_session_ref, expected_map_uri, expected_context_generation, layer_uri, expected_edit_generation, geometry, attributes=attributes, confirm=confirm))
-@tool(name='arcgis_pro_sdk_modify_selected_features', description='用选择 generation/count/OID digest CAS 修改精确选择集，作为一个原生 Undo 编辑。')
+@tool(name='arcgis_pro_sdk_modify_selected_features', description='用选择 generation/count/OID digest CAS 修改精确选择集，作为一个原生 Undo 编辑。', offload=True)
 def arcgis_pro_sdk_modify_selected_features(sdk_session_ref: str, expected_map_uri: str, expected_context_generation: int, layer_uri: str, expected_edit_generation: int, expected_selection_generation: int, expected_count: int, expected_oid_digest: str, attributes: dict[str, Any] | None=None, geometry: dict[str, Any] | None=None, confirm: bool=False) -> str:
     _srv.require_allow_write()
     return _srv._json_dumps(_srv.sdk_bridge.modify_selected_features(sdk_session_ref, expected_map_uri, expected_context_generation, layer_uri, expected_edit_generation, expected_selection_generation, expected_count, expected_oid_digest, attributes=attributes, geometry=geometry, confirm=confirm))
-@tool(name='arcgis_pro_sdk_delete_selected_features', description='删除精确选择集并保留原生 Undo；需要破坏性门禁、四组 CAS 和双重确认。')
+@tool(name='arcgis_pro_sdk_delete_selected_features', description='删除精确选择集并保留原生 Undo；需要破坏性门禁、四组 CAS 和双重确认。', offload=True)
 def arcgis_pro_sdk_delete_selected_features(sdk_session_ref: str, expected_map_uri: str, expected_context_generation: int, layer_uri: str, expected_edit_generation: int, expected_selection_generation: int, expected_count: int, expected_oid_digest: str, confirm: bool=False, confirm_delete_selection: bool=False) -> str:
     _srv.require_allow_destructive()
     return _srv._json_dumps(_srv.sdk_bridge.delete_selected_features(sdk_session_ref, expected_map_uri, expected_context_generation, layer_uri, expected_edit_generation, expected_selection_generation, expected_count, expected_oid_digest, confirm=confirm, confirm_delete_selection=confirm_delete_selection))
-@tool(name='arcgis_pro_sdk_gp_job_submit', description='向 SDK 提交一个严格白名单、路径契约受控且可取消的异步 GP job。')
+@tool(name='arcgis_pro_sdk_gp_job_submit', description='向 SDK 提交一个严格白名单、路径契约受控且可取消的异步 GP job。', offload=True)
 def arcgis_pro_sdk_gp_job_submit(sdk_session_ref: str, tool_name: str, parameters: list[str], environments: dict[str, str] | None=None, confirm: bool=False) -> str:
     _srv.require_allow_write()
     return _srv._json_dumps(_srv.sdk_bridge.start_gp_job(sdk_session_ref, tool_name, parameters, environments, confirm=confirm))
-@tool(name='arcgis_pro_sdk_gp_job_status', description='读取 SDK 异步 GP job 的排队、进度、结果或错误状态。')
+@tool(name='arcgis_pro_sdk_gp_job_status', description='读取 SDK 异步 GP job 的排队、进度、结果或错误状态。', offload=True)
 def arcgis_pro_sdk_gp_job_status(sdk_session_ref: str, job_id: str) -> str:
     return _srv._json_dumps(_srv.sdk_bridge.gp_job_status(sdk_session_ref, job_id))
-@tool(name='arcgis_pro_sdk_gp_job_cancel', description='通过 SDK cancellation token 请求取消一个异步 GP job；需要写入开关和 confirm=true。')
+@tool(name='arcgis_pro_sdk_gp_job_cancel', description='通过 SDK cancellation token 请求取消一个异步 GP job；需要写入开关和 confirm=true。', offload=True)
 def arcgis_pro_sdk_gp_job_cancel(sdk_session_ref: str, job_id: str, confirm: bool=False) -> str:
     _srv.require_allow_write()
     return _srv._json_dumps(_srv.sdk_bridge.cancel_gp_job(sdk_session_ref, job_id, confirm=confirm))
-@tool(name='arcgis_pro_sdk_edit_status', description='读取 SDK 原生未保存编辑及活动地图 Undo/Redo 可用状态。')
+@tool(name='arcgis_pro_sdk_edit_status', description='读取 SDK 原生未保存编辑及活动地图 Undo/Redo 可用状态。', offload=True)
 def arcgis_pro_sdk_edit_status(sdk_session_ref: str) -> str:
     return _srv._json_dumps(_srv.sdk_bridge.edit_status(sdk_session_ref))
 
 def _sdk_edit_command(sdk_session_ref: str, command: str, expected_edit_generation: int, expected_map_uri: str, confirm: bool) -> str:
     _srv.require_allow_write()
     return _srv._json_dumps(_srv.sdk_bridge.edit_command(sdk_session_ref, command, expected_edit_generation=expected_edit_generation, expected_map_uri=expected_map_uri, confirm=confirm))
-@tool(name='arcgis_pro_sdk_edit_undo', description='执行活动地图原生 Undo；需要 SDK 编辑开关、有效租约和 confirm=true。')
+@tool(name='arcgis_pro_sdk_edit_undo', description='执行活动地图原生 Undo；需要 SDK 编辑开关、有效租约和 confirm=true。', offload=True)
 def arcgis_pro_sdk_edit_undo(sdk_session_ref: str, expected_edit_generation: int, expected_map_uri: str, confirm: bool=False) -> str:
     return _srv._sdk_edit_command(sdk_session_ref, 'undo', expected_edit_generation, expected_map_uri, confirm)
-@tool(name='arcgis_pro_sdk_edit_redo', description='执行活动地图原生 Redo；需要 SDK 编辑开关、有效租约和 confirm=true。')
+@tool(name='arcgis_pro_sdk_edit_redo', description='执行活动地图原生 Redo；需要 SDK 编辑开关、有效租约和 confirm=true。', offload=True)
 def arcgis_pro_sdk_edit_redo(sdk_session_ref: str, expected_edit_generation: int, expected_map_uri: str, confirm: bool=False) -> str:
     return _srv._sdk_edit_command(sdk_session_ref, 'redo', expected_edit_generation, expected_map_uri, confirm)
-@tool(name='arcgis_pro_sdk_edit_save', description='保存当前工程中的待提交数据编辑；需要 SDK 编辑开关和 confirm=true。')
+@tool(name='arcgis_pro_sdk_edit_save', description='保存当前工程中的待提交数据编辑；需要 SDK 编辑开关和 confirm=true。', offload=True)
 def arcgis_pro_sdk_edit_save(sdk_session_ref: str, expected_edit_generation: int, confirm: bool=False) -> str:
     return _srv._sdk_edit_command(sdk_session_ref, 'save', expected_edit_generation, '', confirm)
-@tool(name='arcgis_pro_sdk_edit_discard', description='丢弃当前工程中的全部待保存数据编辑；需要破坏性开关及 confirm=true。')
+@tool(name='arcgis_pro_sdk_edit_discard', description='丢弃当前工程中的全部待保存数据编辑；需要破坏性开关及 confirm=true。', offload=True)
 def arcgis_pro_sdk_edit_discard(sdk_session_ref: str, expected_edit_generation: int, confirm: bool=False, confirm_discard_all: bool=False) -> str:
     _srv.require_allow_destructive()
     return _srv._json_dumps(_srv.sdk_bridge.edit_command(sdk_session_ref, 'discard', expected_edit_generation=expected_edit_generation, confirm=confirm, confirm_discard_all=confirm_discard_all))

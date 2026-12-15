@@ -72,20 +72,21 @@ internal sealed class ProjectLeaseManager
         }
     }
 
-    internal async Task<LeaseSnapshot> ValidateAsync(string? serverSessionId, string? leaseId, bool renew)
+    internal LeaseSnapshot ValidateInMemory(string? serverSessionId, string? leaseId)
     {
         RequireServerSession(serverSessionId);
-
-        LeaseSnapshot candidate;
         lock (_gate)
         {
-            candidate = RequireCurrentLeaseLocked(leaseId);
+            return RequireCurrentLeaseLocked(leaseId);
         }
+    }
 
-        var currentProjectUri = await ProContext.CaptureProjectUriAsync().ConfigureAwait(false);
+    internal LeaseSnapshot ConfirmProjectUri(LeaseSnapshot candidate, string? rawProjectUri, bool renew = false)
+    {
+        var currentProjectUri = ProjectIdentity.Canonicalize(rawProjectUri);
         lock (_gate)
         {
-            var latest = RequireCurrentLeaseLocked(leaseId);
+            var latest = RequireCurrentLeaseLocked(candidate.LeaseId);
             if (latest.Generation != candidate.Generation)
             {
                 throw new ApiException(409, "lease_changed", "The project lease changed.");
@@ -105,6 +106,13 @@ internal sealed class ProjectLeaseManager
 
             return _lease ?? latest;
         }
+    }
+
+    internal async Task<LeaseSnapshot> ValidateAsync(string? serverSessionId, string? leaseId, bool renew)
+    {
+        var candidate = ValidateInMemory(serverSessionId, leaseId);
+        var currentProjectUri = await ProContext.CaptureProjectUriAsync().ConfigureAwait(false);
+        return ConfirmProjectUri(candidate, currentProjectUri, renew);
     }
 
     internal void Release(string? serverSessionId, string? leaseId)

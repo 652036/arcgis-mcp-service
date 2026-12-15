@@ -135,7 +135,10 @@ DEFAULT_MAX_PROJECT_CACHE = 16
 def _json_dumps(data: Any) -> Any:
     """Redact once and return pre-redacted object inside MCP calls or indented JSON string."""
     if tool_protocol.is_in_structured_tool():
-        return tool_protocol.pre_redacted_payload(_redact_text_values(data, json_compatible=True))
+        return tool_protocol.pre_redacted_payload(
+            _redact_text_values(data, json_compatible=True),
+            json_native=True,
+        )
     return json.dumps(_redact_text_values(data), ensure_ascii=False, indent=2, default=str)
 
 def _parse_iso_datetime(value: str, label: str) -> datetime:
@@ -498,6 +501,38 @@ def _refresh_layer_after_window_change(arcpy: Any, aprx_path: str, layer: Any) -
         return False
     try:
         refresh(layer_name)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            f"选择已应用并验证，但 ArcGIS Pro 图层刷新失败；结果可能已经生效，请先检查窗口状态，不要自动重试：{_safe_error(exc, 300)}"
+        ) from exc
+    return True
+
+
+def _refresh_layers_after_window_change(arcpy: Any, aprx_path: str, layers: list[Any]) -> bool:
+    if not is_current_project_token(aprx_path):
+        return False
+    refresh = getattr(arcpy, "RefreshLayer", None)
+    if not callable(refresh):
+        return False
+    layer_names = list(
+        dict.fromkeys(
+            name
+            for layer in layers
+            if (name := str(getattr(layer, "name", "")).strip())
+        )
+    )
+    if not layer_names:
+        return False
+    try:
+        refresh(layer_names)
+    except TypeError:
+        for name in layer_names:
+            try:
+                refresh(name)
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"选择已应用并验证，但 ArcGIS Pro 图层刷新失败；结果可能已经生效，请先检查窗口状态，不要自动重试：{_safe_error(exc, 300)}"
+                ) from exc
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(
             f"选择已应用并验证，但 ArcGIS Pro 图层刷新失败；结果可能已经生效，请先检查窗口状态，不要自动重试：{_safe_error(exc, 300)}"

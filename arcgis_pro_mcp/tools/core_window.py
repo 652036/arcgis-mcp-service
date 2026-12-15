@@ -39,23 +39,23 @@ def arcgis_pro_environment_info() -> str:
     info['registered_tool_count'] = len(_srv.mcp._tool_manager._tools)
     info.update(_srv._window_status_fields())
     return _srv._json_dumps(info)
-@tool(name='arcgis_pro_window_status', description='读取实时窗口宿主的工程、活动视图、队列、忙碌状态和会话标识，不修改工程。')
+@tool(name='arcgis_pro_window_status', description='读取实时窗口宿主的工程、活动视图、队列、忙碌状态和会话标识，不修改工程。', offload=True)
 def arcgis_pro_window_status(process_id: int=0, window_id: str='') -> str:
     if not process_id and (not window_id):
         return _srv._json_dumps(_srv._window_status_fields(confirm_target=True))
     from arcgis_pro_mcp.pro_attach import host_status
     return _srv._json_dumps(host_status(confirm_target=True, process_id=process_id, window_id=window_id))
-@tool(name='arcgis_pro_list_windows', description='列出所有已接入的 ArcGIS Pro 窗口、进程号、工程和就绪状态；不泄露鉴权材料。')
+@tool(name='arcgis_pro_list_windows', description='列出所有已接入的 ArcGIS Pro 窗口、进程号、工程和就绪状态；不泄露鉴权材料。', offload=True)
 def arcgis_pro_list_windows() -> str:
     from arcgis_pro_mcp.pro_attach import list_windows
     return _srv._json_dumps(list_windows())
-@tool(name='arcgis_pro_select_window', description='为 CURRENT 选择并确认唯一窗口；支持进程号、窗口标识和预期工程匹配，不修改工程。')
+@tool(name='arcgis_pro_select_window', description='为 CURRENT 选择并确认唯一窗口；支持进程号、窗口标识和预期工程匹配，不修改工程。', offload=True)
 def arcgis_pro_select_window(process_id: int=0, window_id: str='', expected_project: str='') -> str:
     from arcgis_pro_mcp.pro_attach import select_window
     if expected_project:
         expected_project = _srv.validate_project_path(expected_project, 'expected_project')
     return _srv._json_dumps(select_window(process_id, window_id, expected_project))
-@tool(name='arcgis_pro_detach_window', description='安全停止当前 ArcGIS Pro 窗口宿主；需要开启写入权限。')
+@tool(name='arcgis_pro_detach_window', description='安全停止当前 ArcGIS Pro 窗口宿主；需要开启写入权限。', offload=True)
 def arcgis_pro_detach_window(process_id: int=0) -> str:
     from arcgis_pro_mcp.pro_attach import window_scope
     with window_scope(process_id=process_id):
@@ -515,7 +515,7 @@ def arcgis_pro_list_temporary_views() -> str:
 def arcgis_pro_project_cache_status() -> str:
     values = _srv._cache_keys_snapshot()
     return _srv._json_dumps({'ok': True, 'cached_project_count': len(values), 'max_cache_size': _srv._PROJECT_CACHE_MAX_SIZE, 'cache_keys': values})
-@tool(name='arcgis_pro_window_job_submit', description='向已确认的 CURRENT 窗口宿主异步提交一个带 aprx_path=CURRENT 的工具调用，并返回可查询 request_id。')
+@tool(name='arcgis_pro_window_job_submit', description='向已确认的 CURRENT 窗口宿主异步提交一个带 aprx_path=CURRENT 的工具调用，并返回可查询 request_id。', offload=True)
 def arcgis_pro_window_job_submit(tool_name: str, arguments: dict[str, Any], idempotency_key: str='') -> str:
     if tool_name in {'arcgis_pro_window_job_submit', 'arcgis_pro_window_job_status', 'arcgis_pro_window_job_cancel', 'arcgis_pro_window_wait_for_change', 'arcgis_pro_detach_window'}:
         raise RuntimeError('该宿主控制工具不能作为异步子任务提交')
@@ -534,17 +534,17 @@ def arcgis_pro_window_job_submit(tool_name: str, arguments: dict[str, Any], idem
     validated_arguments = _srv._validate_tool_arguments(tool_name, registered_tool, arguments)
     from arcgis_pro_mcp.pro_attach import submit_host_job
     return _srv._json_dumps(submit_host_job(tool_name, validated_arguments, idempotency_key))
-@tool(name='arcgis_pro_window_job_status', description='读取窗口宿主保留的异步或超时任务终态、错误及结构化结果。')
+@tool(name='arcgis_pro_window_job_status', description='读取窗口宿主保留的异步或超时任务终态、错误及结构化结果。', offload=True)
 def arcgis_pro_window_job_status(request_id: str, process_id: int=0) -> str:
     from arcgis_pro_mcp.pro_attach import host_job_status, window_scope
     with window_scope(process_id=process_id):
         return _srv._json_dumps(host_job_status(request_id))
-@tool(name='arcgis_pro_window_job_cancel', description='取消尚未开始的窗口任务；Python 宿主对已运行本地 GP 仅报告 cancel_requested，可靠取消需 SDK。')
+@tool(name='arcgis_pro_window_job_cancel', description='取消尚未开始的窗口任务；Python 宿主对已运行本地 GP 仅报告 cancel_requested，可靠取消需 SDK。', offload=True)
 def arcgis_pro_window_job_cancel(request_id: str, process_id: int=0) -> str:
     from arcgis_pro_mcp.pro_attach import cancel_host_job, window_scope
     with window_scope(process_id=process_id):
         return _srv._json_dumps(cancel_host_job(request_id))
-@tool(name='arcgis_pro_window_wait_for_change', description='长轮询 CURRENT 工程、活动视图、相机和选择集 revision；Python 源不声称提供 DrawComplete。')
+@tool(name='arcgis_pro_window_wait_for_change', description='长轮询 CURRENT 工程、活动视图、相机和选择集 revision；Python 源不声称提供 DrawComplete。', offload=True)
 def arcgis_pro_window_wait_for_change(after_revision: int=0, timeout_ms: int=30000, process_id: int=0) -> str:
     from arcgis_pro_mcp.pro_attach import wait_for_window_change, window_scope
     with window_scope(process_id=process_id):
