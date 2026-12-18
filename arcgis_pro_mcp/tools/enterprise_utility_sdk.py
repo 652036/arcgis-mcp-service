@@ -4,13 +4,13 @@ from __future__ import annotations
 from typing import Any
 
 from arcgis_pro_mcp.tools._registry import SERVER_PROXY as _srv
-from arcgis_pro_mcp.tools._registry import tool
+from arcgis_pro_mcp.tools._registry import clamp_list_items, tool
 
 SERVER_EXPORTS: tuple[str, ...] = ('_sdk_edit_command', '_utility_network_source')
 
 @tool(name='arcgis_pro_list_versions', description='列出受控 .sde 或精确白名单 FeatureServer 中当前用户可见的版本及属性。')
-def arcgis_pro_list_versions(workspace_path: str) -> str:
-    result = _srv.enterprise_gdb.list_versions(_srv._arcpy(), workspace_path)
+def arcgis_pro_list_versions(workspace_path: str, max_items: int=200) -> str:
+    result = _srv.enterprise_gdb.list_versions(_srv._arcpy(), workspace_path, max_items=clamp_list_items(max_items))
     result['ok'] = True
     return _srv._json_dumps(result)
 @tool(name='arcgis_pro_create_version', description='在企业地理数据库或精确白名单分支版本服务中创建命名版本；需要企业写门。')

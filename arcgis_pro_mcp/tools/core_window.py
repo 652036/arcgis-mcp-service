@@ -113,7 +113,7 @@ def _detach_selected_window() -> str:
         return _srv._json_dumps({'ok': True, 'detach_requested': True, 'detached': False, 'state': 'STOPPING', 'reason': '宿主仍在完成已开始的调用；不要自动重试该写操作', 'host_response': result})
     finally:
         clear_window_target(process_id=target_pid, session_id=session_id, endpoint_base=target_base)
-@tool(name='arcgis_pro_server_capabilities', description='读取服务策略开关、根目录配置、窗口状态与工具能力目录；MCP 默认返回精简策略与分类计数，显式传 compact=false / include_tool_list=true / include_tool_policy=true 可按需展开，单工具详情可通过 arcgis_pro_tool_info(name=...) 查询。')
+@tool(name='arcgis_pro_server_capabilities', description='读取服务策略开关、根目录配置、窗口状态与工具能力目录；MCP 默认返回精简策略与分类计数，显式传 compact=false / include_tool_list=true / include_tool_policy=true 可按需展开，单工具详情可通过 arcgis_pro_tool_info(name=...) 查询。', offload=True)
 def arcgis_pro_server_capabilities(compact: bool | None=None, include_tool_list: bool | None=None, include_tool_policy: bool | None=None) -> str:
     write = _srv.writes_allowed()
     in_mcp = _srv.tool_protocol.is_in_structured_tool()

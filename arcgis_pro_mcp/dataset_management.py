@@ -16,6 +16,7 @@ from arcgis_pro_mcp.paths import (
     validate_gp_output_path,
     validate_input_path_optional,
 )
+from arcgis_pro_mcp.tools._registry import clamp_list_items
 
 _FIELD_TYPES = frozenset({'SHORT', 'LONG', 'BIGINTEGER', 'FLOAT', 'DOUBLE', 'TEXT', 'DATE', 'DATEONLY', 'TIMEONLY', 'TIMESTAMPOFFSET', 'BLOB', 'GUID'})
 _DOMAIN_TYPES = frozenset({'CODED', 'RANGE'})
@@ -128,26 +129,48 @@ def _serialize_subtypes(values: dict[Any, dict[str, Any]]) -> list[dict[str, Any
         rows.append({'code': code, 'name': details.get('Name'), 'is_default': bool(details.get('Default')), 'subtype_field': details.get('SubtypeField'), 'field_values': field_values})
     return rows
 
-def list_subtypes(arcpy: Any, dataset_path: str) -> dict[str, Any]:
+def list_subtypes(arcpy: Any, dataset_path: str, max_items: int=200) -> dict[str, Any]:
     path = validate_input_path_optional(dataset_path, 'dataset_path')
     _require_exists(arcpy, path, 'dataset_path')
     list_fn = getattr(getattr(arcpy, 'da', None), 'ListSubtypes', None)
     if not callable(list_fn):
         raise RuntimeError('当前 arcpy.da 不支持 ListSubtypes')
-    return {'dataset_path': path, 'subtypes': _serialize_subtypes(list_fn(path) or {})}
+    cap = clamp_list_items(max_items)
+    all_subtypes = _serialize_subtypes(list_fn(path) or {})
+    total_count = len(all_subtypes)
+    subtypes = all_subtypes[:cap]
+    return {'dataset_path': path, 'subtypes': subtypes, 'total_count': total_count, 'truncated': total_count > len(subtypes)}
 
-def list_domains(arcpy: Any, workspace_path: str) -> dict[str, Any]:
+def list_domains(arcpy: Any, workspace_path: str, max_items: int=200, max_coded_values: int=200) -> dict[str, Any]:
     workspace = validate_input_path_optional(workspace_path, 'workspace_path')
     _require_exists(arcpy, workspace, 'workspace_path')
     list_fn = getattr(getattr(arcpy, 'da', None), 'ListDomains', None)
     if not callable(list_fn):
         raise RuntimeError('当前 arcpy.da 不支持 ListDomains')
+    cap = clamp_list_items(max_items)
+    coded_cap = clamp_list_items(max_coded_values)
+    raw_domains = list(list_fn(workspace) or [])
+    total_count = len(raw_domains)
     domains: list[dict[str, Any]] = []
-    for domain in list_fn(workspace) or []:
+    for domain in raw_domains[:cap]:
         coded_values = getattr(domain, 'codedValues', None)
         value_range = getattr(domain, 'range', None)
-        domains.append({'name': getattr(domain, 'name', None), 'description': getattr(domain, 'description', None), 'field_type': getattr(domain, 'type', None), 'domain_type': getattr(domain, 'domainType', None), 'owner': getattr(domain, 'owner', None), 'split_policy': getattr(domain, 'splitPolicy', None), 'merge_policy': getattr(domain, 'mergePolicy', None), 'coded_values': [{'code': code, 'description': description} for code, description in (coded_values or {}).items()], 'range': list(value_range) if value_range is not None else None})
-    return {'workspace_path': workspace, 'domains': domains}
+        coded_items = list((coded_values or {}).items())
+        coded_value_count = len(coded_items)
+        domains.append({
+            'name': getattr(domain, 'name', None),
+            'description': getattr(domain, 'description', None),
+            'field_type': getattr(domain, 'type', None),
+            'domain_type': getattr(domain, 'domainType', None),
+            'owner': getattr(domain, 'owner', None),
+            'split_policy': getattr(domain, 'splitPolicy', None),
+            'merge_policy': getattr(domain, 'mergePolicy', None),
+            'coded_values': [{'code': code, 'description': description} for code, description in coded_items[:coded_cap]],
+            'coded_value_count': coded_value_count,
+            'coded_values_truncated': coded_value_count > coded_cap,
+            'range': list(value_range) if value_range is not None else None,
+        })
+    return {'workspace_path': workspace, 'domains': domains, 'total_count': total_count, 'truncated': total_count > len(domains)}
 
 def run_create_domain(arcpy: Any, workspace_path: str, domain_name: str, domain_description: str, field_type: str, domain_type: str='CODED', split_policy: str='DEFAULT', merge_policy: str='DEFAULT') -> list[str]:
     require_allow_write()

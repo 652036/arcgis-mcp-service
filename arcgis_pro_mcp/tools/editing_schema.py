@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from arcgis_pro_mcp.tools._registry import SERVER_PROXY as _srv
-from arcgis_pro_mcp.tools._registry import call_arcpy, call_gp_out, tool
+from arcgis_pro_mcp.tools._registry import call_arcpy, call_gp_out, clamp_list_items, tool
 
 
 @tool(name='arcgis_pro_gp_validate_topology')
@@ -31,11 +31,11 @@ def arcgis_pro_edit_workspace_preflight(operations: list[dict[str, Any]]) -> str
 def arcgis_pro_edit_workspace_apply(operations: list[dict[str, Any]], edit_token: str) -> str:
     return call_arcpy('editing', 'workspace_edit_apply', operations, edit_token)
 @tool(name='arcgis_pro_list_domains', description='列出工作空间中的编码值域和范围域及其策略。')
-def arcgis_pro_list_domains(workspace_path: str) -> str:
-    return call_arcpy('dataset_management', 'list_domains', workspace_path)
+def arcgis_pro_list_domains(workspace_path: str, max_items: int=200, max_coded_values: int=200) -> str:
+    return call_arcpy('dataset_management', 'list_domains', workspace_path, max_items=clamp_list_items(max_items), max_coded_values=clamp_list_items(max_coded_values))
 @tool(name='arcgis_pro_list_subtypes', description='列出数据集子类型、默认子类型以及逐字段默认值和值域。')
-def arcgis_pro_list_subtypes(dataset_path: str) -> str:
-    return call_arcpy('dataset_management', 'list_subtypes', dataset_path)
+def arcgis_pro_list_subtypes(dataset_path: str, max_items: int=200) -> str:
+    return call_arcpy('dataset_management', 'list_subtypes', dataset_path, max_items=clamp_list_items(max_items))
 @tool(name='arcgis_pro_create_domain', description='在地理数据库中创建编码值域或范围域；需要写入开关和方案锁。')
 def arcgis_pro_create_domain(workspace_path: str, domain_name: str, domain_description: str, field_type: str, domain_type: str='CODED', split_policy: str='DEFAULT', merge_policy: str='DEFAULT') -> str:
     return _srv._json_dumps({'messages': _srv.dataset_management.run_create_domain(_srv._arcpy(), workspace_path, domain_name, domain_description, field_type, domain_type, split_policy, merge_policy)})
@@ -155,8 +155,8 @@ def arcgis_pro_validate_topology(topology_path: str, extent: str='') -> str:
 def arcgis_pro_export_topology_errors(topology_path: str, output_path: str, output_name: str) -> str:
     return call_arcpy('dataset_management', 'run_export_topology_errors', topology_path, output_path, output_name)
 @tool(name='arcgis_pro_list_attribute_rules', description='读取数据集的属性规则清单、类型、触发器、子类型和校验属性，不修改方案。')
-def arcgis_pro_list_attribute_rules(dataset_path: str) -> str:
-    return call_arcpy('data_integrity', 'list_attribute_rules', dataset_path)
+def arcgis_pro_list_attribute_rules(dataset_path: str, max_items: int=200) -> str:
+    return call_arcpy('data_integrity', 'list_attribute_rules', dataset_path, max_items=clamp_list_items(max_items))
 @tool(name='arcgis_pro_export_attribute_rules', description='将属性规则导出为 EXPORT_ROOT 内的新 CSV；拒绝覆盖已有文件。')
 def arcgis_pro_export_attribute_rules(dataset_path: str, output_csv: str) -> str:
     return call_arcpy('data_integrity', 'export_attribute_rules', dataset_path, output_csv)
@@ -179,8 +179,8 @@ def arcgis_pro_create_field_group(dataset_path: str, field_group_name: str, fiel
 def arcgis_pro_delete_field_group(dataset_path: str, field_group_name: str, expected_dataset: str, confirmation: str) -> str:
     return call_arcpy('data_integrity', 'delete_field_group', dataset_path, field_group_name, expected_dataset=expected_dataset, confirmation=confirmation)
 @tool(name='arcgis_pro_list_contingent_values', description='读取条件值清单，可按精确字段组和 subtype code 筛选，不修改方案。')
-def arcgis_pro_list_contingent_values(dataset_path: str, field_group_name: str='', subtype_code: int | None=None) -> str:
-    return call_arcpy('data_integrity', 'list_contingent_values', dataset_path, field_group_name, subtype_code)
+def arcgis_pro_list_contingent_values(dataset_path: str, field_group_name: str='', subtype_code: int | None=None, max_items: int=200) -> str:
+    return call_arcpy('data_integrity', 'list_contingent_values', dataset_path, field_group_name, subtype_code, max_items=clamp_list_items(max_items))
 @tool(name='arcgis_pro_add_contingent_value', description='添加 ANY/NULL/CODED_VALUE/RANGE 条件值并核验唯一新增项；需要方案变更双门、目标精确回显和固定确认短语。')
 def arcgis_pro_add_contingent_value(dataset_path: str, field_group_name: str, values: list[dict[str, Any]], expected_dataset: str, confirmation: str, subtype: str='', retired: bool=False) -> str:
     return call_arcpy('data_integrity', 'add_contingent_value', dataset_path, field_group_name, values, expected_dataset=expected_dataset, confirmation=confirmation, subtype=subtype, retired=retired)

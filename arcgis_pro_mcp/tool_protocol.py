@@ -19,7 +19,7 @@ from arcgis_pro_mcp._tool_catalog import (
     TOOL_DESCRIPTIONS,
     describe_parameter,
 )
-from arcgis_pro_mcp.redaction import redact_text_values, safe_error
+from arcgis_pro_mcp.redaction import redact_text, redact_text_values, safe_error
 
 _LARGE_RESULT_TEXT_BYTES = 16 * 1024
 _TOOL_INFO_DEFAULT_LIMIT = 50
@@ -190,7 +190,66 @@ def _coerce_structured_result(value: Any) -> dict[str, Any]:
     return {'ok': True} if value is None else {'ok': True, 'result': redact_text_values(value)}
 
 def _is_structured_error_payload(payload: Any) -> bool:
-    return isinstance(payload, dict) and (payload.get('ok') is False or 'error' in payload)
+    if not isinstance(payload, dict):
+        return False
+    if payload.get('ok') is False:
+        return True
+    err = payload.get('error')
+    return err is not None and err != ''
+
+
+def _format_message_dict(item: dict[str, Any]) -> str:
+    body = item.get('text')
+    if body is None or (isinstance(body, str) and not body.strip()):
+        body = item.get('message')
+    body_text = str(body).strip() if body is not None else ''
+    severity = item.get('severity')
+    severity_text = '' if severity is None else str(severity).strip()
+    if severity_text and body_text:
+        rendered = f'[{severity_text}] {body_text}'
+    elif body_text:
+        rendered = body_text
+    elif severity_text:
+        rendered = f'[{severity_text}]'
+    else:
+        rendered = json.dumps(item, ensure_ascii=False, separators=(',', ':'), default=str)
+    return redact_text(rendered)
+
+
+def _normalize_structured_messages(payload: dict[str, Any]) -> dict[str, Any]:
+    if 'messages' not in payload:
+        return payload
+    raw_messages = payload['messages']
+    if isinstance(raw_messages, list) and all(type(item) is str for item in raw_messages):
+        return payload
+    out = dict(payload)
+    if raw_messages is None:
+        out['messages'] = []
+        return out
+    if isinstance(raw_messages, str):
+        out['messages'] = [redact_text(line.strip()) for line in raw_messages.splitlines() if line.strip()]
+        return out
+    if isinstance(raw_messages, dict):
+        out['messages'] = [_format_message_dict(raw_messages)]
+        out.setdefault('message_details', [redact_text_values(raw_messages)])
+        return out
+    if isinstance(raw_messages, (list, tuple)):
+        normalized: list[str] = []
+        details: list[dict[str, Any]] = []
+        for item in raw_messages:
+            if isinstance(item, dict):
+                normalized.append(_format_message_dict(item))
+                details.append(redact_text_values(item))
+            elif isinstance(item, str):
+                normalized.append(redact_text(item))
+            elif item is not None:
+                normalized.append(redact_text(str(item)))
+        out['messages'] = normalized
+        if details:
+            out.setdefault('message_details', details)
+        return out
+    out['messages'] = [redact_text(str(raw_messages))]
+    return out
 
 
 def _compact_summary_text(payload: dict[str, Any], payload_bytes: int) -> str:
@@ -226,6 +285,7 @@ def _error_call_tool_result(payload: dict[str, Any]) -> CallToolResult:
         normalized = payload
     else:
         normalized = _shared_output_model().model_validate(payload).model_dump(mode='json', by_alias=True)
+    normalized = _normalize_structured_messages(normalized)
     serialized = json.dumps(normalized, ensure_ascii=False, separators=(',', ':'), default=str)
     byte_len = len(serialized.encode('utf-8'))
     text = serialized if byte_len <= _LARGE_RESULT_TEXT_BYTES else _compact_summary_text(normalized, byte_len)
@@ -534,6 +594,7 @@ def _convert_structured_result(real_metadata: Any, result: Any) -> Any:
             validated = dict(result) if type(result) is _JsonNativePreRedactedDict else result
         else:
             validated = output_model.model_validate(result).model_dump(mode='json', by_alias=True)
+        validated = _normalize_structured_messages(validated)
         if _is_structured_error_payload(validated):
             return _error_call_tool_result(validated)
         serialized = json.dumps(validated, ensure_ascii=False, separators=(',', ':'), default=str)
