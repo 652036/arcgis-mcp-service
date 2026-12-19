@@ -45,6 +45,7 @@ class UnifyOffloadBoundsSchemasTests(unittest.TestCase):
         self.assertEqual(len(sdk_tools), 22)
 
         loopback_window_tools = (
+            "arcgis_pro_server_capabilities",
             "arcgis_pro_window_status",
             "arcgis_pro_list_windows",
             "arcgis_pro_select_window",
@@ -81,6 +82,7 @@ class UnifyOffloadBoundsSchemasTests(unittest.TestCase):
         server = importlib.import_module("arcgis_pro_mcp.server")
         local_mcp = FastMCP("offload-heartbeat-test")
         for fn in (
+            core_window.arcgis_pro_server_capabilities,
             core_window.arcgis_pro_window_wait_for_change,
             core_window.arcgis_pro_detach_window,
             enterprise_utility_sdk.arcgis_pro_sdk_wait_events,
@@ -90,7 +92,7 @@ class UnifyOffloadBoundsSchemasTests(unittest.TestCase):
             tool_protocol.register_structured_tool(local_mcp, fn, name=spec[0], description=spec[1])
 
         with patch.object(pro_attach, "in_pro_host", return_value=False):
-            self.assertEqual(pro_attach.install_stdio_proxy(local_mcp), 4)
+            self.assertEqual(pro_attach.install_stdio_proxy(local_mcp), 5)
 
         async def _assert_offloaded_with_heartbeats(
             tool_name: str,
@@ -212,6 +214,27 @@ class UnifyOffloadBoundsSchemasTests(unittest.TestCase):
                 _assert_offloaded_with_heartbeats,
                 "arcgis_pro_sdk_bridge_status",
                 {"process_id": 0},
+                entered,
+                release,
+                threads,
+            )
+
+        # 5. arcgis_pro_server_capabilities
+        entered = threading.Event()
+        release = threading.Event()
+        threads = []
+
+        def fake_window_status_fields(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            threads.append(threading.get_ident())
+            entered.set()
+            release.wait(2.0)
+            return {"window_host_attached": False, "host_ready": False}
+
+        with patch.object(server, "_window_status_fields", side_effect=fake_window_status_fields):
+            anyio.run(
+                _assert_offloaded_with_heartbeats,
+                "arcgis_pro_server_capabilities",
+                {"compact": True},
                 entered,
                 release,
                 threads,

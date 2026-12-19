@@ -23,6 +23,7 @@ from arcgis_pro_mcp.paths import (
     validate_input_path_optional,
     validate_output_in_export_root,
 )
+from arcgis_pro_mcp.tools._registry import clamp_list_items
 
 SCHEMA_MUTATION_CONFIRMATION = 'CONFIRM_DATA_INTEGRITY_SCHEMA_MUTATION'
 _RULE_TYPES = frozenset({'CALCULATION', 'CONSTRAINT', 'VALIDATION'})
@@ -156,10 +157,13 @@ def _same_rule_inventory(left: list[dict[str, Any]], right: list[dict[str, Any]]
         return result
     return stable(left) == stable(right)
 
-def list_attribute_rules(arcpy: Any, dataset_path: str) -> dict[str, Any]:
+def list_attribute_rules(arcpy: Any, dataset_path: str, max_items: int=200) -> dict[str, Any]:
     path = _dataset(arcpy, dataset_path)
-    rules = _attribute_rules(arcpy, path)
-    return {'dataset_path': path, 'rules': rules, 'rule_count': len(rules), 'source_api': 'arcpy.Describe(...).attributeRules', 'verified': True}
+    cap = clamp_list_items(max_items)
+    all_rules = _attribute_rules(arcpy, path)
+    total_count = len(all_rules)
+    rules = all_rules[:cap]
+    return {'dataset_path': path, 'rules': rules, 'rule_count': len(rules), 'total_count': total_count, 'truncated': total_count > len(rules), 'source_api': 'arcpy.Describe(...).attributeRules', 'verified': True}
 
 def _export_path(output_path: str, label: str) -> str:
     require_allow_write()
@@ -522,12 +526,15 @@ def _contingent_values(arcpy: Any, dataset_path: str, field_group_name: str='', 
     values = [_contingent_payload(item) for item in raw or []]
     return sorted(values, key=lambda item: str(item['id']))
 
-def list_contingent_values(arcpy: Any, dataset_path: str, field_group_name: str='', subtype_code: int | None=None) -> dict[str, Any]:
+def list_contingent_values(arcpy: Any, dataset_path: str, field_group_name: str='', subtype_code: int | None=None, max_items: int=200) -> dict[str, Any]:
     path = _dataset(arcpy, dataset_path)
     group = _name(field_group_name, 'field_group_name') if field_group_name else ''
     subtype = _integer(subtype_code, 'subtype_code', minimum=0) if subtype_code is not None else None
-    values = _contingent_values(arcpy, path, group, subtype)
-    return {'dataset_path': path, 'field_group_name': group or None, 'subtype_code': subtype, 'contingent_values': values, 'contingent_value_count': len(values), 'source_api': 'arcpy.da.ListContingentValues', 'verified': True}
+    cap = clamp_list_items(max_items)
+    all_values = _contingent_values(arcpy, path, group, subtype)
+    total_count = len(all_values)
+    values = all_values[:cap]
+    return {'dataset_path': path, 'field_group_name': group or None, 'subtype_code': subtype, 'contingent_values': values, 'contingent_value_count': len(values), 'total_count': total_count, 'truncated': total_count > len(values), 'source_api': 'arcpy.da.ListContingentValues', 'verified': True}
 
 def _coded_value(value: Any, label: str) -> str | int | float:
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):

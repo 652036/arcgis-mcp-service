@@ -25,6 +25,7 @@ from arcgis_pro_mcp.paths import (
     validate_input_path_optional,
     validate_new_output_in_export_root,
 )
+from arcgis_pro_mcp.tools._registry import clamp_list_items
 
 _SERVER_ALLOWLIST_ENV = 'ARCGIS_PRO_MCP_SERVER_ALLOWLIST'
 _ACCESS_LEVELS = frozenset({'PRIVATE', 'PUBLIC', 'PROTECTED'})
@@ -139,12 +140,15 @@ def _versions(arcpy: Any, workspace: str) -> tuple[list[dict[str, Any]], bool]:
         raise RuntimeError('当前 ArcPy 不支持 ListVersions')
     return ([{'name': str(item)} for item in list_names(workspace) or []], False)
 
-def list_versions(arcpy: Any, workspace_path: str) -> dict[str, Any]:
+def list_versions(arcpy: Any, workspace_path: str, max_items: int=200) -> dict[str, Any]:
     workspace = _enterprise_workspace(workspace_path)
     if not workspace.lower().startswith('https://'):
         _require_exists(arcpy, workspace, 'workspace_path')
-    versions, detailed = _versions(arcpy, workspace)
-    return {'workspace_path': workspace, 'version_count': len(versions), 'detailed': detailed, 'versions': versions}
+    cap = clamp_list_items(max_items)
+    all_versions, detailed = _versions(arcpy, workspace)
+    total_count = len(all_versions)
+    versions = all_versions[:cap]
+    return {'workspace_path': workspace, 'version_count': len(versions), 'total_count': total_count, 'truncated': total_count > len(versions), 'detailed': detailed, 'versions': versions}
 
 def create_version(arcpy: Any, workspace_path: str, parent_version: str, version_name: str, *, access_permission: str='PRIVATE', description: str='') -> dict[str, Any]:
     require_allow_enterprise_write()
