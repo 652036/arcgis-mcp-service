@@ -6,10 +6,17 @@ Chinese version: [`CHANGELOG.zh-CN.md`](./CHANGELOG.zh-CN.md)
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-22
+
 ### Added
 - `arcgis_pro_raster_info` optionally counts valid pixels in single-band rasters and reports their planar area for projected coordinate systems.
 
+### Changed
+- Load tool modules on demand for the active profile and reuse confirmed window snapshots for repeated requests.
+- Reduce redundant ArcPy cursor and workspace reads. Long refresh waits allow cancellation and lease renewal to proceed.
+
 ### Fixed
+- Normalize MCP responses at the protocol boundary and preserve pagination when a data source cannot apply an offset.
 - Keep the Network Analyst license until the MCP host exits. Returning it after a route, closest facility, OD cost matrix, or service area solve could terminate the ArcGIS Pro 3.6 Python process before the client received a response.
 
 ### Security
