@@ -616,7 +616,7 @@ def arcgis_pro_portal_status(aprx_path: str='') -> str:
     if opened_path:
         result['aprx_path'] = opened_path
     return _srv._json_dumps(result)
-@tool(name='arcgis_pro_get_artifact_digest', description='读取受控导出根内发布工件的 SHA-256 和字节数，用于阶段间完整性核验。')
+@tool(name='arcgis_pro_get_artifact_digest', description='读取受控导出根内发布工件的 SHA-256 和字节数，用于阶段间完整性核验。', offload=True)
 def arcgis_pro_get_artifact_digest(artifact_path: str) -> str:
     result = _srv.publishing.artifact_digest(artifact_path)
     result['ok'] = True

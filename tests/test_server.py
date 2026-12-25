@@ -39,6 +39,71 @@ class ServerToolTests(unittest.TestCase):
         self.assertEqual(payload["project_count"], 2)
         self.assertEqual(set(payload["projects"]), {os.path.normpath(str(first)), os.path.normpath(str(second))})
 
+    def test_list_projects_respects_max_scan_entries_and_reports_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            for idx in range(15):
+                (Path(root) / f"noise_{idx:02d}.txt").touch()
+            nested = Path(root) / "nested"
+            nested.mkdir()
+            (nested / "later.aprx").touch()
+
+            with patch.dict(
+                os.environ,
+                {"ARCGIS_PRO_MCP_PROJECT_ROOTS": root},
+                clear=True,
+            ):
+                truncated_payload = json.loads(
+                    server.arcgis_pro_list_projects(max_items=100, max_scan_entries=5)
+                )
+                full_payload = json.loads(server.arcgis_pro_list_projects(max_items=100))
+
+        self.assertTrue(truncated_payload["truncated"])
+        self.assertEqual(truncated_payload["truncated_reason"], "max_scan_entries")
+        self.assertEqual(truncated_payload["scanned_entries"], 5)
+        self.assertEqual(truncated_payload["max_scan_entries"], 5)
+        self.assertEqual(truncated_payload["project_count"], 0)
+
+        self.assertFalse(full_payload["truncated"])
+        self.assertIsNone(full_payload["truncated_reason"])
+        # 2 directories (root + nested) + 15 noise files + 1 .aprx file = 18 entries
+        self.assertEqual(full_payload["scanned_entries"], 18)
+        self.assertEqual(full_payload["max_scan_entries"], 10000)
+        self.assertEqual(full_payload["project_count"], 1)
+
+    def test_list_projects_reports_max_items_truncation_and_clamps_scan_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            for idx in range(3):
+                (Path(root) / f"proj_{idx}.aprx").touch()
+
+            with patch.dict(
+                os.environ,
+                {"ARCGIS_PRO_MCP_PROJECT_ROOTS": root},
+                clear=True,
+            ):
+                item_capped = json.loads(
+                    server.arcgis_pro_list_projects(max_items=2, max_scan_entries=100)
+                )
+                min_clamped = json.loads(
+                    server.arcgis_pro_list_projects(max_items=10, max_scan_entries=0)
+                )
+                max_clamped = json.loads(
+                    server.arcgis_pro_list_projects(max_items=10, max_scan_entries=999999)
+                )
+
+        self.assertEqual(item_capped["project_count"], 2)
+        self.assertTrue(item_capped["truncated"])
+        self.assertEqual(item_capped["truncated_reason"], "max_items")
+        self.assertEqual(item_capped["max_scan_entries"], 100)
+
+        self.assertEqual(min_clamped["max_scan_entries"], 1)
+        self.assertEqual(min_clamped["scanned_entries"], 1)
+        self.assertTrue(min_clamped["truncated"])
+        self.assertEqual(min_clamped["truncated_reason"], "max_scan_entries")
+
+        self.assertEqual(max_clamped["max_scan_entries"], 100000)
+        self.assertFalse(max_clamped["truncated"])
+        self.assertIsNone(max_clamped["truncated_reason"])
+
     def test_open_project_reuses_cached_project_for_same_path(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             project_path = Path(root) / "demo.aprx"

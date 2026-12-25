@@ -16,7 +16,13 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 
 from arcgis_pro_mcp import pro_attach, pro_host, tool_protocol
-from arcgis_pro_mcp.tools import core_window, enterprise_utility_sdk
+from arcgis_pro_mcp.tools import (
+    cartography_publishing,
+    core_window,
+    enterprise_utility_sdk,
+    gp_raster,
+    project_map,
+)
 
 
 def _find_empty_array_items(schema: Any, path: str = "") -> list[str]:
@@ -56,7 +62,14 @@ class UnifyOffloadBoundsSchemasTests(unittest.TestCase):
             "arcgis_pro_window_wait_for_change",
         )
 
-        for name in (*sdk_tools, *loopback_window_tools):
+        non_arcpy_disk_tools = (
+            "arcgis_pro_get_artifact_digest",
+            "arcgis_pro_list_projects",
+            "arcgis_pro_analysis_asset_info",
+            "arcgis_pro_analysis_result_status",
+        )
+
+        for name in (*sdk_tools, *loopback_window_tools, *non_arcpy_disk_tools):
             with self.subTest(tool=name):
                 registered = server.mcp._tool_manager.get_tool(name)
                 self.assertIsNotNone(registered)
@@ -235,6 +248,158 @@ class UnifyOffloadBoundsSchemasTests(unittest.TestCase):
                 _assert_offloaded_with_heartbeats,
                 "arcgis_pro_server_capabilities",
                 {"compact": True},
+                entered,
+                release,
+                threads,
+            )
+
+    def test_concurrency_heartbeats_continue_during_non_arcpy_disk_offloaded_calls(self) -> None:
+        server = importlib.import_module("arcgis_pro_mcp.server")
+        local_mcp = FastMCP("offload-disk-heartbeat-test")
+        for fn in (
+            cartography_publishing.arcgis_pro_get_artifact_digest,
+            project_map.arcgis_pro_list_projects,
+            gp_raster.arcgis_pro_analysis_asset_info,
+            gp_raster.arcgis_pro_analysis_result_status,
+        ):
+            spec = fn.__arcgis_tool_spec__
+            tool_protocol.register_structured_tool(local_mcp, fn, name=spec[0], description=spec[1])
+
+        with patch.object(pro_attach, "in_pro_host", return_value=False):
+            self.assertEqual(pro_attach.install_stdio_proxy(local_mcp), 4)
+
+        async def _assert_offloaded_with_heartbeats(
+            tool_name: str,
+            args: dict[str, Any],
+            entered: threading.Event,
+            release: threading.Event,
+            worker_threads: list[int],
+        ) -> None:
+            loop_thread = threading.get_ident()
+            ticks = 0
+
+            async def heartbeat() -> None:
+                nonlocal ticks
+                while not release.is_set():
+                    ticks += 1
+                    await anyio.sleep(0.01)
+
+            async def call_and_release() -> None:
+                async with anyio.create_task_group() as inner:
+                    async def driver() -> None:
+                        for _ in range(200):
+                            if entered.is_set():
+                                break
+                            await anyio.sleep(0.005)
+                        self.assertTrue(entered.is_set(), f"{tool_name} never entered blocking call")
+                        await anyio.sleep(0.06)
+                        release.set()
+
+                    inner.start_soon(driver)
+                    await local_mcp.call_tool(tool_name, args)
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(heartbeat)
+                await call_and_release()
+
+            self.assertGreaterEqual(ticks, 3, f"Event loop stalled during {tool_name} (ticks={ticks})")
+            self.assertTrue(worker_threads)
+            self.assertNotEqual(worker_threads[0], loop_thread)
+
+        # 1. arcgis_pro_get_artifact_digest
+        entered = threading.Event()
+        release = threading.Event()
+        threads: list[int] = []
+
+        def fake_artifact_digest(artifact_path: str) -> dict[str, Any]:
+            threads.append(threading.get_ident())
+            entered.set()
+            release.wait(2.0)
+            return {"path": artifact_path, "sha256": "0" * 64, "size_bytes": 128}
+
+        with patch.object(server.publishing, "artifact_digest", side_effect=fake_artifact_digest):
+            anyio.run(
+                _assert_offloaded_with_heartbeats,
+                "arcgis_pro_get_artifact_digest",
+                {"artifact_path": "C:/exports/demo.sd"},
+                entered,
+                release,
+                threads,
+            )
+
+        # 2. arcgis_pro_list_projects
+        entered = threading.Event()
+        release = threading.Event()
+        threads = []
+
+        def fake_walk(root: str) -> Any:
+            threads.append(threading.get_ident())
+            entered.set()
+            release.wait(2.0)
+            yield (root, [], ["demo.aprx"])
+
+        with (
+            patch.object(server, "project_roots", return_value=["C:/projects"]),
+            patch.object(project_map.os, "walk", side_effect=fake_walk),
+        ):
+            anyio.run(
+                _assert_offloaded_with_heartbeats,
+                "arcgis_pro_list_projects",
+                {"max_items": 10, "max_scan_entries": 100},
+                entered,
+                release,
+                threads,
+            )
+
+        # 3. arcgis_pro_analysis_asset_info
+        entered = threading.Event()
+        release = threading.Event()
+        threads = []
+
+        def fake_asset_info(
+            dataset_path: str, role: str, identity_basis: str, vector_layer: str = ""
+        ) -> dict[str, Any]:
+            threads.append(threading.get_ident())
+            entered.set()
+            release.wait(2.0)
+            return {
+                "asset_id": "sha256:" + ("a" * 64),
+                "path": dataset_path,
+                "role": role,
+                "identity_basis": identity_basis,
+                "vector_layer": vector_layer,
+            }
+
+        with patch.object(server.raster_checked, "asset_info", side_effect=fake_asset_info):
+            anyio.run(
+                _assert_offloaded_with_heartbeats,
+                "arcgis_pro_analysis_asset_info",
+                {
+                    "dataset_path": "C:/inputs/dem.tif",
+                    "role": "CONTINUOUS",
+                    "identity_basis": "elevation-dem",
+                },
+                entered,
+                release,
+                threads,
+            )
+
+        # 4. arcgis_pro_analysis_result_status
+        entered = threading.Event()
+        release = threading.Event()
+        threads = []
+
+        def fake_result_status(run_id: str) -> dict[str, Any]:
+            threads.append(threading.get_ident())
+            entered.set()
+            release.wait(2.0)
+            return {"run_id": run_id, "eligible_for_downstream": True, "checks": []}
+
+        with patch.object(server.raster_checked, "result_status", side_effect=fake_result_status):
+            anyio.run(
+                _assert_offloaded_with_heartbeats,
+                "arcgis_pro_analysis_result_status",
+                {"run_id": "11111111-1111-4111-8111-111111111111"},
                 entered,
                 release,
                 threads,

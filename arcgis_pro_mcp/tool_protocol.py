@@ -495,7 +495,7 @@ def _documented_output_schema(raw_name: str) -> dict[str, Any]:
     return {
         'type': 'object',
         'title': f'{raw_name}DictOutput',
-        'description': 'Structured JSON response from ArcGIS Pro MCP tool.',
+        'description': 'Structured JSON response.',
         'properties': {
             'ok': {'type': 'boolean', 'description': 'Operation success flag.'},
             'status': {'type': 'string', 'description': 'Execution status.'},
