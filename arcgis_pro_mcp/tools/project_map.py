@@ -6,6 +6,8 @@ import hashlib
 import json
 import math
 import os
+import stat
+from os import scandir
 from typing import Any
 
 from arcgis_pro_mcp.tools._registry import SERVER_PROXY as _srv
@@ -18,22 +20,63 @@ from arcgis_pro_mcp.tools._registry import safe_bool_attr as _safe_bool_attr
 
 SERVER_EXPORTS: tuple[str, ...] = ('_layer_position', '_project_item', '_project_data_source')
 
-@tool(name='arcgis_pro_list_projects')
-def arcgis_pro_list_projects(max_items: int=100) -> str:
+@tool(name='arcgis_pro_list_projects', offload=True)
+def arcgis_pro_list_projects(max_items: int=100, max_scan_entries: int=10000) -> str:
+    scan_cap = max(1, min(int(max_scan_entries), 100000))
     roots = _srv.project_roots()
     if not roots:
-        return _srv._json_dumps({'roots': [], 'project_count': 0, 'projects': [], 'note': '未配置 ARCGIS_PRO_MCP_PROJECT_ROOTS（或 INPUT_ROOTS 回退）。无法扫描工程；请设置根目录，或直接传入绝对 aprx_path。若已在 Pro 运行接入当前窗口.py，可对工程工具使用 aprx_path=CURRENT。'})
+        return _srv._json_dumps({'roots': [], 'project_count': 0, 'projects': [], 'truncated': False, 'truncated_reason': None, 'scanned_entries': 0, 'max_scan_entries': scan_cap, 'note': '未配置 ARCGIS_PRO_MCP_PROJECT_ROOTS（或 INPUT_ROOTS 回退）。无法扫描工程；请设置根目录，或直接传入绝对 aprx_path。若已在 Pro 运行接入当前窗口.py，可对工程工具使用 aprx_path=CURRENT。'})
     cap = max(1, min(int(max_items), 1000))
     projects: list[str] = []
+    scanned_entries = 0
+    truncated_reason: str | None = None
+    # os.walk materializes the entire directory before yielding its first file.
+    # Stream entries instead and count each directory once, including each root.
     for root in roots:
-        for dirpath, _, filenames in os.walk(root):
-            for filename in filenames:
-                if not filename.lower().endswith('.aprx'):
-                    continue
-                projects.append(_srv.normalize_path(os.path.join(dirpath, filename)))
-                if len(projects) >= cap:
-                    return _srv._json_dumps({'roots': roots, 'project_count': len(projects), 'projects': projects})
-    return _srv._json_dumps({'roots': roots, 'project_count': len(projects), 'projects': projects})
+        if scanned_entries >= scan_cap:
+            truncated_reason = 'max_scan_entries'
+            break
+        scanned_entries += 1
+        pending = [root]
+        while pending and truncated_reason is None:
+            if scanned_entries >= scan_cap:
+                truncated_reason = 'max_scan_entries'
+                break
+            children: list[str] = []
+            try:
+                with scandir(pending.pop()) as entries:
+                    while scanned_entries < scan_cap:
+                        entry = next(entries, None)
+                        if entry is None:
+                            break
+                        scanned_entries += 1
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if os.name == 'nt' and entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                children.append(entry.path)
+                            elif entry.name.lower().endswith('.aprx') and entry.is_file(follow_symlinks=False):
+                                projects.append(_srv.normalize_path(entry.path))
+                                if len(projects) >= cap:
+                                    truncated_reason = 'max_items'
+                                    break
+                        except OSError:
+                            continue
+                    else:
+                        truncated_reason = 'max_scan_entries'
+            except OSError:
+                continue
+            pending.extend(reversed(children))
+        if truncated_reason:
+            break
+    return _srv._json_dumps({
+        'roots': roots, 'project_count': len(projects), 'projects': projects,
+        'truncated': truncated_reason is not None, 'truncated_reason': truncated_reason,
+        'scanned_entries': scanned_entries, 'max_scan_entries': scan_cap,
+    })
+
 @tool(name='arcgis_pro_list_maps')
 def arcgis_pro_list_maps(aprx_path: str, max_items: int=200) -> str:
     cap = _clamp_list_items(max_items)

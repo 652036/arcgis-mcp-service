@@ -60,10 +60,10 @@ def arcgis_pro_gp_mosaic_to_new_raster(input_rasters: list[str], output_location
     arcpy = _srv._arcpy()
     _srv.gp_raster.run_mosaic_to_new_raster(arcpy, input_rasters, output_location, raster_dataset_name, number_of_bands, pixel_type)
     return _srv._json_dumps({'ok': True, 'output': f'{_srv.normalize_path(output_location)}\\{raster_dataset_name}'})
-@tool(name='arcgis_pro_analysis_asset_info', description='Register a physical file version and GIS role for checked clipping. File mode; no GUI selection.')
+@tool(name='arcgis_pro_analysis_asset_info', description='Register a physical file version and GIS role for checked clipping. File mode; no GUI selection.', offload=True)
 def arcgis_pro_analysis_asset_info(dataset_path: str, role: str, identity_basis: str, vector_layer: str='') -> str:
     return _srv._json_dumps(_srv.raster_checked.asset_info(dataset_path, role, identity_basis, vector_layer))
-@tool(name='arcgis_pro_analysis_result_status', description='Revalidate checked-run evidence and file versions; never infer success from file existence.')
+@tool(name='arcgis_pro_analysis_result_status', description='Revalidate checked-run evidence and file versions; never infer success from file existence.', offload=True)
 def arcgis_pro_analysis_result_status(run_id: str) -> str:
     return _srv._json_dumps(_srv.raster_checked.result_status(run_id))
 @tool(name='arcgis_pro_gp_clip_raster_checked', description='File-mode single-band north-up GeoTIFF clip with explicit AOI, reference grid, immutable run ID and full-domain quality checks.')

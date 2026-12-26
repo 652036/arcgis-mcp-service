@@ -303,6 +303,7 @@ PARAM_OVERRIDES: dict[tuple[str, str], str] = {
     ('arcgis_pro_set_range_domain', 'minimum_value'): '范围域允许的数值下限。',
     ('arcgis_pro_set_range_domain', 'maximum_value'): '范围域允许的数值上限。',
     ('arcgis_pro_list_projects', 'max_items'): '最多返回的 .aprx 工程数量（1-1000）。',
+    ('arcgis_pro_list_projects', 'max_scan_entries'): '扫描目录和文件条目上限（1-100000）。',
     ('arcgis_pro_project_summary', 'max_broken_list'): '损坏数据源抽样返回条数上限（0-500）。',
 }
 
