@@ -126,15 +126,38 @@ def _norm_resolved_path(path: Path) -> str:
     except OSError:
         return os.path.normcase(str(path))
 
+def _parse_stat_meta(raw: Any) -> tuple[int, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    size = raw.get('st_size')
+    mtime_ns = raw.get('st_mtime_ns')
+    if type(size) is not int or type(mtime_ns) is not int or size < 0:
+        return None
+    return (size, mtime_ns)
+
+class _ArtifactIndexMeta:
+    __slots__ = ('path', 'persisted_digest', 'persisted_stat', 'observed_hashes')
+
+    def __init__(
+        self,
+        path: Path,
+        persisted_digest: str | None,
+        persisted_stat: tuple[int, int] | None,
+    ) -> None:
+        self.path = path
+        self.persisted_digest = persisted_digest
+        self.persisted_stat = persisted_stat
+        self.observed_hashes: dict[tuple[int, int, int, int], str] = {}
+
 class _ReportIndexEntry:
-    __slots__ = ('report_stat', 'run_id', 'digests', 'paths', 'artifact_paths')
+    __slots__ = ('report_stat', 'run_id', 'digests', 'paths', 'artifacts')
 
     def __init__(self, report_stat: tuple[int, int, int, int], run_id: str) -> None:
         self.report_stat = report_stat
         self.run_id = run_id
         self.digests: set[str] = set()
         self.paths: set[str] = set()
-        self.artifact_paths: list[Path] = []
+        self.artifacts: list[_ArtifactIndexMeta] = []
 
 class _RootReportIndex:
     """In-memory index of historical run reports under one _analysis_runs root."""
@@ -185,18 +208,20 @@ class _RootReportIndex:
                     continue
                 entry = _ReportIndexEntry(stat_id, report['run_id'])
                 specs = (
-                    ('output_raster', report.get('output_main_sha256')),
-                    ('diagnostic_raster', report.get('diagnostic_main_sha256')),
+                    ('output_raster', report.get('output_main_sha256'), report.get('output_raster_stat')),
+                    ('diagnostic_raster', report.get('diagnostic_main_sha256'), report.get('diagnostic_raster_stat')),
                 )
-                for key, raw_digest in specs:
-                    digest_str = str(raw_digest) if raw_digest else None
+                for key, raw_digest, raw_stat in specs:
+                    digest_str = raw_digest if isinstance(raw_digest, str) and raw_digest else None
                     if digest_str:
                         entry.digests.add(digest_str)
                     raw_path = report.get(key)
                     if isinstance(raw_path, str) and raw_path:
                         file_path = Path(raw_path)
                         entry.paths.add(_norm_resolved_path(file_path))
-                        entry.artifact_paths.append(file_path)
+                        entry.artifacts.append(
+                            _ArtifactIndexMeta(file_path, digest_str, _parse_stat_meta(raw_stat))
+                        )
                 self._insert_entry(report_key, entry)
         for stale_key in [k for k in self.entries if k not in seen_keys]:
             self._remove_entry(stale_key)
@@ -204,13 +229,31 @@ class _RootReportIndex:
     def matching_run_ids(self, main_hash: str, norm_input_path: str) -> list[str]:
         report_keys = self.by_digest.get(main_hash, set()) | self.by_path.get(norm_input_path, set())
         matched = {self.entries[report_key].run_id for report_key in report_keys}
-        # Check current artifact bytes before ruling out provenance from a prior run.
+        # Check current artifact bytes when stat metadata is missing or differs from the report.
         for entry in self.entries.values():
-            if entry.run_id not in matched and any(
-                path.is_file() and _hash_file_with_stat(path)[0] == main_hash
-                for path in entry.artifact_paths
-            ):
-                matched.add(entry.run_id)
+            if entry.run_id in matched:
+                continue
+            for art in entry.artifacts:
+                try:
+                    st = art.path.stat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if art.persisted_digest is not None and art.persisted_stat is not None:
+                    if (st.st_size, st.st_mtime_ns) == art.persisted_stat:
+                        continue
+                    obs_key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                    digest = art.observed_hashes.get(obs_key)
+                    if digest is None:
+                        digest, hashed_stat = _hash_file_with_stat(art.path)
+                        if (hashed_stat['st_size'], hashed_stat['st_mtime_ns']) == (st.st_size, st.st_mtime_ns):
+                            art.observed_hashes[obs_key] = digest
+                else:
+                    digest, _hashed_stat = _hash_file_with_stat(art.path)
+                if digest == main_hash:
+                    matched.add(entry.run_id)
+                    break
         return sorted(matched)
 
 _REPORT_INDEX: dict[str, _RootReportIndex] = {}

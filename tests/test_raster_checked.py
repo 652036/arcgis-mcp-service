@@ -563,6 +563,7 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
             source_asset = checked.asset_info(str(self.source), "CONTINUOUS", "bench source")
             grid_asset = checked.asset_info(str(self.grid), "GRID_REFERENCE", "bench grid")
 
+        historical_artifacts: set[str] = set()
         for i in range(20):
             res = self._run_synthetic_clip(
                 source_asset=source_asset,
@@ -571,6 +572,8 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
                 diag_bytes=f"hist-diag-{i}".encode(),
             )
             self.assertTrue(res["eligible_for_downstream"])
+            historical_artifacts.add(str(Path(res["output_raster"]).resolve()))
+            historical_artifacts.add(str(Path(res["diagnostic_raster"]).resolve()))
 
         checked._require_known_output_eligible(source_asset)
         real_hash = checked._hash
@@ -600,6 +603,7 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
         report_path = self.root / "_analysis_runs" / final_res["run_id"] / "report.json"
         self.assertTrue(read_reports)
         self.assertTrue(all(p == str(report_path) for p in read_reports))
+        self.assertEqual([p for p in hashed_paths if p in historical_artifacts], [])
         for directory, raster in (("source", self.source), ("grid", self.grid)):
             self.assertNotIn(str(report_path.parent / directory / raster.name), hashed_paths)
         self.assertGreaterEqual(hashed_paths.count(final_res["output_raster"]), 4)
@@ -610,6 +614,116 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
         self.assertIn("st_mtime_ns", report["output_raster_stat"])
         self.assertIn("st_size", report["diagnostic_raster_stat"])
         self.assertIn("st_mtime_ns", report["diagnostic_raster_stat"])
+
+    def test_index_detects_in_place_tampering_by_size_and_mtime_and_caches_observed_hash(self) -> None:
+        ok_run = self._run_synthetic_clip(out_bytes=b"orig-output-v1", diag_bytes=b"orig-diag-v1")
+        runs = self.root / "_analysis_runs"
+        out_path = Path(ok_run["output_raster"])
+        diag_path = Path(ok_run["diagnostic_raster"])
+        report = checked.private_state.read_private_json(runs / ok_run["run_id"] / "report.json")
+        orig_mtime_ns = report["output_raster_stat"]["st_mtime_ns"]
+
+        index = checked._RootReportIndex()
+        index.sync(runs)
+
+        real_hash_with_stat = checked._hash_file_with_stat
+        hashed: list[Path] = []
+
+        def track_hash(p: Path) -> tuple[str, dict[str, int]]:
+            hashed.append(p.resolve())
+            return real_hash_with_stat(p)
+
+        # 1) Size change triggers one re-hash, then subsequent lookups hit the observed-hash cache.
+        out_path.write_bytes(b"tampered-output-different-size-v2")
+        tampered_size_hash = checked._hash(out_path)
+        with patch.object(checked, "_hash_file_with_stat", side_effect=track_hash):
+            self.assertEqual(index.matching_run_ids("unrelated-hash", ""), [])
+            self.assertEqual(hashed, [out_path.resolve()])
+            self.assertNotIn(diag_path.resolve(), hashed)
+
+            hashed.clear()
+            self.assertEqual(index.matching_run_ids("unrelated-hash", ""), [])
+            self.assertEqual(hashed, [])
+
+            self.assertEqual(index.matching_run_ids(tampered_size_hash, ""), [ok_run["run_id"]])
+            self.assertEqual(hashed, [])
+
+        # 2) Same-size tampering with a changed mtime_ns also invalidates stat and caches the new hash.
+        same_size_bytes = b"same-size-v3!!"
+        self.assertEqual(len(same_size_bytes), len(b"orig-output-v1"))
+        out_path.write_bytes(same_size_bytes)
+        st = out_path.stat()
+        os.utime(out_path, ns=(st.st_atime_ns, orig_mtime_ns + 1_000_000))
+        tampered_mtime_hash = checked._hash(out_path)
+        with patch.object(checked, "_hash_file_with_stat", side_effect=track_hash):
+            hashed.clear()
+            self.assertEqual(index.matching_run_ids(tampered_mtime_hash, ""), [ok_run["run_id"]])
+            self.assertEqual(hashed, [out_path.resolve()])
+
+            hashed.clear()
+            self.assertEqual(index.matching_run_ids(tampered_mtime_hash, ""), [ok_run["run_id"]])
+            self.assertEqual(hashed, [])
+
+    def test_index_hashes_on_demand_when_stat_metadata_missing_or_boolean(self) -> None:
+        ok_run = self._run_synthetic_clip(out_bytes=b"stat-edge-out", diag_bytes=b"stat-edge-diag")
+        runs = self.root / "_analysis_runs"
+        report_path = runs / ok_run["run_id"] / "report.json"
+        out_path = Path(ok_run["output_raster"]).resolve()
+        diag_path = Path(ok_run["diagnostic_raster"]).resolve()
+        base_report = checked.private_state.read_private_json(report_path)
+
+        invalid_stats = [
+            ("missing", None),
+            ("bool_size", {"st_size": True, "st_mtime_ns": base_report["output_raster_stat"]["st_mtime_ns"]}),
+            ("bool_mtime", {"st_size": base_report["output_raster_stat"]["st_size"], "st_mtime_ns": False}),
+            ("string_size", {"st_size": "13", "st_mtime_ns": base_report["output_raster_stat"]["st_mtime_ns"]}),
+            ("null_dict", None),
+        ]
+        real_hash_with_stat = checked._hash_file_with_stat
+        index = checked._RootReportIndex()
+        for label, bad_stat in invalid_stats:
+            with self.subTest(case=label):
+                edited = copy.deepcopy(base_report)
+                if label == "missing":
+                    edited.pop("output_raster_stat", None)
+                else:
+                    edited["output_raster_stat"] = bad_stat
+                checked._store(report_path, edited)
+                index.sync(runs)
+
+                hashed: list[Path] = []
+
+                def track_hash(p: Path, bucket: list[Path] = hashed) -> tuple[str, dict[str, int]]:
+                    bucket.append(p.resolve())
+                    return real_hash_with_stat(p)
+
+                with patch.object(checked, "_hash_file_with_stat", side_effect=track_hash):
+                    self.assertEqual(index.matching_run_ids("unrelated-hash", ""), [])
+                    self.assertEqual(index.matching_run_ids("unrelated-hash", ""), [])
+                # Legacy/invalid stat artifacts are always hashed on demand, while valid diagnostic is skipped.
+                self.assertEqual(hashed, [out_path, out_path])
+                self.assertNotIn(diag_path, hashed)
+
+    def test_index_skips_hashing_deleted_historical_files_while_preserving_digest_match(self) -> None:
+        failed_run = self._run_synthetic_clip(
+            out_bytes=b"deleted-hist-out",
+            diag_bytes=b"deleted-hist-diag",
+            coverage_ok=False,
+        )
+        runs = self.root / "_analysis_runs"
+        report = checked.private_state.read_private_json(runs / failed_run["run_id"] / "report.json")
+        index = checked._RootReportIndex()
+        index.sync(runs)
+
+        Path(failed_run["output_raster"]).unlink()
+        Path(failed_run["diagnostic_raster"]).unlink()
+
+        with patch.object(
+            checked, "_hash_file_with_stat", side_effect=AssertionError("Deleted files must not be hashed")
+        ):
+            self.assertEqual(index.matching_run_ids("unrelated-hash", ""), [])
+            self.assertEqual(index.matching_run_ids(report["output_main_sha256"], ""), [failed_run["run_id"]])
+            self.assertEqual(index.matching_run_ids(report["diagnostic_main_sha256"], ""), [failed_run["run_id"]])
 
     def test_final_report_records_artifact_read_errors_and_withholds_qualification(self) -> None:
         real_hash_with_stat = checked._hash_file_with_stat
