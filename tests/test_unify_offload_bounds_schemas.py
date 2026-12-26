@@ -7,6 +7,7 @@ import json
 import threading
 import time
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -332,15 +333,15 @@ class UnifyOffloadBoundsSchemasTests(unittest.TestCase):
         release = threading.Event()
         threads = []
 
-        def fake_walk(root: str) -> Any:
+        def fake_scandir(_root: str) -> Any:
             threads.append(threading.get_ident())
             entered.set()
             release.wait(2.0)
-            yield (root, [], ["demo.aprx"])
+            return nullcontext(iter(()))
 
         with (
             patch.object(server, "project_roots", return_value=["C:/projects"]),
-            patch.object(project_map.os, "walk", side_effect=fake_walk),
+            patch.object(project_map, "scandir", side_effect=fake_scandir),
         ):
             anyio.run(
                 _assert_offloaded_with_heartbeats,

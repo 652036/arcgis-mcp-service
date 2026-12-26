@@ -135,20 +135,6 @@ def _parse_stat_meta(raw: Any) -> tuple[int, int] | None:
         return None
     return (size, mtime_ns)
 
-class _ArtifactIndexMeta:
-    __slots__ = ('path', 'persisted_digest', 'persisted_stat', 'observed_hashes')
-
-    def __init__(
-        self,
-        path: Path,
-        persisted_digest: str | None,
-        persisted_stat: tuple[int, int] | None,
-    ) -> None:
-        self.path = path
-        self.persisted_digest = persisted_digest
-        self.persisted_stat = persisted_stat
-        self.observed_hashes: dict[tuple[int, int, int, int], str] = {}
-
 class _ReportIndexEntry:
     __slots__ = ('report_stat', 'run_id', 'digests', 'paths', 'artifacts')
 
@@ -157,7 +143,7 @@ class _ReportIndexEntry:
         self.run_id = run_id
         self.digests: set[str] = set()
         self.paths: set[str] = set()
-        self.artifacts: list[_ArtifactIndexMeta] = []
+        self.artifacts: list[tuple[Path, bool]] = []
 
 class _RootReportIndex:
     """In-memory index of historical run reports under one _analysis_runs root."""
@@ -219,39 +205,32 @@ class _RootReportIndex:
                     if isinstance(raw_path, str) and raw_path:
                         file_path = Path(raw_path)
                         entry.paths.add(_norm_resolved_path(file_path))
-                        entry.artifacts.append(
-                            _ArtifactIndexMeta(file_path, digest_str, _parse_stat_meta(raw_stat))
-                        )
+                        recorded = digest_str is not None and _parse_stat_meta(raw_stat) is not None
+                        entry.artifacts.append((file_path, recorded))
                 self._insert_entry(report_key, entry)
         for stale_key in [k for k in self.entries if k not in seen_keys]:
             self._remove_entry(stale_key)
 
-    def matching_run_ids(self, main_hash: str, norm_input_path: str) -> list[str]:
+    def matching_run_ids(
+        self, main_hash: str, norm_input_path: str, main_size: int | None = None,
+    ) -> list[str]:
         report_keys = self.by_digest.get(main_hash, set()) | self.by_path.get(norm_input_path, set())
         matched = {self.entries[report_key].run_id for report_key in report_keys}
-        # Check current artifact bytes when stat metadata is missing or differs from the report.
+        # A copy can have a different path and a preserved modification time.
+        # Size can rule out a match, but metadata alone cannot prove identity.
         for entry in self.entries.values():
             if entry.run_id in matched:
                 continue
-            for art in entry.artifacts:
+            for path, recorded in entry.artifacts:
                 try:
-                    st = art.path.stat()
-                except OSError:
+                    st = path.stat()
+                except FileNotFoundError:
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
-                if art.persisted_digest is not None and art.persisted_stat is not None:
-                    if (st.st_size, st.st_mtime_ns) == art.persisted_stat:
-                        continue
-                    obs_key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-                    digest = art.observed_hashes.get(obs_key)
-                    if digest is None:
-                        digest, hashed_stat = _hash_file_with_stat(art.path)
-                        if (hashed_stat['st_size'], hashed_stat['st_mtime_ns']) == (st.st_size, st.st_mtime_ns):
-                            art.observed_hashes[obs_key] = digest
-                else:
-                    digest, _hashed_stat = _hash_file_with_stat(art.path)
-                if digest == main_hash:
+                if recorded and main_size is not None and st.st_size != main_size:
+                    continue
+                if _hash_file_with_stat(path)[0] == main_hash:
                     matched.add(entry.run_id)
                     break
         return sorted(matched)
@@ -424,7 +403,7 @@ def _verify_asset(asset: dict[str, Any], roles: set[str]) -> dict[str, Any]:
 
 def _require_known_output_eligible(asset: dict[str, Any]) -> None:
     root = Path(require_gp_output_root_mandatory()) / '_analysis_runs'
-    main_hash = next(item['sha256'] for item in asset['files'] if item['component'] == 'main')
+    main = next(item for item in asset['files'] if item['component'] == 'main')
     norm_input_path = _norm_resolved_path(Path(asset['path']))
     with _LOCK:
         root_key = _norm_resolved_path(root)
@@ -433,7 +412,7 @@ def _require_known_output_eligible(asset: dict[str, Any]) -> None:
             index = _RootReportIndex()
             _REPORT_INDEX[root_key] = index
         index.sync(root)
-        matched_run_ids = index.matching_run_ids(main_hash, norm_input_path)
+        matched_run_ids = index.matching_run_ids(main['sha256'], norm_input_path, main.get('size'))
     for run_id in matched_run_ids:
         if not result_status(run_id)['eligible_for_downstream']:
             raise RuntimeError('INELIGIBLE_UPSTREAM_ASSET: known diagnostic output requires a new qualified run')

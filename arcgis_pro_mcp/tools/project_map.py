@@ -6,6 +6,8 @@ import hashlib
 import json
 import math
 import os
+import stat
+from os import scandir
 from typing import Any
 
 from arcgis_pro_mcp.tools._registry import SERVER_PROXY as _srv
@@ -27,36 +29,54 @@ def arcgis_pro_list_projects(max_items: int=100, max_scan_entries: int=10000) ->
     cap = max(1, min(int(max_items), 1000))
     projects: list[str] = []
     scanned_entries = 0
-    truncated = False
     truncated_reason: str | None = None
+    # os.walk materializes the entire directory before yielding its first file.
+    # Stream entries instead and count each directory once, including each root.
     for root in roots:
-        for dirpath, dirnames, filenames in os.walk(root):
-            if scanned_entries >= scan_cap:
-                truncated = True
-                truncated_reason = 'max_scan_entries'
-                dirnames[:] = []
-                break
-            scanned_entries += 1
-            for filename in filenames:
-                if scanned_entries >= scan_cap:
-                    truncated = True
-                    truncated_reason = 'max_scan_entries'
-                    dirnames[:] = []
-                    break
-                scanned_entries += 1
-                if not filename.lower().endswith('.aprx'):
-                    continue
-                projects.append(_srv.normalize_path(os.path.join(dirpath, filename)))
-                if len(projects) >= cap:
-                    truncated = True
-                    truncated_reason = 'max_items'
-                    dirnames[:] = []
-                    break
-            if truncated:
-                break
-        if truncated:
+        if scanned_entries >= scan_cap:
+            truncated_reason = 'max_scan_entries'
             break
-    return _srv._json_dumps({'roots': roots, 'project_count': len(projects), 'projects': projects, 'truncated': truncated, 'truncated_reason': truncated_reason, 'scanned_entries': scanned_entries, 'max_scan_entries': scan_cap})
+        scanned_entries += 1
+        pending = [root]
+        while pending and truncated_reason is None:
+            if scanned_entries >= scan_cap:
+                truncated_reason = 'max_scan_entries'
+                break
+            children: list[str] = []
+            try:
+                with scandir(pending.pop()) as entries:
+                    while scanned_entries < scan_cap:
+                        entry = next(entries, None)
+                        if entry is None:
+                            break
+                        scanned_entries += 1
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if os.name == 'nt' and entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                children.append(entry.path)
+                            elif entry.name.lower().endswith('.aprx') and entry.is_file(follow_symlinks=False):
+                                projects.append(_srv.normalize_path(entry.path))
+                                if len(projects) >= cap:
+                                    truncated_reason = 'max_items'
+                                    break
+                        except OSError:
+                            continue
+                    else:
+                        truncated_reason = 'max_scan_entries'
+            except OSError:
+                continue
+            pending.extend(reversed(children))
+        if truncated_reason:
+            break
+    return _srv._json_dumps({
+        'roots': roots, 'project_count': len(projects), 'projects': projects,
+        'truncated': truncated_reason is not None, 'truncated_reason': truncated_reason,
+        'scanned_entries': scanned_entries, 'max_scan_entries': scan_cap,
+    })
+
 @tool(name='arcgis_pro_list_maps')
 def arcgis_pro_list_maps(aprx_path: str, max_items: int=200) -> str:
     cap = _clamp_list_items(max_items)

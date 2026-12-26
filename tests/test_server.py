@@ -39,6 +39,23 @@ class ServerToolTests(unittest.TestCase):
         self.assertEqual(payload["project_count"], 2)
         self.assertEqual(set(payload["projects"]), {os.path.normpath(str(first)), os.path.normpath(str(second))})
 
+    def test_list_projects_does_not_materialize_a_large_directory(self) -> None:
+        def entries():
+            for _ in range(3):
+                yield SimpleNamespace(is_symlink=lambda: True)
+            self.fail("directory read past the scan budget")
+
+        scanner = MagicMock()
+        scanner.__enter__.return_value = entries()
+        with (
+            patch.object(server, "project_roots", return_value=["root"]),
+            patch("arcgis_pro_mcp.tools.project_map.scandir", return_value=scanner),
+        ):
+            payload = json.loads(server.arcgis_pro_list_projects(max_scan_entries=4))
+        self.assertEqual(payload["scanned_entries"], 4)
+        self.assertEqual(payload["truncated_reason"], "max_scan_entries")
+        scanner.__exit__.assert_called_once()
+
     def test_list_projects_respects_max_scan_entries_and_reports_truncation(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             for idx in range(15):

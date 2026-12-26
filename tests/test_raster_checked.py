@@ -615,54 +615,25 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
         self.assertIn("st_size", report["diagnostic_raster_stat"])
         self.assertIn("st_mtime_ns", report["diagnostic_raster_stat"])
 
-    def test_index_detects_in_place_tampering_by_size_and_mtime_and_caches_observed_hash(self) -> None:
-        ok_run = self._run_synthetic_clip(out_bytes=b"orig-output-v1", diag_bytes=b"orig-diag-v1")
-        runs = self.root / "_analysis_runs"
-        out_path = Path(ok_run["output_raster"])
-        diag_path = Path(ok_run["diagnostic_raster"])
-        report = checked.private_state.read_private_json(runs / ok_run["run_id"] / "report.json")
-        orig_mtime_ns = report["output_raster_stat"]["st_mtime_ns"]
-
+    def test_index_rechecks_equal_size_output_even_when_mtime_is_preserved(self) -> None:
+        ok_run = self._run_synthetic_clip(out_bytes=b"qualified-1", diag_bytes=b"diagnostic")
+        path = Path(ok_run["output_raster"])
+        original = path.stat()
         index = checked._RootReportIndex()
-        index.sync(runs)
-
-        real_hash_with_stat = checked._hash_file_with_stat
-        hashed: list[Path] = []
-
-        def track_hash(p: Path) -> tuple[str, dict[str, int]]:
-            hashed.append(p.resolve())
-            return real_hash_with_stat(p)
-
-        # 1) Size change triggers one re-hash, then subsequent lookups hit the observed-hash cache.
-        out_path.write_bytes(b"tampered-output-different-size-v2")
-        tampered_size_hash = checked._hash(out_path)
-        with patch.object(checked, "_hash_file_with_stat", side_effect=track_hash):
-            self.assertEqual(index.matching_run_ids("unrelated-hash", ""), [])
-            self.assertEqual(hashed, [out_path.resolve()])
-            self.assertNotIn(diag_path.resolve(), hashed)
-
-            hashed.clear()
-            self.assertEqual(index.matching_run_ids("unrelated-hash", ""), [])
-            self.assertEqual(hashed, [])
-
-            self.assertEqual(index.matching_run_ids(tampered_size_hash, ""), [ok_run["run_id"]])
-            self.assertEqual(hashed, [])
-
-        # 2) Same-size tampering with a changed mtime_ns also invalidates stat and caches the new hash.
-        same_size_bytes = b"same-size-v3!!"
-        self.assertEqual(len(same_size_bytes), len(b"orig-output-v1"))
-        out_path.write_bytes(same_size_bytes)
-        st = out_path.stat()
-        os.utime(out_path, ns=(st.st_atime_ns, orig_mtime_ns + 1_000_000))
-        tampered_mtime_hash = checked._hash(out_path)
-        with patch.object(checked, "_hash_file_with_stat", side_effect=track_hash):
-            hashed.clear()
-            self.assertEqual(index.matching_run_ids(tampered_mtime_hash, ""), [ok_run["run_id"]])
-            self.assertEqual(hashed, [out_path.resolve()])
-
-            hashed.clear()
-            self.assertEqual(index.matching_run_ids(tampered_mtime_hash, ""), [ok_run["run_id"]])
-            self.assertEqual(hashed, [])
+        index.sync(self.root / "_analysis_runs")
+        for payload in (b"qualified-2", b"qualified-3"):
+            self.assertEqual(len(payload), original.st_size)
+            path.write_bytes(payload)
+            os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+            self.assertEqual(path.stat().st_mtime_ns, original.st_mtime_ns)
+            digest = checked._hash(path)
+            self.assertEqual(index.matching_run_ids(digest, "", len(payload)), [ok_run["run_id"]])
+            copied = self.root / "copied.tif"
+            copied.write_bytes(payload)
+            with patch.object(checked, "_raster", return_value=(None, self.meta)):
+                asset = checked.asset_info(str(copied), "CONTINUOUS", "copied output")
+                with self.assertRaisesRegex(RuntimeError, "INELIGIBLE_UPSTREAM_ASSET"):
+                    checked._verify_asset(asset, {"CONTINUOUS"})
 
     def test_index_hashes_on_demand_when_stat_metadata_missing_or_boolean(self) -> None:
         ok_run = self._run_synthetic_clip(out_bytes=b"stat-edge-out", diag_bytes=b"stat-edge-diag")
@@ -698,9 +669,9 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
                     return real_hash_with_stat(p)
 
                 with patch.object(checked, "_hash_file_with_stat", side_effect=track_hash):
-                    self.assertEqual(index.matching_run_ids("unrelated-hash", ""), [])
-                    self.assertEqual(index.matching_run_ids("unrelated-hash", ""), [])
-                # Legacy/invalid stat artifacts are always hashed on demand, while valid diagnostic is skipped.
+                    for _ in range(2):
+                        self.assertEqual(index.matching_run_ids("unrelated-hash", "", 1), [])
+                # Only a recorded artifact of a different size can be skipped.
                 self.assertEqual(hashed, [out_path, out_path])
                 self.assertNotIn(diag_path, hashed)
 
