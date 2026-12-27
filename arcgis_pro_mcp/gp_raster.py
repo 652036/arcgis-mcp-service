@@ -80,6 +80,8 @@ def run_reclassify(arcpy: Any, in_raster: str, reclass_field: str, remap: str, o
                 raise RuntimeError('SCALED_RECLASS_INPUT_UNSUPPORTED: declare and materialize the value space first')
             band = ds.GetRasterBand(1)
             mask = band.GetMaskBand()
+            starts = np.asarray([start for start, _end, _new in ordered])
+            ends = np.asarray([end for _start, end, _new in ordered])
             missing = 0
             for row in range(0, ds.RasterYSize, 512):
                 for col in range(0, ds.RasterXSize, 512):
@@ -89,10 +91,12 @@ def run_reclassify(arcpy: Any, in_raster: str, reclass_field: str, remap: str, o
                     if data is None or valid is None:
                         raise RuntimeError('REMAP_INPUT_READ_FAILED')
                     valid = (valid != 0) & np.isfinite(data)
-                    matched = np.zeros(data.shape, dtype=bool)
-                    for start, end, _new in ordered:
-                        matched |= (data >= start) & (data <= end)
-                    missing += int((valid & ~matched).sum())
+                    values = data[valid]
+                    if values.size == 0:
+                        continue
+                    idx = np.searchsorted(starts, values, side='right') - 1
+                    matched = (idx >= 0) & (values <= ends[np.maximum(idx, 0)])
+                    missing += int((~matched).sum())
         finally:
             ds = None
         if missing:

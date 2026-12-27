@@ -248,6 +248,92 @@ class RasterMetadataTests(unittest.TestCase):
             finally:
                 vds = None
 
+    def test_polygon_mask_single_and_multi_strip_match_per_block_on_multi_block_grid(self):
+        from unittest.mock import patch
+
+        import numpy as np
+        from osgeo import gdal, ogr, osr
+
+        sr = osr.SpatialReference()
+        sr.ImportFromEPSG(32631)
+        wkt = sr.ExportToWkt()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = cols = 1024  # 4 blocks of 512x512
+            src_path = str(root / "src.tif")
+            src_arr = (np.arange(rows * cols, dtype="int32") % 1000 + 1).reshape(rows, cols)
+            ds = gdal.GetDriverByName("GTiff").Create(src_path, cols, rows, 1, gdal.GDT_Int32)
+            ds.SetGeoTransform((500000.0, 1.0, 0.0, 2024.0, 0.0, -1.0))
+            ds.SetProjection(wkt)
+            ds.GetRasterBand(1).SetNoDataValue(-9999)
+            ds.GetRasterBand(1).WriteArray(src_arr)
+            ds = None
+
+            # Polygon in top-left quadrant with a hole and a 0.2m boundary-tie lip into row 99.
+            shp = str(root / "poly_hole.shp")
+            vds = ogr.GetDriverByName("ESRI Shapefile").CreateDataSource(shp)
+            lyr = vds.CreateLayer("poly_hole", sr, ogr.wkbPolygon)
+            feat = ogr.Feature(lyr.GetLayerDefn())
+            feat.SetGeometry(
+                ogr.CreateGeometryFromWkt(
+                    "POLYGON ("
+                    "(500100 1624,500400 1624,500400 1924.2,500100 1924.2,500100 1624),"
+                    "(500200 1724,500250 1724,500250 1774,500200 1774,500200 1724)"
+                    ")"
+                )
+            )
+            lyr.CreateFeature(feat)
+            feat = None
+            vds = None
+
+            out_arr = np.full((rows, cols), -9999, dtype="int32")
+            out_arr[100:400, 100:400] = src_arr[100:400, 100:400]
+            out_arr[250:300, 200:250] = -9999  # hole
+            out_arr[99, 100:110] = src_arr[99, 100:110]  # boundary-tie cells
+            out_path = str(root / "out.tif")
+            ods = gdal.GetDriverByName("GTiff").Create(out_path, cols, rows, 1, gdal.GDT_Int32)
+            ods.SetGeoTransform((500000.0, 1.0, 0.0, 2024.0, 0.0, -1.0))
+            ods.SetProjection(wkt)
+            ods.GetRasterBand(1).SetNoDataValue(-9999)
+            ods.GetRasterBand(1).WriteArray(out_arr)
+            ods = None
+
+            grid = {"x0": 500000.0, "y0": 2024.0, "dx": 1.0, "dy": 1.0, "cols": cols, "rows": rows, "crs_wkt": wkt}
+            vds, lyr, vm = rc._vector(shp, "")
+            try:
+                results = {}
+                rasterize_counts = {}
+                for label, mem_cap in (
+                    ("single_strip", 64 * 1024 * 1024),
+                    ("multi_strip", 512 * cols),
+                    ("per_block", 256 * cols),
+                ):
+                    diag_path = str(root / f"diag_{label}.tif")
+                    with (
+                        patch.object(rc, "_MAX_MASK_MEM_BYTES", mem_cap),
+                        patch.object(gdal, "RasterizeLayer", wraps=gdal.RasterizeLayer) as rast_spy,
+                    ):
+                        checks, cov = rc._validate_output(
+                            src_path, out_path, grid, lyr, vm["bounds"], {"value_space": "RAW"}, 1.0, diag_path
+                        )
+                    rasterize_counts[label] = rast_spy.call_count
+                    dds = gdal.Open(diag_path)
+                    diag_arr = dds.ReadAsArray()
+                    dds = None
+                    results[label] = (checks, cov, diag_arr)
+
+                self.assertEqual(rasterize_counts["single_strip"], 2)
+                self.assertLessEqual(rasterize_counts["multi_strip"], 4)
+                base_checks, base_cov, base_diag = results["per_block"]
+                self.assertEqual(base_cov, 1.0)
+                for label in ("single_strip", "multi_strip"):
+                    checks, cov, diag_arr = results[label]
+                    self.assertEqual(checks, base_checks)
+                    self.assertEqual(cov, base_cov)
+                    self.assertTrue(np.array_equal(diag_arr, base_diag))
+            finally:
+                vds = None
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

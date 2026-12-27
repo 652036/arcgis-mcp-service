@@ -723,5 +723,301 @@ class CheckedRasterHashCacheAndIndexTests(unittest.TestCase):
                 self.assertEqual(checks[f"{artifact}_artifact_hash"], "FAILED")
 
 
+class _FakeGdalMaskBand:
+    def __init__(self, array) -> None:
+        self._array = array
+
+    def ReadAsArray(self, xoff: int = 0, yoff: int = 0, win_xsize: int | None = None, win_ysize: int | None = None):
+        if win_xsize is None or win_ysize is None:
+            return self._array.copy()
+        return self._array[yoff : yoff + win_ysize, xoff : xoff + win_xsize].copy()
+
+
+class _FakeGdalBand:
+    def __init__(self, array, mask, data_type: str, scale: float | None = 1.0, offset: float | None = 0.0) -> None:
+        self._array = array
+        self._mask = _FakeGdalMaskBand(mask)
+        self.DataType = data_type
+        self._scale = scale
+        self._offset = offset
+        self.read_calls: list[tuple[int, int, int, int]] = []
+        self.nodata = None
+
+    def GetMaskBand(self) -> _FakeGdalMaskBand:
+        return self._mask
+
+    def GetScale(self):
+        return self._scale
+
+    def GetOffset(self):
+        return self._offset
+
+    def SetNoDataValue(self, value) -> None:
+        self.nodata = value
+
+    def ReadAsArray(self, xoff: int = 0, yoff: int = 0, win_xsize: int | None = None, win_ysize: int | None = None):
+        if win_xsize is None or win_ysize is None:
+            return self._array.copy()
+        self.read_calls.append((xoff, yoff, win_xsize, win_ysize))
+        return self._array[yoff : yoff + win_ysize, xoff : xoff + win_xsize].copy()
+
+    def WriteArray(self, block, xoff: int = 0, yoff: int = 0) -> None:
+        h, w = block.shape
+        self._array[yoff : yoff + h, xoff : xoff + w] = block
+
+
+class _FakeGdalDataset:
+    def __init__(self, array, mask, gt: tuple[float, ...], data_type: str = "Int32", scale: float | None = 1.0, offset: float | None = 0.0) -> None:
+        self.RasterYSize, self.RasterXSize = array.shape
+        self._gt = gt
+        self._proj = ""
+        self._band = _FakeGdalBand(array, mask, data_type=data_type, scale=scale, offset=offset)
+
+    def GetGeoTransform(self) -> tuple[float, ...]:
+        return self._gt
+
+    def SetGeoTransform(self, gt: tuple[float, ...]) -> None:
+        self._gt = gt
+
+    def SetProjection(self, wkt: str) -> None:
+        self._proj = wkt
+
+    def GetRasterBand(self, index: int) -> _FakeGdalBand:
+        assert index == 1
+        return self._band
+
+    def ReadAsArray(self, xoff: int = 0, yoff: int = 0, win_xsize: int | None = None, win_ysize: int | None = None):
+        return self._band.ReadAsArray(xoff, yoff, win_xsize, win_ysize)
+
+    def FlushCache(self) -> None:
+        return None
+
+
+class CheckedRasterValidationOptimizationTests(unittest.TestCase):
+    """Tests for lazy _read_on_grid allocations and strip-level polygon mask rasterization."""
+
+    def setUp(self) -> None:
+        import numpy as np
+
+        self.np = np
+        self.grid = {
+            "x0": 0.0,
+            "y0": 1024.0,
+            "dx": 1.0,
+            "dy": 1.0,
+            "cols": 1024,
+            "rows": 1024,
+            "crs_wkt": 'PROJCS["synthetic"]',
+        }
+        self.gt = (0.0, 1.0, 0.0, 1024.0, 0.0, -1.0)
+
+    def _fake_gdal_module(self, *, fail_on_call: int | None = None):
+        np = self.np
+        diag_datasets: list[_FakeGdalDataset] = []
+        mem_datasets: list[_FakeGdalDataset] = []
+        rasterize_calls: list[dict] = []
+
+        class _MemDriver:
+            def Create(self, _name: str, w: int, h: int, _bands: int, _dtype: str, options=None):
+                arr = np.zeros((h, w), dtype=np.uint8)
+                ds = _FakeGdalDataset(arr, np.full((h, w), 255, dtype=np.uint8), (0, 1, 0, 0, 0, -1), data_type="Byte")
+                mem_datasets.append(ds)
+                return ds
+
+        class _GTiffDriver:
+            def Create(self, _name: str, w: int, h: int, _bands: int, _dtype: str, options=None):
+                arr = np.full((h, w), 255, dtype=np.uint8)
+                ds = _FakeGdalDataset(arr, np.full((h, w), 255, dtype=np.uint8), (0, 1, 0, 0, 0, -1), data_type="Byte")
+                diag_datasets.append(ds)
+                return ds
+
+        def get_driver(name: str):
+            return _MemDriver() if name == "MEM" else _GTiffDriver()
+
+        def rasterize_layer(mem_ds, _bands, layer, burn_values=None, options=None):
+            call_idx = len(rasterize_calls) + 1
+            opts = list(options or [])
+            burn = burn_values[0]
+            rasterize_calls.append({"w": mem_ds.RasterXSize, "h": mem_ds.RasterYSize, "burn": burn, "options": opts})
+            if fail_on_call == call_idx:
+                return 1
+            gt = mem_ds.GetGeoTransform()
+            col0 = round((gt[0] - self.grid["x0"]) / self.grid["dx"])
+            row0 = round((self.grid["y0"] - gt[3]) / self.grid["dy"])
+            h, w = mem_ds.RasterYSize, mem_ds.RasterXSize
+            sl = (slice(row0, row0 + h), slice(col0, col0 + w))
+            mask = layer.touched_mask[sl] if "ALL_TOUCHED=TRUE" in opts else layer.center_mask[sl]
+            mem_ds._band._array[mask] = burn
+            return 0
+
+        fake_gdal = SimpleNamespace(
+            GDT_Byte="Byte",
+            GetDataTypeName=lambda dt: dt,
+            GetDriverByName=get_driver,
+            RasterizeLayer=rasterize_layer,
+        )
+        return fake_gdal, diag_datasets, mem_datasets, rasterize_calls
+
+    def test_read_on_grid_lazy_flags_skip_unused_allocations(self) -> None:
+        np = self.np
+        data = np.array([[10, 20], [30, 40]], dtype=np.int32)
+        mask = np.full((2, 2), 255, dtype=np.uint8)
+        ds = _FakeGdalDataset(data, mask, (0.0, 1.0, 0.0, 2.0, 0.0, -1.0), data_type="Int32")
+        grid = {"x0": 0.0, "y0": 2.0, "dx": 1.0, "dy": 1.0, "cols": 2, "rows": 2, "crs_wkt": "wkt"}
+        fake_gdal = SimpleNamespace(GetDataTypeName=lambda dt: dt)
+
+        with patch.object(checked, "_backend", return_value=(np, fake_gdal, None, None)):
+            # RAW integer read with need_physical=False must not allocate float64 arrays.
+            with patch.object(np, "zeros", wraps=np.zeros) as zeros_spy:
+                raw, phys, present, valid = checked._read_on_grid(
+                    ds, grid, 0, 0, 2, 2, {"value_space": "RAW"},
+                    need_raw=True, need_physical=False, compute_valid=True,
+                )
+            self.assertIsNotNone(raw)
+            self.assertEqual(raw.dtype, np.int64)
+            self.assertIsNone(phys)
+            self.assertTrue(present.all())
+            self.assertTrue(valid.all())
+            self.assertFalse(any(call.kwargs.get("dtype") == "float64" for call in zeros_spy.call_args_list))
+
+            # Source read with need_raw=True, need_physical=False, compute_valid=False skips both phys and valid.
+            raw2, phys2, present2, valid2 = checked._read_on_grid(
+                ds, grid, 0, 0, 2, 2, {"value_space": "RAW"},
+                need_raw=True, need_physical=False, compute_valid=False,
+            )
+            self.assertIsNotNone(raw2)
+            self.assertIsNone(phys2)
+            self.assertTrue(present2.all())
+            self.assertIsNone(valid2)
+
+            # Float read with need_raw=False skips raw_values allocation.
+            raw3, phys3, present3, valid3 = checked._read_on_grid(
+                ds, grid, 0, 0, 2, 2, {"value_space": "RAW"},
+                need_raw=False, need_physical=True, compute_valid=False,
+            )
+            self.assertIsNone(raw3)
+            self.assertIsNotNone(phys3)
+            self.assertEqual(phys3.dtype, np.float64)
+            self.assertTrue(present3.all())
+            self.assertIsNone(valid3)
+
+    def test_read_on_grid_preserves_inv11_post_scale_inf_rejection(self) -> None:
+        np = self.np
+        data = np.array([[1, 2000]], dtype=np.int32)
+        mask = np.full((1, 2), 255, dtype=np.uint8)
+        # 2000 * 1e306 overflows float64 to +inf, while 1 * 1e306 stays finite.
+        ds = _FakeGdalDataset(data, mask, (0.0, 1.0, 0.0, 1.0, 0.0, -1.0), data_type="Int32", scale=1e306, offset=0.0)
+        grid = {"x0": 0.0, "y0": 1.0, "dx": 1.0, "dy": 1.0, "cols": 2, "rows": 1, "crs_wkt": "wkt"}
+        fake_gdal = SimpleNamespace(GetDataTypeName=lambda dt: dt)
+
+        with patch.object(checked, "_backend", return_value=(np, fake_gdal, None, None)):
+            for need_physical in (True, False):
+                with self.subTest(need_physical=need_physical):
+                    _raw, _phys, present, valid = checked._read_on_grid(
+                        ds, grid, 0, 0, 2, 1, {"value_space": "PHYSICAL"},
+                        need_raw=True, need_physical=need_physical, compute_valid=True,
+                    )
+                    self.assertEqual(present.tolist(), [[True, True]])
+                    self.assertEqual(valid.tolist(), [[True, False]])
+
+    def test_validate_output_strip_masks_match_per_block_and_skip_exterior_src_reads(self) -> None:
+        np = self.np
+        # 1024x1024 grid (4 blocks of 512x512). Polygon occupies top-left quadrant with a hole and a boundary tie.
+        center = np.zeros((1024, 1024), dtype=bool)
+        center[100:400, 100:400] = True
+        center[200:250, 200:250] = False  # interior hole
+        touched = center.copy()
+        touched[99, 100:400] = True  # boundary-tie strip
+
+        src_arr = np.arange(1024 * 1024, dtype=np.int32).reshape(1024, 1024)
+        src_mask = np.full((1024, 1024), 255, dtype=np.uint8)
+        out_arr = np.zeros((1024, 1024), dtype=np.int32)
+        out_mask = np.zeros((1024, 1024), dtype=np.uint8)
+        out_arr[center] = src_arr[center]
+        out_mask[center] = 255
+        out_arr[99, 100:110] = src_arr[99, 100:110]  # 10 preserved boundary-tie cells
+        out_mask[99, 100:110] = 255
+
+        meta = {"grid": self.grid, "pixel_type": "Int32", "scale": 1, "offset": 0}
+        results = {}
+        call_counts = {}
+        src_read_counts = {}
+
+        for label, mem_cap in (
+            ("single_strip", 64 * 1024 * 1024),
+            ("multi_strip", 512 * 1024),
+            ("per_block_fallback", 256 * 1024),
+        ):
+            src_ds = _FakeGdalDataset(src_arr, src_mask, self.gt, data_type="Int32")
+            out_ds = _FakeGdalDataset(out_arr, out_mask, self.gt, data_type="Int32")
+            fake_gdal, diags, _mems, rasterize_calls = self._fake_gdal_module()
+            layer = SimpleNamespace(
+                center_mask=center,
+                touched_mask=touched,
+                SetSpatialFilterRect=MagicMock(),
+                SetSpatialFilter=MagicMock(),
+            )
+            with (
+                patch.object(checked, "_MAX_MASK_MEM_BYTES", mem_cap),
+                patch.object(checked, "_backend", return_value=(np, fake_gdal, None, None)),
+                patch.object(checked, "_raster", side_effect=[(src_ds, meta), (out_ds, meta)]),
+                patch.object(checked, "_same_crs", return_value=None),
+            ):
+                checks, frac = checked._validate_output(
+                    "src.tif", "out.tif", self.grid, layer, [0.0, 0.0, 1024.0, 1024.0],
+                    {"value_space": "RAW"}, 1.0, "diag.tif",
+                )
+            layer.SetSpatialFilter.assert_called_with(None)
+            results[label] = (checks, frac, diags[0]._band._array.copy())
+            call_counts[label] = len(rasterize_calls)
+            src_read_counts[label] = len(src_ds._band.read_calls)
+
+        # Single-strip -> 2 calls, 2-strip -> 4 calls (<= 4), per-block fallback -> 8 calls (4 blocks * 2 passes).
+        self.assertEqual(call_counts["single_strip"], 2)
+        self.assertEqual(call_counts["multi_strip"], 4)
+        self.assertEqual(call_counts["per_block_fallback"], 8)
+
+        # Exterior 3 blocks have empty compare_mask, so src is only read for the 1 interior block.
+        for label in ("single_strip", "multi_strip", "per_block_fallback"):
+            self.assertEqual(src_read_counts[label], 1)
+
+        # All three modes produce identical QA checks, coverage fraction, and diagnostic raster.
+        base_checks, base_frac, base_diag = results["per_block_fallback"]
+        self.assertEqual(base_frac, 1.0)
+        for label in ("single_strip", "multi_strip"):
+            checks, frac, diag_arr = results[label]
+            self.assertEqual(checks, base_checks)
+            self.assertEqual(frac, base_frac)
+            self.assertTrue(np.array_equal(diag_arr, base_diag))
+
+    def test_validate_output_raises_on_rasterize_failure_and_resets_filter(self) -> None:
+        np = self.np
+        meta = {"grid": self.grid, "pixel_type": "Int32", "scale": 1, "offset": 0}
+        zeros = np.zeros((1024, 1024), dtype=np.int32)
+        mask = np.zeros((1024, 1024), dtype=np.uint8)
+        for fail_pass in (1, 2):
+            with self.subTest(fail_pass=fail_pass):
+                src_ds = _FakeGdalDataset(zeros, mask, self.gt, data_type="Int32")
+                out_ds = _FakeGdalDataset(zeros, mask, self.gt, data_type="Int32")
+                fake_gdal, _diags, _mems, _calls = self._fake_gdal_module(fail_on_call=fail_pass)
+                layer = SimpleNamespace(
+                    center_mask=np.zeros((1024, 1024), dtype=bool),
+                    touched_mask=np.zeros((1024, 1024), dtype=bool),
+                    SetSpatialFilterRect=MagicMock(),
+                    SetSpatialFilter=MagicMock(),
+                )
+                with (
+                    patch.object(checked, "_backend", return_value=(np, fake_gdal, None, None)),
+                    patch.object(checked, "_raster", side_effect=[(src_ds, meta), (out_ds, meta)]),
+                    patch.object(checked, "_same_crs", return_value=None),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "EXPECTED_MASK_RASTERIZATION_FAILED"):
+                        checked._validate_output(
+                            "src.tif", "out.tif", self.grid, layer, [0.0, 0.0, 1024.0, 1024.0],
+                            {"value_space": "RAW"}, 1.0, "diag.tif",
+                        )
+                layer.SetSpatialFilter.assert_called_with(None)
+
+
 if __name__ == "__main__":
     unittest.main()

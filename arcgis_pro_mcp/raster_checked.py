@@ -37,6 +37,7 @@ _ASSET_REQUIRED = {'asset_id', 'path', 'role', 'identity_basis', 'fingerprint'}
 _TIFF_APPENDED_SIDECARS = ('.aux.xml', '.ovr', '.msk', '.xml', '.vat.dbf', '.vat.cpg')
 _TIFF_REPLACED_SIDECARS = ('.tfw', '.tfwx', '.wld', '.prj')
 _INTEGER_PIXEL_TYPES = frozenset({'Byte', 'Int8', 'UInt16', 'Int16', 'UInt32', 'Int32'})
+_MAX_MASK_MEM_BYTES = 64 * 1024 * 1024
 
 def _is_reparse_point(path: Path) -> bool:
     if path.is_symlink():
@@ -506,7 +507,19 @@ def _window(reference: dict[str, Any], bounds: list[float]) -> dict[str, Any]:
     row1 = math.ceil((reference['y0'] - y0) / reference['dy'] - 1e-08)
     return dict(reference, x0=reference['x0'] + col0 * reference['dx'], y0=reference['y0'] - row0 * reference['dy'], cols=col1 - col0, rows=row1 - row0)
 
-def _read_on_grid(ds: Any, grid: dict[str, Any], col: int, row: int, width: int, height: int, validity: dict[str, Any]):
+def _read_on_grid(
+    ds: Any,
+    grid: dict[str, Any],
+    col: int,
+    row: int,
+    width: int,
+    height: int,
+    validity: dict[str, Any],
+    *,
+    need_raw: bool = True,
+    need_physical: bool = True,
+    compute_valid: bool = True,
+):
     np, gdal, _ogr, _osr = _backend()
     gt = ds.GetGeoTransform()
     dc = round((gt[0] - grid['x0']) / grid['dx'])
@@ -515,10 +528,10 @@ def _read_on_grid(ds: Any, grid: dict[str, Any], col: int, row: int, width: int,
     right, bottom = (min(col + width, dc + ds.RasterXSize), min(row + height, dr + ds.RasterYSize))
     band = ds.GetRasterBand(1)
     is_int = gdal.GetDataTypeName(band.DataType) in _INTEGER_PIXEL_TYPES
-    raw_values = np.zeros((height, width), dtype='int64' if is_int else 'float64')
-    values = np.zeros((height, width), dtype='float64')
+    raw_values = np.zeros((height, width), dtype='int64' if is_int else 'float64') if need_raw else None
+    values = np.zeros((height, width), dtype='float64') if need_physical else None
     raw_present = np.zeros((height, width), dtype=bool)
-    valid = np.zeros((height, width), dtype=bool)
+    valid = np.zeros((height, width), dtype=bool) if compute_valid else None
     if right <= left or bottom <= top:
         return (raw_values, values, raw_present, valid)
     data = band.ReadAsArray(left - dc, top - dr, right - left, bottom - top)
@@ -526,28 +539,58 @@ def _read_on_grid(ds: Any, grid: dict[str, Any], col: int, row: int, width: int,
     if data is None or flags is None:
         raise RuntimeError('RASTER_BLOCK_READ_FAILED')
     present = flags != 0
-    physical = data.astype('float64') * (band.GetScale() if band.GetScale() is not None else 1)
-    physical += band.GetOffset() if band.GetOffset() is not None else 0
-    tested = physical if validity.get('value_space') == 'PHYSICAL' else data
-    ok = present & np.isfinite(data) & np.isfinite(tested)
-    for value in validity.get('invalid_values', []):
-        ok &= tested != value
-    if 'minimum' in validity:
-        ok &= tested >= validity['minimum']
-    if 'maximum' in validity:
-        ok &= tested <= validity['maximum']
+    want_physical = need_physical or (compute_valid and validity.get('value_space') == 'PHYSICAL')
+    physical = None
+    if want_physical:
+        scale = band.GetScale()
+        offset = band.GetOffset()
+        physical = data.astype('float64') * (scale if scale is not None else 1)
+        physical += offset if offset is not None else 0
     sl = (slice(top - row, bottom - row), slice(left - col, right - col))
-    raw_values[sl] = data.astype('int64' if is_int else 'float64')
-    values[sl] = physical
+    if raw_values is not None:
+        raw_values[sl] = data
+    if values is not None:
+        values[sl] = physical
     raw_present[sl] = present
-    valid[sl] = ok
+    if valid is not None:
+        tested = physical if validity.get('value_space') == 'PHYSICAL' else data
+        ok = present & np.isfinite(data) & np.isfinite(tested)
+        for value in validity.get('invalid_values', []):
+            ok &= tested != value
+        if 'minimum' in validity:
+            ok &= tested >= validity['minimum']
+        if 'maximum' in validity:
+            ok &= tested <= validity['maximum']
+        valid[sl] = ok
     return (raw_values, values, raw_present, valid)
+
+
+def _rasterize_mask_ds(gdal: Any, layer: Any, grid: dict[str, Any], gt: tuple[float, ...], col: int, row: int, w: int, h: int):
+    x, y = (gt[0] + col * gt[1], gt[3] + row * gt[5])
+    eps_x = 1e-06 * grid['dx']
+    eps_y = 1e-06 * grid['dy']
+    layer.SetSpatialFilterRect(x - eps_x, y - h * grid['dy'] - eps_y, x + w * grid['dx'] + eps_x, y + eps_y)
+    mem = gdal.GetDriverByName('MEM').Create('', w, h, 1, gdal.GDT_Byte)
+    if mem is None:
+        raise RuntimeError('EXPECTED_MASK_RASTERIZATION_FAILED')
+    try:
+        mem.SetGeoTransform((x, gt[1], 0, y, 0, gt[5]))
+        mem.SetProjection(grid['crs_wkt'])
+        if gdal.RasterizeLayer(mem, [1], layer, burn_values=[1], options=['ALL_TOUCHED=TRUE']) != 0:
+            raise RuntimeError('EXPECTED_MASK_RASTERIZATION_FAILED')
+        if gdal.RasterizeLayer(mem, [1], layer, burn_values=[2], options=['ALL_TOUCHED=FALSE']) != 0:
+            raise RuntimeError('EXPECTED_MASK_RASTERIZATION_FAILED')
+        return mem
+    except Exception:
+        mem = None
+        raise
 
 def _validate_output(source: str, output: str, grid: dict[str, Any], layer: Any, bounds: list[float], validity: dict[str, Any], minimum: float, diagnostic: str):
     np, gdal, _ogr, _osr = _backend()
     src = None
     out = None
     diag = None
+    strip_mem = None
     try:
         src, sm = _raster(source)
         out, om = _raster(output)
@@ -564,29 +607,36 @@ def _validate_output(source: str, output: str, grid: dict[str, Any], layer: Any,
         diag.SetProjection(grid['crs_wkt'])
         diag.GetRasterBand(1).SetNoDataValue(255)
         exact_int_compare = sm['pixel_type'] in _INTEGER_PIXEL_TYPES and om['pixel_type'] in _INTEGER_PIXEL_TYPES and (sm['scale'] == om['scale']) and (sm['offset'] == om['offset'])
+        out_need_physical = (not exact_int_compare) or (validity.get('value_space') == 'PHYSICAL')
+        strip_rows = (_MAX_MASK_MEM_BYTES // grid['cols'] // 512) * 512 if layer is not None and grid['cols'] > 0 else 0
+        strip_row_start = -1
+        strip_row_end = -1
         expected = covered = outside = boundary_ties = different = blocks = 0
         for row in range(0, grid['rows'], 512):
+            if layer is not None and strip_rows > 0 and row >= strip_row_end:
+                strip_mem = None
+                strip_row_start = row
+                strip_h = min(strip_rows, grid['rows'] - row)
+                strip_row_end = row + strip_h
+                strip_mem = _rasterize_mask_ds(gdal, layer, grid, gt, 0, strip_row_start, grid['cols'], strip_h)
             for col in range(0, grid['cols'], 512):
                 w, h = (min(512, grid['cols'] - col), min(512, grid['rows'] - row))
                 x, y = (gt[0] + col * gt[1], gt[3] + row * gt[5])
                 if layer is not None:
-                    eps_x = 1e-06 * grid['dx']
-                    eps_y = 1e-06 * grid['dy']
-                    layer.SetSpatialFilterRect(x - eps_x, y - h * grid['dy'] - eps_y, x + w * grid['dx'] + eps_x, y + eps_y)
-                    mem = gdal.GetDriverByName('MEM').Create('', w, h, 1, gdal.GDT_Byte)
-                    mem.SetGeoTransform((x, gt[1], 0, y, 0, gt[5]))
-                    mem.SetProjection(grid['crs_wkt'])
-                    if gdal.RasterizeLayer(mem, [1], layer, burn_values=[1], options=['ALL_TOUCHED=FALSE']) != 0:
-                        raise RuntimeError('EXPECTED_MASK_RASTERIZATION_FAILED')
-                    e = mem.ReadAsArray() == 1
-                    mem = None
-                    mem_touched = gdal.GetDriverByName('MEM').Create('', w, h, 1, gdal.GDT_Byte)
-                    mem_touched.SetGeoTransform((x, gt[1], 0, y, 0, gt[5]))
-                    mem_touched.SetProjection(grid['crs_wkt'])
-                    if gdal.RasterizeLayer(mem_touched, [1], layer, burn_values=[1], options=['ALL_TOUCHED=TRUE']) != 0:
-                        raise RuntimeError('EXPECTED_MASK_RASTERIZATION_FAILED')
-                    e_touched = (mem_touched.ReadAsArray() == 1) | e
-                    mem_touched = None
+                    if strip_mem is not None:
+                        mask_block = strip_mem.ReadAsArray(col, row - strip_row_start, w, h)
+                        if mask_block is None:
+                            raise RuntimeError('EXPECTED_MASK_RASTERIZATION_FAILED')
+                    else:
+                        block_mem = _rasterize_mask_ds(gdal, layer, grid, gt, col, row, w, h)
+                        try:
+                            mask_block = block_mem.ReadAsArray()
+                            if mask_block is None:
+                                raise RuntimeError('EXPECTED_MASK_RASTERIZATION_FAILED')
+                        finally:
+                            block_mem = None
+                    e = mask_block == 2
+                    e_touched = mask_block != 0
                 else:
                     cell_x0 = x + np.arange(w) * grid['dx']
                     cell_x1 = cell_x0 + grid['dx']
@@ -600,20 +650,33 @@ def _validate_output(source: str, output: str, grid: dict[str, Any], layer: Any,
                     e_intersect = ((cell_x1 > bounds[0] + eps_x) & (cell_x0 < bounds[2] - eps_x))[None, :] & ((cell_y1 > bounds[1] + eps_y) & (cell_y0 < bounds[3] - eps_y))[:, None]
                     e_touched = e_intersect | e
                 boundary_tie_zone = e_touched & ~e
-                a_raw, a_phys, a_present, a_valid = _read_on_grid(out, grid, col, row, w, h, validity)
-                b_raw, b_phys, b_present, _b_valid = _read_on_grid(src, grid, col, row, w, h, validity)
+                a_raw, a_phys, a_present, a_valid = _read_on_grid(
+                    out, grid, col, row, w, h, validity,
+                    need_raw=exact_int_compare,
+                    need_physical=out_need_physical,
+                    compute_valid=True,
+                )
                 expected += int(e.sum())
                 covered += int((e & a_valid).sum())
                 outside_leak = ~e_touched & a_present
                 outside += int(outside_leak.sum())
                 boundary_ties += int((boundary_tie_zone & a_present).sum())
-                vals_equal = a_raw == b_raw if exact_int_compare else (a_phys == b_phys) | np.isnan(a_phys) & np.isnan(b_phys)
-                different += int((e_touched & a_present & (~b_present | ~vals_equal)).sum())
+                compare_mask = e_touched & a_present
+                if compare_mask.any():
+                    b_raw, b_phys, b_present, _b_valid = _read_on_grid(
+                        src, grid, col, row, w, h, validity,
+                        need_raw=exact_int_compare,
+                        need_physical=not exact_int_compare,
+                        compute_valid=False,
+                    )
+                    vals_equal = a_raw == b_raw if exact_int_compare else (a_phys == b_phys) | np.isnan(a_phys) & np.isnan(b_phys)
+                    different += int((compare_mask & (~b_present | ~vals_equal)).sum())
                 diagnostic_block = np.where(e, np.where(a_valid, 0, 1), np.where(outside_leak, 2, 255)).astype('uint8')
                 diag.GetRasterBand(1).WriteArray(diagnostic_block, col, row)
                 blocks += 1
         diag.FlushCache()
     finally:
+        strip_mem = None
         diag = None
         out = None
         src = None
