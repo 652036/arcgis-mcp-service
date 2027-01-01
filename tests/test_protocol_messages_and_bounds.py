@@ -522,6 +522,301 @@ class GeodatabaseListBoundsTests(unittest.TestCase):
         self.assertEqual(direct["total_count"], 15)
         self.assertTrue(direct["truncated"])
 
+    def test_workspace_list_domains_delegates_and_caps_coded_values(self) -> None:
+        server = importlib.import_module("arcgis_pro_mcp.server")
+        self.assertFalse(hasattr(server, "_list_workspace_domains"))
+
+        fake_domains = [
+            SimpleNamespace(
+                name=f"Dom_{i}",
+                description=f"Domain {i}",
+                type="TEXT",
+                domainType="CODED",
+                owner="",
+                splitPolicy="DEFAULT",
+                mergePolicy="DEFAULT",
+                codedValues={f"C{j}": f"Label {j}" for j in range(250)},
+                range=None,
+            )
+            for i in range(12)
+        ]
+        fake_arcpy = SimpleNamespace(
+            Exists=lambda _p: True,
+            da=SimpleNamespace(ListDomains=lambda _ws: fake_domains),
+        )
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = os.path.realpath(raw_root)
+            with (
+                patch.dict(os.environ, {"ARCGIS_PRO_MCP_INPUT_ROOTS": root}, clear=True),
+                patch.object(server, "_arcpy", return_value=fake_arcpy),
+            ):
+                default_capped = json.loads(server.arcgis_pro_workspace_list_domains(root))
+                explicit_capped = json.loads(
+                    server.arcgis_pro_workspace_list_domains(root, max_items=4, max_coded_values=5)
+                )
+                clamped_min = json.loads(
+                    server.arcgis_pro_workspace_list_domains(root, max_items=0, max_coded_values=-3)
+                )
+                full = json.loads(
+                    server.arcgis_pro_workspace_list_domains(root, max_items=50, max_coded_values=300)
+                )
+
+        self.assertEqual(len(default_capped["domains"]), 12)
+        self.assertEqual(default_capped["total_count"], 12)
+        self.assertFalse(default_capped["truncated"])
+        self.assertEqual(len(default_capped["domains"][0]["coded_values"]), 200)
+        self.assertEqual(default_capped["domains"][0]["coded_value_count"], 250)
+        self.assertTrue(default_capped["domains"][0]["coded_values_truncated"])
+
+        self.assertEqual(len(explicit_capped["domains"]), 4)
+        self.assertEqual(explicit_capped["total_count"], 12)
+        self.assertTrue(explicit_capped["truncated"])
+        self.assertEqual(len(explicit_capped["domains"][0]["coded_values"]), 5)
+        self.assertEqual(explicit_capped["domains"][0]["coded_value_count"], 250)
+        self.assertTrue(explicit_capped["domains"][0]["coded_values_truncated"])
+
+        self.assertEqual(len(clamped_min["domains"]), 1)
+        self.assertTrue(clamped_min["truncated"])
+        self.assertEqual(len(clamped_min["domains"][0]["coded_values"]), 1)
+        self.assertTrue(clamped_min["domains"][0]["coded_values_truncated"])
+
+        self.assertEqual(len(full["domains"]), 12)
+        self.assertFalse(full["truncated"])
+        self.assertEqual(len(full["domains"][0]["coded_values"]), 250)
+        self.assertFalse(full["domains"][0]["coded_values_truncated"])
+
+    def test_dataset_schema_bounds_fields_indexes_relationships_and_subtypes(self) -> None:
+        server = importlib.import_module("arcgis_pro_mcp.server")
+        fake_fields = [
+            SimpleNamespace(
+                name=f"F{i}",
+                aliasName=f"Field {i}",
+                type="String",
+                length=32,
+                isNullable=True,
+                required=False,
+                editable=True,
+                domain="",
+                defaultValue=None,
+            )
+            for i in range(30)
+        ]
+        fake_indexes = [
+            SimpleNamespace(
+                name=f"IDX_{i}",
+                isUnique=(i == 0),
+                isAscending=True,
+                fields=[SimpleNamespace(name=f"F{i}")],
+            )
+            for i in range(20)
+        ]
+        fake_relationships = [f"Rel_{i}" for i in range(18)]
+        fake_subtypes = {
+            code: {
+                "Name": f"Subtype_{code}",
+                "Default": code == 0,
+                "SubtypeField": "TYPE",
+                "FieldValues": {
+                    f"F{j}": (f"val_{j}", SimpleNamespace(name=f"Dom_{j}"))
+                    for j in range(25)
+                },
+            }
+            for code in range(12)
+        }
+        fake_arcpy = SimpleNamespace(
+            Exists=lambda _p: True,
+            Describe=lambda path: SimpleNamespace(
+                dataType="FeatureClass",
+                catalogPath=path,
+                shapeType="Polygon",
+                OIDFieldName="OBJECTID",
+                isVersioned=False,
+                editorTrackingEnabled=False,
+                hasAttachments=False,
+                relationshipClassNames=fake_relationships,
+                spatialReference=SimpleNamespace(name="WGS 84", factoryCode=4326),
+            ),
+            ListFields=lambda _p: fake_fields,
+            ListIndexes=lambda _p: fake_indexes,
+            da=SimpleNamespace(ListSubtypes=lambda _p: fake_subtypes),
+        )
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = os.path.realpath(raw_root)
+            dataset = str(Path(root) / "data.gdb" / "Parcels")
+            with (
+                patch.dict(os.environ, {"ARCGIS_PRO_MCP_INPUT_ROOTS": root}, clear=True),
+                patch.object(server, "_arcpy", return_value=fake_arcpy),
+            ):
+                capped = json.loads(
+                    server.arcgis_pro_dataset_schema(
+                        dataset,
+                        max_fields=5,
+                        max_indexes=4,
+                        max_relationships=3,
+                        max_subtypes=4,
+                        max_subtype_fields=6,
+                    )
+                )
+                only_subtype_fields = json.loads(
+                    server.arcgis_pro_dataset_schema(
+                        dataset,
+                        max_fields=100,
+                        max_indexes=100,
+                        max_relationships=100,
+                        max_subtypes=100,
+                        max_subtype_fields=10,
+                    )
+                )
+                clamped_min = json.loads(
+                    server.arcgis_pro_dataset_schema(
+                        dataset,
+                        max_fields=0,
+                        max_indexes=-1,
+                        max_relationships=0,
+                        max_subtypes=0,
+                        max_subtype_fields=0,
+                    )
+                )
+                full = json.loads(server.arcgis_pro_dataset_schema(dataset))
+
+        self.assertEqual(len(capped["fields"]), 5)
+        self.assertEqual(capped["fields_total"], 30)
+        self.assertTrue(capped["fields_truncated"])
+        self.assertEqual(len(capped["indexes"]), 4)
+        self.assertEqual(capped["indexes_total"], 20)
+        self.assertTrue(capped["indexes_truncated"])
+        self.assertEqual(len(capped["relationship_class_names"]), 3)
+        self.assertEqual(capped["relationship_classes_total"], 18)
+        self.assertTrue(capped["relationship_classes_truncated"])
+        self.assertEqual(len(capped["subtypes"]), 4)
+        self.assertEqual(capped["subtypes_total"], 12)
+        self.assertTrue(capped["subtypes_truncated"])
+        self.assertEqual(len(capped["subtypes"][0]["field_values"]), 6)
+        self.assertEqual(capped["subtypes"][0]["field_values_total"], 25)
+        self.assertTrue(capped["subtypes"][0]["field_values_truncated"])
+        self.assertTrue(capped["truncated"])
+
+        self.assertFalse(only_subtype_fields["fields_truncated"])
+        self.assertFalse(only_subtype_fields["indexes_truncated"])
+        self.assertFalse(only_subtype_fields["relationship_classes_truncated"])
+        self.assertFalse(only_subtype_fields["subtypes_truncated"])
+        self.assertEqual(len(only_subtype_fields["subtypes"][0]["field_values"]), 10)
+        self.assertTrue(only_subtype_fields["subtypes"][0]["field_values_truncated"])
+        self.assertTrue(only_subtype_fields["truncated"])
+
+        self.assertEqual(len(clamped_min["fields"]), 1)
+        self.assertEqual(len(clamped_min["indexes"]), 1)
+        self.assertEqual(len(clamped_min["relationship_class_names"]), 1)
+        self.assertEqual(len(clamped_min["subtypes"]), 1)
+        self.assertEqual(len(clamped_min["subtypes"][0]["field_values"]), 1)
+        self.assertTrue(clamped_min["truncated"])
+
+        self.assertEqual(len(full["fields"]), 30)
+        self.assertEqual(len(full["indexes"]), 20)
+        self.assertEqual(len(full["relationship_class_names"]), 18)
+        self.assertEqual(len(full["subtypes"]), 12)
+        self.assertEqual(len(full["subtypes"][0]["field_values"]), 25)
+        self.assertFalse(full["subtypes"][0]["field_values_truncated"])
+        self.assertFalse(full["truncated"])
+
+    def test_get_metadata_omits_thumbnail_by_default_and_bounds_text_fields(self) -> None:
+        server = importlib.import_module("arcgis_pro_mcp.server")
+        large_thumb = "data:image/png;base64," + ("A" * 50000)
+        long_desc = "D" * 6000
+        long_summary = "S" * 5000
+        huge_desc = "X" * 70000
+
+        def _make_arcpy(desc_text: str, thumb: str | None) -> SimpleNamespace:
+            md_obj = SimpleNamespace(
+                title="Parcel Layer",
+                tags="parcels, cadastre",
+                summary=long_summary,
+                description=desc_text,
+                credits="GIS Team",
+                accessConstraints="Internal",
+                isReadOnly=True,
+                thumbnailUri=thumb,
+            )
+            return SimpleNamespace(metadata=SimpleNamespace(Metadata=lambda _p: md_obj))
+
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = os.path.realpath(raw_root)
+            dataset = str(Path(root) / "data.gdb" / "Parcels")
+            with patch.dict(os.environ, {"ARCGIS_PRO_MCP_INPUT_ROOTS": root}, clear=True):
+                with patch.object(server, "_arcpy", return_value=_make_arcpy(long_desc, large_thumb)):
+                    default_res = json.loads(server.arcgis_pro_get_metadata(dataset))
+                    with_thumb = json.loads(
+                        server.arcgis_pro_get_metadata(dataset, include_thumbnail=True, max_text_chars=10000)
+                    )
+                    clamped_min = json.loads(server.arcgis_pro_get_metadata(dataset, max_text_chars=10))
+                with patch.object(server, "_arcpy", return_value=_make_arcpy(huge_desc, None)):
+                    clamped_max = json.loads(
+                        server.arcgis_pro_get_metadata(dataset, include_thumbnail=True, max_text_chars=200000)
+                    )
+
+        md_default = default_res["metadata"]
+        self.assertNotIn("thumbnailUri", md_default)
+        self.assertTrue(md_default["has_thumbnail"])
+        self.assertEqual(md_default["thumbnail_length"], len(large_thumb))
+        self.assertEqual(len(md_default["description"]), 4000)
+        self.assertEqual(len(md_default["summary"]), 4000)
+        self.assertEqual(md_default["title"], "Parcel Layer")
+        self.assertTrue(md_default["isReadOnly"])
+        self.assertEqual(md_default["truncated_fields"], ["summary", "description"])
+        self.assertTrue(md_default["truncated"])
+
+        md_with_thumb = with_thumb["metadata"]
+        self.assertEqual(md_with_thumb["thumbnailUri"], large_thumb)
+        self.assertTrue(md_with_thumb["has_thumbnail"])
+        self.assertEqual(md_with_thumb["thumbnail_length"], len(large_thumb))
+        self.assertEqual(len(md_with_thumb["description"]), 6000)
+        self.assertEqual(len(md_with_thumb["summary"]), 5000)
+        self.assertEqual(md_with_thumb["truncated_fields"], [])
+        self.assertFalse(md_with_thumb["truncated"])
+
+        md_min = clamped_min["metadata"]
+        self.assertEqual(len(md_min["description"]), 100)
+        self.assertEqual(len(md_min["summary"]), 100)
+        self.assertTrue(md_min["truncated"])
+
+        md_max = clamped_max["metadata"]
+        self.assertNotIn("thumbnailUri", md_max)
+        self.assertFalse(md_max["has_thumbnail"])
+        self.assertEqual(md_max["thumbnail_length"], 0)
+        self.assertEqual(len(md_max["description"]), 65536)
+        self.assertEqual(md_max["truncated_fields"], ["description"])
+        self.assertTrue(md_max["truncated"])
+
+    def test_inspection_tools_expose_documented_draft_2020_12_schemas(self) -> None:
+        server = importlib.import_module("arcgis_pro_mcp.server")
+
+        async def _list_tools() -> list[Any]:
+            return await server.mcp.list_tools()
+
+        tools = {tool.name: tool for tool in anyio.run(_list_tools)}
+        expected_optional_params = {
+            "arcgis_pro_workspace_list_domains": ("max_items", "max_coded_values"),
+            "arcgis_pro_dataset_schema": (
+                "max_fields",
+                "max_indexes",
+                "max_relationships",
+                "max_subtypes",
+                "max_subtype_fields",
+            ),
+            "arcgis_pro_get_metadata": ("include_thumbnail", "max_text_chars"),
+        }
+        for tool_name, params in expected_optional_params.items():
+            with self.subTest(tool=tool_name):
+                tool = tools[tool_name]
+                schema = tool.inputSchema
+                jsonschema.Draft202012Validator.check_schema(schema)
+                required = set(schema.get("required") or [])
+                props = schema["properties"]
+                for param in params:
+                    self.assertIn(param, props)
+                    self.assertNotIn(param, required)
+                    self.assertTrue(str(props[param].get("description") or "").strip())
+
 
 if __name__ == "__main__":
     unittest.main()

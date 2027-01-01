@@ -562,28 +562,6 @@ def _list_workspace_datasets(arcpy: Any, workspace_path: str, dataset_type: str 
         names = arcpy.ListDatasets(wc, dataset_type.strip() or "") or []
     return [str(n) for n in names[:cap]]
 
-def _list_workspace_domains(arcpy: Any, workspace_path: str, max_items: int = 200) -> list[dict[str, Any]]:
-    cap = max(1, min(int(max_items), 2000))
-    list_domains = getattr(getattr(arcpy, "da", None), "ListDomains", None) or getattr(arcpy, "ListDomains", None)
-    if list_domains is None:
-        raise RuntimeError("当前 arcpy 版本不支持 ListDomains")
-    rows: list[dict[str, Any]] = []
-    for dom in (list_domains(workspace_path) or [])[:cap]:
-        row: dict[str, Any] = {}
-        for attr in ("name", "domainType", "fieldType", "splitPolicy", "mergePolicy", "description", "owner"):
-            try:
-                if (v := getattr(dom, attr, None)) is not None:
-                    row[attr] = v
-            except Exception:  # noqa: BLE001
-                pass
-        try:
-            if coded := getattr(dom, "codedValues", None):
-                row["coded_values"] = coded
-        except Exception:  # noqa: BLE001
-            pass
-        rows.append(row)
-    return rows
-
 def _validate_view_name(name: str, label: str) -> str:
     out = (name or "").strip()
     if not out:

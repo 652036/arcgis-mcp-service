@@ -90,34 +90,103 @@ def verify_output_dataset(arcpy: Any, output_path: str, *, require_nonempty: boo
             payload['count_available'] = False
     return payload
 
-def dataset_schema(arcpy: Any, dataset_path: str) -> dict[str, Any]:
+def dataset_schema(
+    arcpy: Any,
+    dataset_path: str,
+    max_fields: int=200,
+    max_indexes: int=100,
+    max_relationships: int=100,
+    max_subtypes: int=100,
+    max_subtype_fields: int=50,
+) -> dict[str, Any]:
     path = validate_input_path_optional(dataset_path, 'dataset_path')
     _require_exists(arcpy, path, 'dataset_path')
+    fields_cap = clamp_list_items(max_fields)
+    indexes_cap = clamp_list_items(max_indexes)
+    relationships_cap = clamp_list_items(max_relationships)
+    subtypes_cap = clamp_list_items(max_subtypes)
+    subtype_fields_cap = clamp_list_items(max_subtype_fields)
     desc = arcpy.Describe(path)
-    payload: dict[str, Any] = {'dataset_path': path, 'data_type': getattr(desc, 'dataType', None), 'catalog_path': getattr(desc, 'catalogPath', path), 'shape_type': getattr(desc, 'shapeType', None), 'oid_field_name': getattr(desc, 'OIDFieldName', None), 'is_versioned': bool(getattr(desc, 'isVersioned', False)), 'editor_tracking_enabled': bool(getattr(desc, 'editorTrackingEnabled', False)), 'has_attachments': bool(getattr(desc, 'hasAttachments', False)), 'relationship_class_names': list(getattr(desc, 'relationshipClassNames', None) or [])}
+    all_relationships = list(getattr(desc, 'relationshipClassNames', None) or [])
+    relationships_total = len(all_relationships)
+    relationship_class_names = all_relationships[:relationships_cap]
+    relationship_classes_truncated = relationships_total > len(relationship_class_names)
+    payload: dict[str, Any] = {
+        'dataset_path': path,
+        'data_type': getattr(desc, 'dataType', None),
+        'catalog_path': getattr(desc, 'catalogPath', path),
+        'shape_type': getattr(desc, 'shapeType', None),
+        'oid_field_name': getattr(desc, 'OIDFieldName', None),
+        'is_versioned': bool(getattr(desc, 'isVersioned', False)),
+        'editor_tracking_enabled': bool(getattr(desc, 'editorTrackingEnabled', False)),
+        'has_attachments': bool(getattr(desc, 'hasAttachments', False)),
+        'relationship_class_names': relationship_class_names,
+        'relationship_classes_total': relationships_total,
+        'relationship_classes_truncated': relationship_classes_truncated,
+    }
     spatial_reference = getattr(desc, 'spatialReference', None)
     if spatial_reference is not None:
         payload['spatial_reference'] = {'name': getattr(spatial_reference, 'name', None), 'factory_code': getattr(spatial_reference, 'factoryCode', None)}
+    all_fields = list(arcpy.ListFields(path) or [])
+    fields_total = len(all_fields)
     fields: list[dict[str, Any]] = []
-    for field in arcpy.ListFields(path) or []:
+    for field in all_fields[:fields_cap]:
         fields.append({'name': getattr(field, 'name', None), 'alias': getattr(field, 'aliasName', None), 'type': getattr(field, 'type', None), 'length': getattr(field, 'length', None), 'nullable': getattr(field, 'isNullable', None), 'required': getattr(field, 'required', None), 'editable': getattr(field, 'editable', None), 'domain': getattr(field, 'domain', None) or None, 'default_value': getattr(field, 'defaultValue', None)})
+    fields_truncated = fields_total > len(fields)
     payload['fields'] = fields
+    payload['fields_total'] = fields_total
+    payload['fields_truncated'] = fields_truncated
     list_indexes = getattr(arcpy, 'ListIndexes', None)
+    all_indexes = list(list_indexes(path) or []) if callable(list_indexes) else []
+    indexes_total = len(all_indexes)
     indexes: list[dict[str, Any]] = []
-    if callable(list_indexes):
-        for index in list_indexes(path) or []:
-            indexes.append({'name': getattr(index, 'name', None), 'unique': bool(getattr(index, 'isUnique', False)), 'ascending': bool(getattr(index, 'isAscending', False)), 'fields': [getattr(field, 'name', str(field)) for field in getattr(index, 'fields', [])]})
+    for index in all_indexes[:indexes_cap]:
+        indexes.append({'name': getattr(index, 'name', None), 'unique': bool(getattr(index, 'isUnique', False)), 'ascending': bool(getattr(index, 'isAscending', False)), 'fields': [getattr(field, 'name', str(field)) for field in getattr(index, 'fields', [])]})
+    indexes_truncated = indexes_total > len(indexes)
     payload['indexes'] = indexes
+    payload['indexes_total'] = indexes_total
+    payload['indexes_truncated'] = indexes_truncated
     list_subtypes_fn = getattr(getattr(arcpy, 'da', None), 'ListSubtypes', None)
+    subtypes_total = 0
+    subtypes_truncated = False
+    any_subtype_fields_truncated = False
     if callable(list_subtypes_fn):
-        payload['subtypes'] = _serialize_subtypes(list_subtypes_fn(path) or {})
+        subtypes, subtypes_total, subtypes_truncated = _serialize_subtypes(
+            list_subtypes_fn(path) or {},
+            max_subtypes=subtypes_cap,
+            max_subtype_fields=subtype_fields_cap,
+        )
+        payload['subtypes'] = subtypes
+        any_subtype_fields_truncated = any(bool(row.get('field_values_truncated')) for row in subtypes)
+    payload['subtypes_total'] = subtypes_total
+    payload['subtypes_truncated'] = subtypes_truncated
+    payload['truncated'] = (
+        fields_truncated
+        or indexes_truncated
+        or relationship_classes_truncated
+        or subtypes_truncated
+        or any_subtype_fields_truncated
+    )
     return payload
 
-def _serialize_subtypes(values: dict[Any, dict[str, Any]]) -> list[dict[str, Any]]:
+def _serialize_subtypes(
+    values: dict[Any, dict[str, Any]],
+    *,
+    max_subtypes: int | None=None,
+    max_subtype_fields: int | None=None,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    raw_items = list(values.items())
+    subtypes_total = len(raw_items)
+    subtype_cap = clamp_list_items(max_subtypes) if max_subtypes is not None else subtypes_total
+    field_cap = clamp_list_items(max_subtype_fields) if max_subtype_fields is not None else None
     rows: list[dict[str, Any]] = []
-    for code, details in values.items():
+    for code, details in raw_items[:subtype_cap]:
+        details_dict = details or {}
+        raw_field_items = list((details_dict.get('FieldValues', {}) or {}).items())
+        field_values_total = len(raw_field_items)
+        selected_field_items = raw_field_items[:field_cap] if field_cap is not None else raw_field_items
         field_values: dict[str, Any] = {}
-        for field_name, raw in (details.get('FieldValues', {}) or {}).items():
+        for field_name, raw in selected_field_items:
             default_value: Any = None
             domain_name: str | None = None
             if isinstance(raw, (list, tuple)):
@@ -126,8 +195,16 @@ def _serialize_subtypes(values: dict[Any, dict[str, Any]]) -> list[dict[str, Any
                 if len(raw) > 1 and raw[1] is not None:
                     domain_name = getattr(raw[1], 'name', str(raw[1]))
             field_values[str(field_name)] = {'default_value': default_value, 'domain': domain_name}
-        rows.append({'code': code, 'name': details.get('Name'), 'is_default': bool(details.get('Default')), 'subtype_field': details.get('SubtypeField'), 'field_values': field_values})
-    return rows
+        rows.append({
+            'code': code,
+            'name': details_dict.get('Name'),
+            'is_default': bool(details_dict.get('Default')),
+            'subtype_field': details_dict.get('SubtypeField'),
+            'field_values': field_values,
+            'field_values_total': field_values_total,
+            'field_values_truncated': field_values_total > len(field_values),
+        })
+    return (rows, subtypes_total, subtypes_total > len(rows))
 
 def list_subtypes(arcpy: Any, dataset_path: str, max_items: int=200) -> dict[str, Any]:
     path = validate_input_path_optional(dataset_path, 'dataset_path')
@@ -136,15 +213,13 @@ def list_subtypes(arcpy: Any, dataset_path: str, max_items: int=200) -> dict[str
     if not callable(list_fn):
         raise RuntimeError('当前 arcpy.da 不支持 ListSubtypes')
     cap = clamp_list_items(max_items)
-    all_subtypes = _serialize_subtypes(list_fn(path) or {})
-    total_count = len(all_subtypes)
-    subtypes = all_subtypes[:cap]
-    return {'dataset_path': path, 'subtypes': subtypes, 'total_count': total_count, 'truncated': total_count > len(subtypes)}
+    subtypes, total_count, truncated = _serialize_subtypes(list_fn(path) or {}, max_subtypes=cap)
+    return {'dataset_path': path, 'subtypes': subtypes, 'total_count': total_count, 'truncated': truncated}
 
 def list_domains(arcpy: Any, workspace_path: str, max_items: int=200, max_coded_values: int=200) -> dict[str, Any]:
     workspace = validate_input_path_optional(workspace_path, 'workspace_path')
     _require_exists(arcpy, workspace, 'workspace_path')
-    list_fn = getattr(getattr(arcpy, 'da', None), 'ListDomains', None)
+    list_fn = getattr(getattr(arcpy, 'da', None), 'ListDomains', None) or getattr(arcpy, 'ListDomains', None)
     if not callable(list_fn):
         raise RuntimeError('当前 arcpy.da 不支持 ListDomains')
     cap = clamp_list_items(max_items)

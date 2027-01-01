@@ -117,9 +117,9 @@ def arcgis_pro_da_delete_selected(dataset_path: str, where_clause: str, max_rows
     n, truncated = _srv.da_write.delete_selected(arcpy, dataset_path, where_clause, max_rows)
     return _srv._json_dumps({'ok': True, 'dataset_path': _srv.normalize_path(dataset_path), 'rows_deleted': n, 'truncated': truncated})
 @tool(name='arcgis_pro_get_metadata')
-def arcgis_pro_get_metadata(dataset_path: str) -> str:
+def arcgis_pro_get_metadata(dataset_path: str, include_thumbnail: bool=False, max_text_chars: int=4000) -> str:
     arcpy = _srv._arcpy()
-    md = _srv.metadata.get_metadata(arcpy, dataset_path)
+    md = _srv.metadata.get_metadata(arcpy, dataset_path, include_thumbnail=include_thumbnail, max_text_chars=max_text_chars)
     return _srv._json_dumps({'dataset_path': _srv.normalize_path(dataset_path), 'metadata': md})
 @tool(name='arcgis_pro_set_metadata')
 def arcgis_pro_set_metadata(dataset_path: str, title: str='', tags: str='', summary: str='', description: str='', credits: str='', access_constraints: str='') -> str:
@@ -137,11 +137,14 @@ def arcgis_pro_workspace_list_feature_datasets(workspace_path: str, wild_card: s
     names = _srv._list_workspace_datasets(arcpy, ws, 'Feature', wild_card, max_items)
     return _srv._json_dumps({'workspace_path': ws, 'feature_datasets': names})
 @tool(name='arcgis_pro_workspace_list_domains')
-def arcgis_pro_workspace_list_domains(workspace_path: str, max_items: int=200) -> str:
-    arcpy = _srv._arcpy()
-    ws = _srv.validate_input_path_optional(workspace_path, 'workspace_path')
-    domains = _srv._list_workspace_domains(arcpy, ws, max_items)
-    return _srv._json_dumps({'workspace_path': ws, 'domains': domains})
+def arcgis_pro_workspace_list_domains(workspace_path: str, max_items: int=200, max_coded_values: int=200) -> str:
+    return call_arcpy(
+        'dataset_management',
+        'list_domains',
+        workspace_path,
+        max_items=_clamp_list_items(max_items),
+        max_coded_values=_clamp_list_items(max_coded_values),
+    )
 @tool(name='arcgis_pro_da_delete_where', description='按 where_clause 删除数据集记录；必须启用破坏性门禁并提供精确 expected_count。')
 def arcgis_pro_da_delete_where(dataset_path: str, where_clause: str, expected_count: int, max_rows_deleted: int=1000) -> str:
     return _srv.arcgis_pro_da_delete_selected(dataset_path, where_clause, max_rows_deleted=max_rows_deleted, expected_count=expected_count)
@@ -152,8 +155,24 @@ def arcgis_pro_dataset_exists(dataset_path: str) -> str:
 def arcgis_pro_verify_output_dataset(output_path: str, require_nonempty: bool=False) -> str:
     return call_arcpy('dataset_management', 'verify_output_dataset', output_path, require_nonempty=require_nonempty)
 @tool(name='arcgis_pro_dataset_schema', description='读取字段、索引、空间参考、子类型、附件和关系类的一体化数据集方案快照。')
-def arcgis_pro_dataset_schema(dataset_path: str) -> str:
-    return call_arcpy('dataset_management', 'dataset_schema', dataset_path)
+def arcgis_pro_dataset_schema(
+    dataset_path: str,
+    max_fields: int=200,
+    max_indexes: int=100,
+    max_relationships: int=100,
+    max_subtypes: int=100,
+    max_subtype_fields: int=50,
+) -> str:
+    return call_arcpy(
+        'dataset_management',
+        'dataset_schema',
+        dataset_path,
+        max_fields=_clamp_list_items(max_fields),
+        max_indexes=_clamp_list_items(max_indexes),
+        max_relationships=_clamp_list_items(max_relationships),
+        max_subtypes=_clamp_list_items(max_subtypes),
+        max_subtype_fields=_clamp_list_items(max_subtype_fields),
+    )
 @tool(name='arcgis_pro_locator_info', description='读取受控本地 locator 的能力、地址字段、输出字段和空间参考，不访问计费服务。')
 def arcgis_pro_locator_info(locator_path: str) -> str:
     return call_arcpy('geocoding', 'locator_info', locator_path)
