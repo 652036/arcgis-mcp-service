@@ -238,6 +238,7 @@ SHARED_PARAM_DESCRIPTIONS: dict[str, str] = {
     'wild_card': '名称通配符（如 * 或 road*）。',
     'wildcard': '名称通配符（如 *）。',
     'max_items': '返回最大条目数（自动钳制在安全上限内）。',
+    'max_coded_values': '每个编码值域最多返回的编码值条目数（1-2000）。',
     'max_rows': '返回最大记录行数。',
     'limit': '单页返回的最大条目数。',
     'offset': '分页起始偏移量（从 0 开始）。',
@@ -305,6 +306,14 @@ PARAM_OVERRIDES: dict[tuple[str, str], str] = {
     ('arcgis_pro_list_projects', 'max_items'): '最多返回的 .aprx 工程数量（1-1000）。',
     ('arcgis_pro_list_projects', 'max_scan_entries'): '扫描目录和文件条目上限（1-100000）。',
     ('arcgis_pro_project_summary', 'max_broken_list'): '损坏数据源抽样返回条数上限（0-500）。',
+    ('arcgis_pro_workspace_list_domains', 'max_coded_values'): '每个编码值域最多返回的编码值条目数（1-2000）。',
+    ('arcgis_pro_dataset_schema', 'max_fields'): '最多返回的字段定义数量（1-2000）。',
+    ('arcgis_pro_dataset_schema', 'max_indexes'): '最多返回的索引定义数量（1-2000）。',
+    ('arcgis_pro_dataset_schema', 'max_relationships'): '最多返回的关系类名称数量（1-2000）。',
+    ('arcgis_pro_dataset_schema', 'max_subtypes'): '最多返回的子类型条目数量（1-2000）。',
+    ('arcgis_pro_dataset_schema', 'max_subtype_fields'): '每个子类型最多返回的字段默认值与值域映射数量（1-2000）。',
+    ('arcgis_pro_get_metadata', 'include_thumbnail'): '是否在结果中包含完整 thumbnailUri（默认 false，仅返回 has_thumbnail 和 thumbnail_length）。',
+    ('arcgis_pro_get_metadata', 'max_text_chars'): '单个文本元数据字段的最大返回字符数（100-65536）。',
 }
 
 _SUFFIX_HINTS: tuple[tuple[str, str], ...] = (
